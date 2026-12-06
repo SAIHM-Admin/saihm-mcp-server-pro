@@ -25,7 +25,7 @@ the bootstrap tool that answers "Join SAIHM" or "Add SAIHM": on by default, remo
 
 ## Step 1 — write the MCP config
 
-The server is local (stdio), starts with `npx`, and needs Node.js 20.19 or later.
+The server is local (stdio), starts with `npx`, and needs Node.js 24.13.1 or later.
 Write the entry in the host's own format, and merge it into what is there rather
 than overwriting it. Per host (from each provider's documentation;
 `README.md` has a ready block for each; the configurations for Claude Code, Gemini
@@ -85,7 +85,7 @@ discretion):
 }
 ```
 
-Host note: From 0.11.2 the default endpoint is `https://saihm.net/mcp`. Versions 0.11.1 and earlier default to the previous host, `saihm.coti.global`, which is being retired: upgrade, or set `SAIHM_ENDPOINT_URL` explicitly.
+Host note: From 0.11.2 the default endpoint is `https://saihm.net/mcp`. Versions 0.11.1 and earlier default to the previous host, `saihm.coti.global`, which serves SAIHM only until December 31, 2026: upgrade, or set `SAIHM_ENDPOINT_URL` explicitly.
 
 To make the first start quick on any host, run
 `npx -y @saihm/mcp-server-pro --version` in a terminal first: it downloads the
@@ -126,13 +126,16 @@ without side effects, `saihm_status` is read-only.
 Once the tools appear, tell the user that memory is installed but not yet
 activated. If they already have a SAIHM identity, they bring it rather than
 joining (see point 3 below); if they are new, saying
-**"Join SAIHM"** or **"Add SAIHM"** activates it. Do this whether or not they
+**"Add SAIHM"** activates it; if this agent is for their company's Enterprise plan,
+they do not join (see "A company Enterprise plan" below). Do this whether or not they
 asked: they cannot ask for something they do not know exists. Say it once, in
 your own words, and do not call `saihm_join` yourself.
 
-## Step 4 — activation (only when the user, after the install, says "Join SAIHM" or "Add SAIHM")
+## Step 4 — activation (only when the user, after the install, asks for it, as in "Add SAIHM")
 
-When they do, call `saihm_join`. The first call that would create a key answers
+If the user is connecting this agent to a company Enterprise plan, do not call
+`saihm_join`: follow "A company Enterprise plan" below. Otherwise, when they ask, call
+`saihm_join`. The first call that would create a key answers
 with a question: whether they already have an identity to bring. Put it to them once,
 in your own words, and if they want a new one, call `saihm_join` again with
 `newIdentity: true`. It generates a 32-byte master secret locally at
@@ -213,12 +216,34 @@ nothing to add to the client's settings: each client that runs SAIHM 0.15.0 or
 later finds the plan at its next sign-in, within the hour. On the computer where
 `upgrade` ran, a restart finds it at once; on another computer a restart reuses
 the sign-in kept there until it expires, within the hour. Do not set `SAIHM_TIER` to
-the paid plan: a paid `SAIHM_TIER` is kept as set, so a later plan change would not
+a plan paid by card: a paid `SAIHM_TIER` is kept as set, so a later plan change would not
 be followed. Stablecoin is paid on the website's join page,
 https://saihm.net/join, by a gasless signed authorization, and goes with
 `stablecoin`. Paying there starts a new
 identity with its own key; the memories on a key the user already has do not move
 to it. To upgrade an existing key, the user pays with the card link.
+
+## A company Enterprise plan
+
+An agent in a company Enterprise plan does not join and does not pay: the plan owner
+adds its agent ID to a slot. When the user says this agent is for such a plan, run this
+once in a terminal on the machine where the host runs, or have the user run it:
+
+```sh
+npx -y @saihm/mcp-server-pro identity-record --create
+```
+
+It writes the key, mode 600, to `~/.saihm/free-identity.key` (in `SAIHM_HOME` when that
+is set) with no device sign-in, marks it for the plan, shows the key's path and prints
+the identity record. The user gives the plan owner the record's `agentIdHash`, all 64
+characters (the `saihm_status` text shows only the first 16). In the MCP config, keep
+`SAIHM_ENDPOINT_URL`, add `SAIHM_MASTER_SECRET_FILE` with the key's full path, and leave
+`SAIHM_TIER` unset; with `SAIHM_SELF_JOIN=0`, set `SAIHM_TIER` to `FREE`. The client finds
+the plan at sign-in once the slot is filled; until then, memory calls say the key is set
+up for a company Enterprise plan. Do not call `saihm_join` for this key: on the marked key
+it starts nothing. Where an identity is already configured, the command creates nothing,
+and `identity-record` without `--create` prints that identity's agent ID. Never open or
+print the key file.
 
 ## Troubleshooting
 
@@ -227,6 +252,6 @@ to it. To upgrade an existing key, the user pays with the card link.
 | No tools appear, no error | Start-up setting missing or too low, or the config file is not valid JSON — see step 1 |
 | Tools appear, calls fail | `SAIHM_ENDPOINT_URL` unreachable |
 | Memory tools say the join is waiting for approval | The user has not approved yet. They open the link, sign in, enter the code and approve; the join then finishes by itself and the next memory call works, with no second `saihm_join` |
-| A memory call says a free join may still be waiting for approval | The identity has no free memory yet: the user approves the join they started, or says "Join SAIHM", which reuses the key that is there |
+| A memory call asks "Free join waiting?" | The identity has no free memory yet: the user approves the join they started, or says "Add SAIHM", which reuses the key that is there. An agent in a company Enterprise plan does not join: the plan owner adds its agent ID to a slot |
 | "SAIHM could not sign in: too many sign-ins in a short time" | Wait the time it names, then try again |
-| Tool calls report no identity | New user: `saihm_join` not yet run. Second machine or hosted session: `SAIHM_IDENTITY` and its passphrase not set there (point 3) |
+| Tool calls report no identity | New user: `saihm_join` not yet run. Second machine or hosted session: `SAIHM_IDENTITY` and its passphrase not set there (point 3). Company Enterprise plan: no key yet, or, with `SAIHM_SELF_JOIN=0`, `SAIHM_MASTER_SECRET_FILE` not set (see "A company Enterprise plan") |

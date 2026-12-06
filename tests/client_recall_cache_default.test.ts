@@ -1,7 +1,8 @@
 /**
  * PC-RECALL-CACHE-DEFAULT — where the MCP server's boot path turns the recall cache on by itself.
  *
- * The cache holds plaintext at rest. From 0.14.3 it is ON for an identity that boots from a key FILE: the
+ * The cache is encrypted at rest from 0.16.0, under the name `recall.<id16>.sealed.json`. From 0.14.3 it is ON for an
+ * identity that boots from a key FILE: the
  * self-join key file in SAIHM_HOME, or the file SAIHM_MASTER_SECRET_FILE names wherever it is (the copy
  * then still lives in SAIHM_HOME, beside the sequence marks). It is OFF for an identity token or an inline
  * secret, and OFF everywhere when SAIHM_RECALL_CACHE=0 — an explicit SAIHM_RECALL_CACHE_PATH included. A
@@ -13,6 +14,7 @@ import { appendFileSync, chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { openIndependently } from './recall_copy_view.js';
 import { SaihmProClient, defaultRecallCachePath, DEFAULT_ENDPOINT } from '../src/client.js';
 import { generatePassphrase, sealIdentityToken } from '../src/identity-token.js';
 import { deriveIdentity, fromHex, toHex } from '@saihm/client-pro';
@@ -76,7 +78,7 @@ test('booted from the self-join key file in SAIHM_HOME: the cache is on, beside 
   try {
     withEnv({ SAIHM_HOME: home }, () => {
       const c = SaihmProClient.bootFromEnv();
-      const want = join(home, `recall.${c.agentIdHash.slice(0, 16)}.json`);
+      const want = join(home, `recall.${c.agentIdHash.slice(0, 16)}.sealed.json`);
       assert.equal(cachePathOf(c), want);
       assert.equal(defaultRecallCachePath(c.agentIdHash), want);
     });
@@ -90,7 +92,7 @@ test('the same key reached through SAIHM_MASTER_SECRET_FILE (as a join leaves th
   try {
     withEnv({ SAIHM_HOME: home, SAIHM_MASTER_SECRET_FILE: keyPath }, () => {
       const c = SaihmProClient.bootFromEnv();
-      assert.equal(cachePathOf(c), join(home, `recall.${c.agentIdHash.slice(0, 16)}.json`));
+      assert.equal(cachePathOf(c), join(home, `recall.${c.agentIdHash.slice(0, 16)}.sealed.json`));
     });
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -148,7 +150,7 @@ test('0.14.3 review: no default copy where the home is temporary or kept for lat
     ]) {
       withEnv({ SAIHM_HOME: home, ...kept }, () => {
         const c = SaihmProClient.bootFromEnv();
-        assert.equal(cachePathOf(c), join(home, `recall.${c.agentIdHash.slice(0, 16)}.json`), `${JSON.stringify(kept)}: the default copy`);
+        assert.equal(cachePathOf(c), join(home, `recall.${c.agentIdHash.slice(0, 16)}.sealed.json`), `${JSON.stringify(kept)}: the default copy`);
         assert.notEqual((c as unknown as { sessionTokens?: unknown }).sessionTokens, undefined, `${JSON.stringify(kept)}: and the kept sign-in`);
       });
     }
@@ -177,7 +179,7 @@ test('0.14.3: a key file somewhere else turns the cache on too, in SAIHM_HOME an
     writeFileSync(keyFile, randomBytes(32).toString('hex'), { mode: 0o600 });
     withEnv({ SAIHM_HOME: home, SAIHM_MASTER_SECRET_FILE: keyFile }, () => {
       const c = SaihmProClient.bootFromEnv();
-      assert.equal(cachePathOf(c), join(home, `recall.${c.agentIdHash.slice(0, 16)}.json`));
+      assert.equal(cachePathOf(c), join(home, `recall.${c.agentIdHash.slice(0, 16)}.sealed.json`));
     });
     // The opt-out is unchanged.
     withEnv({ SAIHM_HOME: home, SAIHM_MASTER_SECRET_FILE: keyFile, SAIHM_RECALL_CACHE: '0' }, () => {
@@ -274,7 +276,7 @@ test('a client constructed directly writes nothing unless it asks for the defaul
       const plain = new SaihmProClient(DEFAULT_ENDPOINT, 'Bearer x', Uint8Array.from(master), {});
       assert.equal(cachePathOf(plain), undefined);
       const asked = new SaihmProClient(DEFAULT_ENDPOINT, 'Bearer x', Uint8Array.from(master), { persistRecallCache: true });
-      assert.equal(cachePathOf(asked), join(home, `recall.${asked.agentIdHash.slice(0, 16)}.json`));
+      assert.equal(cachePathOf(asked), join(home, `recall.${asked.agentIdHash.slice(0, 16)}.sealed.json`));
     });
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -302,7 +304,7 @@ test('a cell erased by another session is never written back, and a loaded file 
       cacheOf(b).upsert(cell('y', 'written after'));
       const onDisk = JSON.parse(readFileSync(cachePath, 'utf8'));
       assert.equal(onDisk.x, undefined, 'the erased plaintext was not written back');
-      assert.equal(onDisk.y.plaintext, 'written after');
+      assert.equal(openIndependently(cachePath, master).get('y'), 'written after', 'the copy holds y, sealed');
       writeFileSync(cachePath, JSON.stringify({ x: cell('x', 'stale'), y: cell('y', 'kept') }));
       const c = new SaihmProClient(DEFAULT_ENDPOINT, 'Bearer x', Uint8Array.from(master), { recallCachePath: cachePath });
       assert.deepEqual(cacheOf(c).all().map((r) => r.cellId), ['y'], 'dropped at load');
@@ -336,11 +338,12 @@ test('a cell dropped at load still leaves the file when it is forgotten, though 
     withEnv({ SAIHM_HOME: join(dir, 'home'), SAIHM_ERASURE_FEED_DIR: join(dir, 'feed') }, () => {
       const master = randomBytes(32);
       const cachePath = join(dir, 'cache.json');
-      const probe = new SaihmProClient(DEFAULT_ENDPOINT, 'Bearer x', Uint8Array.from(master), {});
+      // The copy holds x (sealed, as this version writes it) before another session's erasure of x is in the feed.
+      const probe = new SaihmProClient(DEFAULT_ENDPOINT, 'Bearer x', Uint8Array.from(master), { recallCachePath: cachePath });
+      cacheOf(probe).upsert(cell('x', 'still on disk'));
       const feed = join(dir, 'feed', 'tenants', probe.agentIdHash, 'erasures.ndjson');
       mkdirSync(dirname(feed), { recursive: true });
       appendFileSync(feed, JSON.stringify({ v: 1, cellId: 'x' }) + '\n');
-      writeFileSync(cachePath, JSON.stringify({ x: cell('x', 'still on disk') }), { mode: 0o600 });
       const c = new SaihmProClient(DEFAULT_ENDPOINT, 'Bearer x', Uint8Array.from(master), { recallCachePath: cachePath });
       assert.deepEqual(cacheOf(c).all(), [], 'dropped from memory at load');
       assert.ok(JSON.parse(readFileSync(cachePath, 'utf8')).x, 'no write happened at construction');
@@ -379,7 +382,7 @@ test('an identity with no cache is TOLD so, once, and only when it did not choos
       const second = stderrDuring(() => { void c.recall().catch(() => undefined); });
       assert.match(first, /^saihm: recall fetches every memory on each call here, because this identity keeps no local copy/);
       assert.match(first, /SAIHM_RECALL_CACHE_PATH/);
-      assert.match(first, /plaintext at rest/, 'the trade is stated, not buried');
+      assert.match(first, /encrypted under your key, in a file only you can read, once every client using that file runs SAIHM 0\.16\.0 or later/, 'the trade is stated, not buried');
       assert.equal(second, '', 'said twice');
     });
 

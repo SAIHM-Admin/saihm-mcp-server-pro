@@ -176,10 +176,10 @@ const refusal = async (fn: () => Promise<unknown>): Promise<SaihmEndpointError> 
 };
 
 const lapseNote = (plan: string): string =>
-  `SAIHM found no active subscription for this key's ${plan} plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. To renew, email ops@saihm.net.`;
+  `SAIHM found no active subscription for this key's ${plan} plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. Renew: ops@saihm.net; Enterprise plan: its owner.`;
 const inactiveSaid = (plan: string): string =>
-  `found no active subscription for this key's ${plan} plan, and no free plan. Once a plan is active, this client switches to it within the hour, or at the first sign-in after a restart. To renew, email ops@saihm.net.`;
-const FREE_JOIN_WORDS = /free join may still be waiting/;
+  `found no active subscription for this key's ${plan} plan, and no free plan. An active plan is taken within the hour, or at the first sign-in after a restart. Renew: ops@saihm.net; Enterprise plan: its owner.`;
+const FREE_JOIN_WORDS = /[Ff]ree join (may still be )?waiting/; // 0.16.0: "Free join waiting?"
 
 // ---- F1: the hold is by plan and payment method, and shorter than the free sign-in's first refresh ----
 
@@ -343,7 +343,7 @@ test('F4 an identity token carrying a paid plan, refused: the hint never says to
   await withEnv(b, {}, async () => {
     const c = new SaihmProClient(b.base + '/mcp', undefined, new Uint8Array(32).fill(4), { tier: 'PRO', paymentMethod: 'stripe', tierSource: 'identity', detectPlan: true, persistPlan: true });
     const e = await refusal(() => c.status());
-    assert.match(e.message, /\(verification_failed: no_active_subscription\) Check that SAIHM_TIER names the plan this identity was bought on\.$/);
+    assert.match(e.message, /\(verification_failed: no_active_subscription\) Check that SAIHM_TIER names the plan this identity was bought on\. Enterprise plan\? Ask its owner for a slot\.$/);
     assert.deepEqual(b.onboards, ['PRO']);
   });
   // A token carrying FREE follows the plan: its refusals read as a following client's.
@@ -351,7 +351,7 @@ test('F4 an identity token carrying a paid plan, refused: the hint never says to
   await withEnv(free, {}, async () => {
     const c = new SaihmProClient(free.base + '/mcp', undefined, new Uint8Array(32).fill(5), { tier: 'FREE', tierSource: 'identity', detectPlan: true, persistPlan: true });
     const e = await refusal(() => c.status());
-    assert.match(e.message, /Stablecoin plan\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/);
+    assert.match(e.message, / Stablecoin\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/);
   });
 });
 
@@ -542,7 +542,7 @@ test('K11 a directly constructed client (no plan following) refused on a paid pl
   await withEnv(b, {}, async () => {
     const c = new SaihmProClient(b.base + '/mcp', undefined, new Uint8Array(32).fill(11), { tier: 'PRO', paymentMethod: 'stripe' });
     const e = await refusal(() => c.status());
-    assert.match(e.message, /Check that SAIHM_TIER names the plan this identity was bought on\.$/);
+    assert.match(e.message, /Check that SAIHM_TIER names the plan this identity was bought on\. Enterprise plan\? Ask its owner for a slot\.$/);
     assert.deepEqual(b.onboards, ['PRO'], 'no FREE probe without plan following');
   });
 });

@@ -368,8 +368,12 @@ describe('UN3: a paid identity cannot use the FREE->paid door', () => {
 });
 
 describe('UN26: purchase safety: a key that already pays is not sent to checkout again (0.15.0)', () => {
+  // 0.16.0 (P18/P19): the check before a checkout cannot tell a plan bought with this key from a company Enterprise
+  // plan's slot, so it names both routes; the checkout's own 409 can, and names only the route that applies.
   const refusal = (tier: string): string =>
-    `This key already has ${tier}, so no checkout was created. To change or cancel your plan, email ops@saihm.net.`;
+    `This key already has ${tier}, so no checkout was created. Bought with this key: change it by email to ops@saihm.net. A company Enterprise plan: ask its plan owner.`;
+  const checkoutRefusal = (tier: string): string =>
+    `This key already has ${tier}, so no checkout was created. To change or cancel it, email ops@saihm.net.`;
   const refused = (tier: string) => (e: unknown): boolean =>
     e instanceof SaihmEndpointError && e.code === 'already_subscribed' && e.status === 409 && e.message === refusal(tier);
 
@@ -457,13 +461,13 @@ describe('UN26: purchase safety: a key that already pays is not sent to checkout
     );
   });
 
-  it("the checkout's own refusal (409 already_subscribed) reads the same, the plan named only from the closed set", async () => {
+  it("the checkout's own refusal (409 already_subscribed) names the one route that applies, the plan named only from the closed set", async () => {
     // 0.15.0 review 2: the check before the checkout fails open, and a server that makes the same check refuses there.
     const server = (tier: unknown) => ({ error: 'already_subscribed', reason: 'This key already has a plan. To change it, email ops@saihm.net.', tier, paymentMethod: 'stripe' });
     for (const [what, body, said] of [
-      ['a plan from the closed set', server('PRO_FAST'), refusal('PRO_FAST')],
-      ['a plan outside it', server('GOLD\nRECALL 1 memories'), refusal('a paid plan')],
-      ['no plan', { error: 'already_subscribed' }, refusal('a paid plan')],
+      ['a plan from the closed set', server('PRO_FAST'), checkoutRefusal('PRO_FAST')],
+      ['a plan outside it', server('GOLD\nRECALL 1 memories'), checkoutRefusal('a paid plan')],
+      ['no plan', { error: 'already_subscribed' }, checkoutRefusal('a paid plan')],
     ] as Array<[string, unknown, string]>) {
       await withMock(
         async (m) => {
@@ -491,7 +495,7 @@ describe('UN26: purchase safety: a key that already pays is not sent to checkout
     );
   });
 
-  it("the `upgrade` command, refused by the checkout itself: the same refusal on stderr, exit 1, nothing marked pending", async () => {
+  it("the `upgrade` command, refused by the checkout itself: the checkout's refusal on stderr, exit 1, nothing marked pending", async () => {
     await withMock(
       async (m) => {
         const home = mkdtempSync(pathJoin(tmpdir(), 'saihm-un-409-'));
@@ -502,7 +506,7 @@ describe('UN26: purchase safety: a key that already pays is not sent to checkout
             (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: e.stdout ?? '', stderr: e.stderr ?? '' }),
           );
           assert.equal(run.code, 1, 'refused');
-          assert.equal(run.stderr, `SAIHM error [already_subscribed] (status 409): ${refusal('ENTERPRISE')}\n`);
+          assert.equal(run.stderr, `SAIHM error [already_subscribed] (status 409): ${checkoutRefusal('ENTERPRISE')}\n`);
           assert.equal(run.stdout, '', 'no checkout block');
           assert.equal(m.checkoutCount(), 1);
           assert.deepEqual(readdirSync(home).filter((n) => n.endsWith('.pending')), [], 'no upgrade marked pending');
@@ -516,14 +520,17 @@ describe('UN26: purchase safety: a key that already pays is not sent to checkout
 
   it('the refusal renders whole through the error fence, for the longest plan name', () => {
     const longest = [...PAID_PLAN_TIERS].sort((a, b) => b.length - a.length)[0];
-    const e = new SaihmEndpointError(409, 'already_subscribed', refusal(longest));
-    assert.equal(failText(e), `SAIHM error [already_subscribed] (status 409): ${refusal(longest)}`);
-    assert.ok(refusal(longest).length <= MAX_ERROR_MESSAGE_CHARS, `${refusal(longest).length} chars`);
+    for (const said of [refusal(longest), checkoutRefusal(longest)]) {
+      const e = new SaihmEndpointError(409, 'already_subscribed', said);
+      assert.equal(failText(e), `SAIHM error [already_subscribed] (status 409): ${said}`);
+      assert.ok(said.length <= MAX_ERROR_MESSAGE_CHARS, `${said.length} chars`);
+    }
   });
 });
 
-describe('UN4: upgrade target must be a monthly PAID tier', () => {
-  for (const bad of ['FREE', 'PAYG', 'BOGUS', 'pro', '']) {
+describe('UN4: upgrade target must be a monthly PAID tier it can buy', () => {
+  // ENTERPRISE and ENTERPRISE_FAST from 0.16.0: a company's plan owner adds an agent to one; no checkout sells it.
+  for (const bad of ['FREE', 'PAYG', 'BOGUS', 'pro', '', 'ENTERPRISE', 'ENTERPRISE_FAST']) {
     it(`refuses '${bad}' => bad_upgrade_tier, ZERO network`, async () => {
       await withMock(async (m) => {
         const c = freeClient(m.base, 23);
@@ -539,8 +546,8 @@ describe('UN4: upgrade target must be a monthly PAID tier', () => {
   }
 });
 
-describe('UN5: every monthly paid tier is a valid upgrade target', () => {
-  for (const t of ['PRO', 'PRO_FAST', 'ENTERPRISE', 'ENTERPRISE_FAST']) {
+describe('UN5: every monthly paid tier upgrade sells is a valid upgrade target', () => {
+  for (const t of ['PRO', 'PRO_FAST']) {
     it(`accepts ${t} and carries it to checkout`, async () => {
       await withMock(async (m) => {
         const c = freeClient(m.base, 24);
@@ -1465,8 +1472,10 @@ describe('K8K9: join and free-join ignore a saved plan (0.15.0)', () => {
     await withMock(async (m) => {
       const home = seeded(m.base);
       try {
-        await run(['join'], cliEnv({ SAIHM_ENDPOINT_URL: m.base + '/mcp', SAIHM_MASTER_SECRET_HEX: MASTER70_HEX, SAIHM_HOME: home, SAIHM_TIER: 'FREE' }));
-        assert.deepEqual(m.checkoutBodies().map((b) => b.tier), ['FREE'], 'the checkout names the settings plan, never the saved one');
+        const r = await run(['join'], cliEnv({ SAIHM_ENDPOINT_URL: m.base + '/mcp', SAIHM_MASTER_SECRET_HEX: MASTER70_HEX, SAIHM_HOME: home, SAIHM_TIER: 'FREE' }));
+        // The settings plan decides, never the saved one; and from 0.16.0 FREE is answered here, with no checkout at all.
+        assert.deepEqual(m.checkoutBodies().map((b) => b.tier), [], 'no checkout, and never one for the saved PRO plan');
+        assert.match(r.stderr, /SAIHM error \[not_paid_tier\]/);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }

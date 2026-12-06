@@ -276,7 +276,7 @@ test('a token that does not open is a typed tool error: no onboard, no join, no 
         const r = await d.call('saihm_recall', {});
         assert.equal(r.isError, true);
         assert.match(r.text, /SAIHM_IDENTITY did not open with SAIHM_IDENTITY_PASSPHRASE/);
-        assert.doesNotMatch(r.text, /Join SAIHM|saihm_join/, 'a broken token must not invite a join');
+        assert.doesNotMatch(r.text, /Join SAIHM|Add SAIHM|saihm_join/, 'a broken token must not invite a join');
         assert.ok(!r.text.includes(other.passphrase) && !r.text.includes(id.secretHex));
         assert.equal(m.onboards.length, 0);
         assert.equal(m.joinStarts(), 0);
@@ -318,7 +318,7 @@ test('no identity at all: the memory tools say what was checked and ask before s
         assert.match(r.text, /Checked SAIHM_IDENTITY, SAIHM_MASTER_SECRET_FILE and SAIHM_MASTER_SECRET_HEX/);
         assert.match(r.text, /Already have a SAIHM identity\? Do not join/);
         assert.match(r.text, /export-identity/);
-        assert.match(r.text, /Join SAIHM/);
+        assert.match(r.text, /Add SAIHM/);
         assert.ok(!existsSync(join(home, KEY)));
       } finally {
         d.proc.kill();
@@ -366,7 +366,7 @@ test('0.14.3: newIdentity: true on the first call is answered with the question 
         const asked = await d.call('saihm_join', { newIdentity: true });
         assert.equal(asked.isError, false);
         assert.match(asked.text, /^Not joining yet\. A join creates a NEW, EMPTY memory, so first ask the operator:/);
-        assert.match(asked.text, /If they have none and this home is kept and theirs alone: call saihm_join again with newIdentity: true\.$/);
+        assert.match(asked.text, /If they have none and this home is kept and theirs alone: call saihm_join again with newIdentity: true\.\nIf this agent joins a company Enterprise plan: do not join\. Run\n  npx -y @saihm\/mcp-server-pro identity-record --create\nand give the full agent ID it prints to the plan owner, who adds it to a slot\.$/);
         assert.ok(!existsSync(join(home, KEY)), 'the first call mints nothing');
         assert.equal(m.joinStarts(), 0, 'and starts no approval');
         // Without newIdentity, still nothing.
@@ -462,6 +462,9 @@ const refusalFor = (variable: string): string =>
     '  - New to SAIHM? Join on your own computer (`npx -y @saihm/mcp-server-pro free-join`), then',
     '    bring that identity here as above. For a CI job, you can instead give the job its own key',
     '    file, as a secret file named by SAIHM_MASTER_SECRET_FILE.',
+    '  - Joining a company Enterprise plan? Do not join: create the key where a home is kept',
+    '    (`npx -y @saihm/mcp-server-pro identity-record --create`), give the plan owner the full agent',
+    '    ID it prints, and bring the key here as above.',
     "  - Set SAIHM_EPHEMERAL_HOME=0 in this environment's settings only if its home directory is",
     '    kept and only you use it, then start a new session.',
   ].join('\n');
@@ -584,8 +587,9 @@ test('a refused onboard names its reason and, for the two configuration reasons,
   for (const [reason, remedy] of [
     // 0.14.3 (O22): the waiting join first, then the paid plan's variables. 0.15.0: the server finds a card, PayPal or
     // Paystack plan on this key itself, so the variables are named only for a plan it does not report (stablecoin).
-    ['no_free_entitlement', /\(verification_failed: no_free_entitlement\) A free join may still be waiting for approval: open its link and enter its code, or say "Join SAIHM"\. Stablecoin plan\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/],
-    ['no_active_subscription', /Check that SAIHM_TIER names the plan this identity was bought on, or leave SAIHM_TIER and SAIHM_PAYMENT_METHOD unset so SAIHM finds the plan\.$/],
+    // 0.16.0 (P20): shorter, with the Enterprise route, and "Add SAIHM".
+    ['no_free_entitlement', /\(verification_failed: no_free_entitlement\) Free join waiting\? Open its link and enter its code, or say "Add SAIHM"\. Enterprise plan\? Ask its owner for a slot\. Stablecoin\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/],
+    ['no_active_subscription', /Check that SAIHM_TIER names the plan this identity was bought on, or leave it and SAIHM_PAYMENT_METHOD unset so SAIHM finds it\. Enterprise plan\? Ask its owner for a slot\.$/],
   ] as const) {
     const home = tempHome('n');
     try {
@@ -1429,7 +1433,7 @@ test('a paid SAIHM_TIER with no identity here is not joined free: nothing is min
   const home = tempHome('mt');
   try {
     const paid = { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' };
-    const refusal = "SAIHM_TIER names a plan other than FREE, but there is no identity here yet, and a free join starts a FREE one. Leave SAIHM_TIER unset (or set FREE) to join free; for a paid plan, join free first, then run `npx -y @saihm/mcp-server-pro upgrade <plan>`. If your paid identity is on another machine, run `npx -y @saihm/mcp-server-pro export-identity` there instead and set the two values it writes in this environment's settings.";
+    const refusal = "SAIHM_TIER names a plan other than FREE, but there is no identity here yet, and a free join starts a FREE one. Leave SAIHM_TIER unset (or set FREE) to join free; for a paid plan, join free first, then run `npx -y @saihm/mcp-server-pro upgrade <plan>`. If your paid identity is on another machine, run `npx -y @saihm/mcp-server-pro export-identity` there instead and set the two values it writes in this environment's settings. Joining a company Enterprise plan? Do not join: run `npx -y @saihm/mcp-server-pro identity-record --create` and give the full agent ID it prints to the plan owner. Leave SAIHM_TIER unset for it.";
     for (let i = 0; i < 2; i++) {
       const f = await runCli(['free-join'], paid);
       assert.equal(f.code, 1, `try ${i + 1}: ${f.stdout}`);

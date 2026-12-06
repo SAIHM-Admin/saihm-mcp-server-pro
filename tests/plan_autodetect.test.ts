@@ -341,7 +341,7 @@ test('a saved plan that lapsed goes back to FREE once; a plan changed in the bil
     assert.deepEqual(lapsed.onboards, ['PRO', 'FREE'], 'the refused plan, then FREE once');
     assert.deepEqual(lapsed.used, ['FREE']);
     assert.equal(c.plan?.tier, 'FREE');
-    assert.equal(c.plan?.note, "SAIHM found no active subscription for this key's PRO plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. To renew, email ops@saihm.net.");
+    assert.equal(c.plan?.note, "SAIHM found no active subscription for this key's PRO plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. Renew: ops@saihm.net; Enterprise plan: its owner.");
     assert.equal(existsSync(planPath(home, c)), false);
   });
   const changed = await bridge({ sub: { tier: 'PRO_FAST', method: 'stripe' } });
@@ -372,7 +372,7 @@ test('a saved plan that lapsed goes back to FREE once; a plan changed in the bil
       (e: unknown) =>
         e instanceof SaihmEndpointError &&
         e.code === 'plan_inactive' &&
-        e.message === "SAIHM could not sign in: it found no active subscription for this key's PRO plan, and no free plan. Once a plan is active, this client switches to it within the hour, or at the first sign-in after a restart. To renew, email ops@saihm.net.",
+        e.message === "SAIHM could not sign in: it found no active subscription for this key's PRO plan, and no free plan. An active plan is taken within the hour, or at the first sign-in after a restart. Renew: ops@saihm.net; Enterprise plan: its owner.",
     );
     assert.deepEqual(none.onboards, ['PRO', 'FREE']);
   });
@@ -456,7 +456,7 @@ test('the long plan messages render whole through the error fence and the status
     let err: unknown;
     await quietly(() => c.status()).catch((e: unknown) => (err = e));
     assert.ok(err instanceof SaihmEndpointError && err.code === 'plan_inactive', String(err));
-    assert.match(err.message, /To renew, email ops@saihm\.net\.$/);
+    assert.match(err.message, /Renew: ops@saihm\.net; Enterprise plan: its owner\.$/);
     whole(err, 'plan_inactive');
     const note = c.plan?.note ?? '';
     assert.match(note, /^SAIHM found no active subscription for this key's ENTERPRISE_FAST plan, and no free plan\./);

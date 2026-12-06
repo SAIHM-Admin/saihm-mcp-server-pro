@@ -366,9 +366,11 @@ async function joinThenCalls(
   });
   try {
     await d.call('saihm_join', {});
+    // 0.16.0 (P06): a join on a key with no saved plan first asks ONE FREE onboard whether the key holds a plan.
+    const joinOnboards = onboards;
     const texts: string[] = [];
     for (let i = 0; i < calls; i++) texts.push((await d.call(opts.tool ?? 'saihm_status', {})).text);
-    return { texts, onboards };
+    return { texts, onboards, joinOnboards };
   } finally {
     d.proc.kill();
     await new Promise<void>((r) => m.server.close(() => r()));
@@ -379,7 +381,8 @@ async function joinThenCalls(
 test('a key from an earlier session: after the first "no free memory yet" during the join, later calls do not ask the endpoint again', async () => {
   const r = await joinThenCalls(() => ({ status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } }), 3);
   for (const t of r.texts) assert.match(t, /^SAIHM memory is not active yet: the join is waiting for approval\.\nTo activate/, t);
-  assert.equal(r.onboards, 1, 'one onboard, then the join answers for itself');
+  assert.equal(r.joinOnboards, 1, "the join's one FREE probe (0.16.0)");
+  assert.equal(r.onboards, 2, 'then one onboard, then the join answers for itself');
 });
 
 test('a rate limit during a join answers with the join steps, then the wait', async () => {
@@ -398,7 +401,8 @@ test('a recall with the copy on during a join: its sign-in limit and refusal ans
   assert.match(limited.texts[0]!, /SAIHM could not sign in: too many sign-ins in a short time \(429 Too Many Requests\)\. Wait 10 seconds, then try again\.$/, limited.texts[0]);
   const refused = await joinThenCalls(() => ({ status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } }), 2, { tool: 'saihm_recall', copy: true });
   for (const t of refused.texts) assert.match(t, /^SAIHM memory is not active yet: the join is waiting for approval\.\nTo activate/, t);
-  assert.equal(refused.onboards, 1, 'one onboard, then the join answers for itself');
+  assert.equal(refused.joinOnboards, 1, "the join's one FREE probe (0.16.0)");
+  assert.equal(refused.onboards, 2, 'then one onboard, then the join answers for itself');
 });
 
 type Answer = { status: number; body?: unknown; headers?: Record<string, string> };
@@ -464,8 +468,9 @@ test('an active identity joined again: a rate limit on a memory call is reported
 });
 
 test('refused once during the join, then approved: the memory tools work again', async () => {
+  // 0.16.0 (P06): the join's own FREE probe is the first onboard, refused as the memory call after it is.
   await earlierKeyJoin(
-    (route, n) => (route === 'POST /api/onboard' && n.onboard === 1 ? { status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } } : undefined),
+    (route, n) => (route === 'POST /api/onboard' && n.onboard <= 2 ? { status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } } : undefined),
     async ({ call, grant }) => {
       const waiting = await call('saihm_status', {});
       assert.match(waiting.text, notActive, waiting.text);
@@ -630,12 +635,13 @@ test('a plan lapsed on a key with no free plan, then a free join in the same ses
     assert.match(lapsed.text, /\[plan_inactive\]/, lapsed.text);
     assert.deepEqual(onboards, ['PRO', 'FREE']);
     assert.match((await d.call('saihm_join', {})).text, /LAPS-8888/);
+    assert.deepEqual(onboards, ['PRO', 'FREE', 'FREE'], "the join's one FREE probe (0.16.0)");
     for (let i = 0; i < 3; i++) {
       const t = (await d.call('saihm_status', {})).text;
       assert.match(t, /^SAIHM memory is not active yet: the join is waiting for approval\.\nTo activate/, t);
       assert.match(t, /LAPS-8888/, t);
     }
-    assert.deepEqual(onboards, ['PRO', 'FREE', 'FREE'], 'one onboard, then the join answers for itself');
+    assert.deepEqual(onboards, ['PRO', 'FREE', 'FREE', 'FREE'], 'then one onboard, then the join answers for itself');
     granted = true;
     const recall = await d.call('saihm_recall', {});
     assert.equal(recall.isError, false, recall.text);

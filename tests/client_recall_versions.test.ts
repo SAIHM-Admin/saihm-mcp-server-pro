@@ -39,6 +39,7 @@ import {
   SHARES_PASS_DEADLINE_MS,
   type RecalledCell,
 } from '../src/client.js';
+import { copyText, openIndependently } from './recall_copy_view.js';
 import { failText } from '../src/render_fence.js';
 
 // A forget appends to the identity's erasure feed: pinned to a scratch directory so no real feed is touched.
@@ -289,7 +290,7 @@ describe('PC-RECALL-VERSIONS reproducer: an edit made on computer B reaches comp
       await B.remember('checklist v2, edited on B', { cellId: id });
       assert.equal(await truth(h, id), 'checklist v2, edited on B', 'setup: the endpoint holds v2');
       assert.equal(text(await A.recall(), id), 'checklist v2, edited on B', 'A answered its old copy');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('checklist v2, edited on B'), "A's copy file holds v2");
+      assert.ok(copyText(pathA, MASTER).includes('checklist v2, edited on B'), "A's copy file holds v2");
     } finally {
       await h.close();
     }
@@ -306,7 +307,7 @@ describe('PC-RECALL-VERSIONS reproducer: an edit made on computer B reaches comp
       await A.recall();
       await B.recall();
       await B.remember('checklist v2, edited on B', { cellId: id });
-      assert.ok(readFileSync(pathA, 'utf-8').includes('checklist v1'), 'setup: the copy on disk holds v1');
+      assert.ok(copyText(pathA, MASTER).includes('checklist v1'), 'setup: the copy on disk holds v1');
       const A2 = computer(h, pathA); // the next session on A: a new process, the same copy file
       assert.equal(text(await A2.recall(), id), 'checklist v2, edited on B', 'A answered its old copy after a restart');
     } finally {
@@ -387,12 +388,12 @@ describe('PC-RECALL-VERSIONS reproducer: an edit made on computer B reaches comp
     try {
       const A = boot(homeA);
       const B = boot(homeB);
-      const copyA = join(homeA, `recall.${A.agentIdHash.slice(0, 16)}.json`);
+      const copyA = join(homeA, `recall.${A.agentIdHash.slice(0, 16)}.sealed.json`);
       const id = newId();
       await A.remember('checklist v1', { cellId: id });
       await A.recall();
       await B.recall();
-      assert.ok(readFileSync(copyA, 'utf-8').includes('checklist v1'), 'setup: the copy is on, in A\'s home');
+      assert.ok(copyText(copyA, Buffer.from(key, 'hex')).includes('checklist v1'), 'setup: the copy is on, in A\'s home');
       await B.remember('checklist v2, edited on B', { cellId: id });
       assert.equal(text(await A.recall(), id), 'checklist v2, edited on B');
       await B.remember('checklist v3, edited on B while A was off', { cellId: id });
@@ -610,7 +611,7 @@ describe('PC-RECALL-VERSIONS: a listing that cannot be read fails the recall, an
       assert.deepEqual(r.requests, ['all:3'], 'one request: the listing request, answered as a recall-all');
       assert.equal(r.charged, 3);
       answersB(r.value, ids);
-      assert.ok(readFileSync(pathA, 'utf-8').includes('memory 0 v2, edited on B'), 'the copy is rebuilt from it');
+      assert.ok(copyText(pathA, MASTER).includes('memory 0 v2, edited on B'), 'the copy is rebuilt from it');
     } finally {
       await h.close();
     }
@@ -792,7 +793,7 @@ describe('PC-RECALL-VERSIONS: a failed version check shows its cause whole, as t
     try {
       const p = copyPath('held');
       await computer(h, p).remember('a memory in the copy', { cellId: newId() });
-      assert.ok(readFileSync(p, 'utf-8').includes('a memory in the copy'), 'setup: the copy holds a memory');
+      assert.ok(copyText(p, MASTER).includes('a memory in the copy'), 'setup: the copy holds a memory');
       return p;
     } finally {
       await h.close();
@@ -1180,7 +1181,7 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
           assert.equal(failText(first.value), refusal(ERASED));
           assert.deepEqual(first.requests, [`one:${id}`], 'one read after the refusal tells which text is true');
           assert.equal(first.charged, 0, 'an erased memory is read without a charge');
-          if (path) assert.ok(!readFileSync(path, 'utf-8').includes('runbook v1'), "the erased memory's text has left the copy");
+          if (path) assert.ok(!copyText(path, MASTER).includes('runbook v1'), "the erased memory's text has left the copy");
           const again = await measured(h, () => attempt(A, 'runbook v1 + added on A', id));
           assert.equal(failText(again.value), refusedHere(ERASED), 'the same edit again gets the same, true text');
           assert.deepEqual([again.requests, again.charged], [[], 0], 'refused here: the read found it gone, so nothing is asked');
@@ -1225,7 +1226,7 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
         assert.equal(failText(first.value), refusal(ERASED));
         assert.deepEqual(first.requests, [`one:${id}`], 'one read after the refusal tells which text is true');
         assert.equal(first.charged, 0, 'an erased memory is read without a charge');
-        if (path) assert.ok(!readFileSync(path, 'utf-8').includes('plan v1'), "the erased memory's text has left the copy");
+        if (path) assert.ok(!copyText(path, MASTER).includes('plan v1'), "the erased memory's text has left the copy");
         assert.equal(text(await A.recall(), id), undefined, 'the recall shows it gone');
         const again = await measured(h, () => attempt(A, 'plan v1 + added on A', id));
         assert.equal(failText(again.value), refusedHere(ERASED), 'the same edit again gets the same, true text');
@@ -1325,18 +1326,18 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
       await computer(h, undefined).remember('third note v2 on B', { cellId: three });
       await eraseElsewhere(h, three);
       assert.equal(await A.recallOne(one), null);
-      assert.ok(!readFileSync(pathA, 'utf-8').includes('first private note'), 'gone from the copy after the read');
+      assert.ok(!copyText(pathA, MASTER).includes('first private note'), 'gone from the copy after the read');
       const recipient = deriveIdentity(new Uint8Array(32).fill(92));
       const shared = await A.share({ cellId: two, recipientRecord: encodeIdentityRecord(recipient.identityRecord), recipientPinnedAgentIdHashHex: toHex(recipient.agentIdHash) }).then(
         () => 'shared',
         (e: { code?: string }) => e.code,
       );
       assert.equal(shared, 'cell_not_found');
-      assert.ok(!readFileSync(pathA, 'utf-8').includes('second private note'), 'gone from the copy after the share');
+      assert.ok(!copyText(pathA, MASTER).includes('second private note'), 'gone from the copy after the share');
       // A later session, whose copy still holds the third: its edit's first read finds nothing.
       const A2 = computer(h, pathA);
       assert.equal(failText(await attempt(A2, 'third note + added on A', three)), refusal(ID_USED));
-      assert.ok(!readFileSync(pathA, 'utf-8').includes('third private note'), "gone from the copy after the edit's read");
+      assert.ok(!copyText(pathA, MASTER).includes('third private note'), "gone from the copy after the edit's read");
     } finally {
       await h.close();
     }
@@ -1395,7 +1396,7 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
       assert.equal(await A.remember('recipe written again on A', { cellId: id }).then(() => 'stored'), 'stored');
       release();
       assert.equal(await read, null, 'the read answers what it found');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('recipe written again on A'), 'the version written meanwhile stays in the copy');
+      assert.ok(copyText(pathA, MASTER).includes('recipe written again on A'), 'the version written meanwhile stays in the copy');
     } finally {
       await h.close();
     }
@@ -1417,7 +1418,7 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
       );
       assert.equal(shared, 'cell_not_found', 'setup: the share is refused');
       assert.equal(failText(await attempt(computer(h, pathA), 'contacts + added', id)), refusal(ID_USED), 'a new session');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('contacts v1'), 'the copy still holds it');
+      assert.ok(copyText(pathA, MASTER).includes('contacts v1'), 'the copy still holds it');
     } finally {
       await h.close();
     }
@@ -1456,7 +1457,7 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
         assert.equal((await A.recallOne(id))?.plaintext, 'log written again on B', 'setup: a read puts it in the copy');
         release();
         assert.equal(await first, via === 'a share' ? 'cell_not_found' : refusal(ERASED), 'each answers what its read found');
-        assert.ok(readFileSync(pathA, 'utf-8').includes('log written again on B'), 'the newer version stays in the copy');
+        assert.ok(copyText(pathA, MASTER).includes('log written again on B'), 'the newer version stays in the copy');
       } finally {
         await h.close();
       }
@@ -1558,7 +1559,9 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
       copy[id]!.seq = '01';
       writeFileSync(pathA, JSON.stringify(copy));
       const r2 = await measured(h, () => computer(h, pathA).recall());
-      assert.deepEqual(r2.requests, ['list', `delta(0)+${id}`], 'a copy entry at "01" is not the listed "1"');
+      // From 0.16.0 the entry's number is sealed with it, so an entry altered to "01" does not open at all: the copy holds
+      // nothing, and the memory is read again, with no listing asked for an empty copy.
+      assert.deepEqual(r2.requests, [`delta(0)+${id}`], 'a copy entry at "01" is not the listed "1"');
       const marks = join(dir, `marks-${randomBytes(4).toString('hex')}`, 'seq.json');
       mkdirSync(join(marks, '..'), { recursive: true });
       writeFileSync(marks, JSON.stringify({ [id]: { seq: '007' } })); // the file is this identity's: keyed by cell id
@@ -1576,9 +1579,14 @@ describe('PC-RECALL-VERSIONS: the copy file, cells that cannot be read, and the 
     const h = await hosted();
     try {
       const { pathA, ids } = await twoComputers(h);
-      // The file as every release since the copy began writes it: {cellId: {cellId, plaintext, seq, commitmentHash}}.
-      const file = JSON.parse(readFileSync(pathA, 'utf-8')) as Record<string, Record<string, unknown>>;
-      assert.deepEqual(Object.keys(file[ids[0]!]!).sort(), ['cellId', 'commitmentHash', 'plaintext', 'seq'], 'setup: the shape');
+      // The file as every release before 0.16.0 wrote it, {cellId: {cellId, plaintext, seq, commitmentHash}}, made here
+      // from the sealed copy this release writes (`commitmentHash`, `sealed`, `seq`), opened with the key.
+      const sealed = JSON.parse(readFileSync(pathA, 'utf-8')) as Record<string, { seq: string; commitmentHash: string }>;
+      assert.deepEqual(Object.keys(sealed[ids[0]!]!).sort(), ['commitmentHash', 'sealed', 'seq'], 'setup: the shape');
+      const texts = openIndependently(pathA, MASTER);
+      const file: Record<string, Record<string, unknown>> = Object.fromEntries(
+        Object.entries(sealed).map(([id, e]) => [id, { cellId: id, plaintext: texts.get(id), seq: e.seq, commitmentHash: e.commitmentHash }]),
+      );
       delete file[ids[1]!]!.commitmentHash; // an entry without a version is not loaded
       file[ids[2]!]!.commitmentHash = 'a'.repeat(64); // a version the endpoint does not hold
       file[ids[2]!]!.plaintext = 'a stale text';
@@ -1604,7 +1612,7 @@ describe('PC-RECALL-VERSIONS: the copy file, cells that cannot be read, and the 
       assert.deepEqual(r.requests, ['list', 'delta(2)+'], 'asked for, nothing came back');
       assert.equal(text(r.value, ids[0]!), undefined, 'left out, as a full recall leaves it out');
       assert.equal(text(await computer(h, undefined).recall(), ids[0]!), undefined, 'control: the full recall leaves it out');
-      assert.ok(!readFileSync(pathA, 'utf-8').includes('memory 0 v1'), 'the old version is not kept');
+      assert.ok(!copyText(pathA, MASTER).includes('memory 0 v1'), 'the old version is not kept');
       h.unreadable.clear();
       assert.equal(text(await A.recall(), ids[0]!), 'memory 0 v2, edited on B');
     } finally {
@@ -1678,7 +1686,7 @@ describe('PC-RECALL-VERSIONS: a local write while the listing is in flight', () 
         const z = `${'e'.repeat(31)}0`;
         if (what === 'remember') await A.remember('written while the listing was held', { cellId: z });
         else await A.forget(ids[0]!);
-        const disk = readFileSync(pathA, 'utf-8');
+        const disk = copyText(pathA, MASTER);
         assert.ok(what === 'remember' ? disk.includes('written while the listing was held') : !disk.includes('memory 0 v1'), 'positive control');
         h.holdList = undefined;
         const lists = h.log.length;
@@ -1686,7 +1694,7 @@ describe('PC-RECALL-VERSIONS: a local write while the listing is in flight', () 
         const cells = await inFlight;
         // The write landed before the delta's snapshot was taken, so the recall did not have to run again.
         assert.deepEqual(h.log.slice(lists).filter((q) => q.startsWith('list')), [], 'one listing for this recall');
-        const after = readFileSync(pathA, 'utf-8');
+        const after = copyText(pathA, MASTER);
         // The write landed before the snapshot the delta is checked against, so this recall still applies it.
         assert.equal(text(cells, ids[1]!), 'memory 1 v2, edited on B', "B's edit reaches this very recall");
         assert.ok(after.includes('memory 1 v2, edited on B'));
@@ -1757,7 +1765,7 @@ describe('PC-RECALL-VERSIONS: a local write while the delta answer is in flight'
       assert.ok(r.value instanceof SaihmEndpointError, String(r.value));
       assert.deepEqual([r.value.status, r.value.code, r.value.message], [409, 'recall_interrupted', INTERRUPTED]);
       assert.equal(r.requests.filter((q) => q === 'list').length, COPY_RECALL_ATTEMPTS, 'tried exactly that often');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('memory 0 v1'), 'the copy still holds what it held');
+      assert.ok(copyText(pathA, MASTER).includes('memory 0 v1'), 'the copy still holds what it held');
       // A's mark for the cell is where its copy and its last answer are: an edit of the old text is refused as stale.
       const edit = await A.remember('memory 0 v1 + added on A', { cellId: ids[0]! }).then(() => 'stored', (e: { code?: string }) => e.code);
       assert.equal(edit, 'BLIND_STALE_SEQ');
@@ -1780,10 +1788,10 @@ describe('PC-RECALL-VERSIONS: a local write while the delta answer is in flight'
       holdDeltas(h, 1, async () => {
         assert.equal(h.log.at(-1), `delta(0)+${x}`, 'setup: the held answer is the empty copy delta');
         await C.remember('WRITTEN WHILE THE FIRST RECALL WAS IN FLIGHT', { cellId: z });
-        assert.ok(readFileSync(pathC, 'utf-8').includes('WRITTEN WHILE THE FIRST RECALL WAS IN FLIGHT'), 'positive control');
+        assert.ok(copyText(pathC, MASTER).includes('WRITTEN WHILE THE FIRST RECALL WAS IN FLIGHT'), 'positive control');
       });
       const cells = await C.recall();
-      assert.ok(readFileSync(pathC, 'utf-8').includes('WRITTEN WHILE THE FIRST RECALL WAS IN FLIGHT'), 'the write stays in the copy');
+      assert.ok(copyText(pathC, MASTER).includes('WRITTEN WHILE THE FIRST RECALL WAS IN FLIGHT'), 'the write stays in the copy');
       assert.equal(text(cells, z), 'WRITTEN WHILE THE FIRST RECALL WAS IN FLIGHT');
       assert.equal(text(cells, x), 'a memory written elsewhere');
     } finally {
@@ -1837,7 +1845,7 @@ describe('PC-RECALL-VERSIONS: a seq mark moves only with the content this comput
       const { A, B, pathA, ids } = await twoComputers(h);
       await B.remember('memory 0 v2, edited on B', { cellId: ids[0]! });
       assert.equal((await A.recallOne(ids[0]!))?.plaintext, 'memory 0 v2, edited on B');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('memory 0 v2, edited on B'), 'the copy holds the answered version');
+      assert.ok(copyText(pathA, MASTER).includes('memory 0 v2, edited on B'), 'the copy holds the answered version');
       const r = await measured(h, () => A.recall());
       assert.deepEqual(r.requests, ['list', 'delta(3)+'], 'so the next recall reads nothing again');
       const mtime = statSync(pathA, { bigint: true }).mtimeNs;
@@ -1848,19 +1856,20 @@ describe('PC-RECALL-VERSIONS: a seq mark moves only with the content this comput
     }
   });
 
-  it('a cell erased here and written again elsewhere: the recall leaves it out and its mark does not move', async () => {
+  it('a cell erased here and written again elsewhere: the recall returns the newer version (0.16.0), and its mark moves to it', async () => {
     const h = await hosted();
     try {
       const { A, B, pathA, ids } = await twoComputers(h);
       await A.forget(ids[0]!); // this identity's erasure feed now names it
       await B.remember('written again on B after the erasure', { cellId: ids[0]! });
       const cells = await A.recall();
-      assert.equal(text(cells, ids[0]!), undefined, 'the erasure keeps winning here');
-      assert.ok(!readFileSync(pathA, 'utf-8').includes('written again on B'), 'and the copy does not hold it');
-      // A erased it, and has not read B's version since: a write of its own is refused as stale (here, see the R16 tests).
+      // Before 0.16.0 the erasure kept winning here; the endpoint served this version after the erasure, so it is newer.
+      assert.equal(text(cells, ids[0]!), 'written again on B after the erasure', 'the newer version is recalled');
+      assert.ok(copyText(pathA, MASTER).includes('written again on B'), 'and the copy holds it');
+      // Read here since the erasure: an edit of it goes at the next number after that version, as any other.
       const edit = await A.remember('written on A', { cellId: ids[0]! }).then(() => 'stored', (e: { code?: string }) => e.code);
-      assert.equal(edit, 'BLIND_STALE_SEQ');
-      assert.equal(await truth(h, ids[0]!), 'written again on B after the erasure');
+      assert.equal(edit, 'stored');
+      assert.equal(await truth(h, ids[0]!), 'written on A');
     } finally {
       await h.close();
     }
@@ -1943,7 +1952,7 @@ describe('PC-RECALL-VERSIONS: a seq mark moves only with the content this comput
       const bad = { mldsaPubKey: 'zz', mlkemPubKey: 'zz', mlkemPubKeySelfSig: 'zz' };
       const r = await A.share({ cellId: ids[0]!, recipientRecord: bad, recipientPinnedAgentIdHashHex: 'zz' }).then(() => 'shared', (e: { code?: string }) => e.code);
       assert.equal(r, 'bad_recipient', 'setup: refused after the read');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('memory 0 v2, edited on B'), 'the copy holds the version read');
+      assert.ok(copyText(pathA, MASTER).includes('memory 0 v2, edited on B'), 'the copy holds the version read');
     } finally {
       await h.close();
     }
@@ -1958,7 +1967,7 @@ describe('PC-RECALL-VERSIONS: a seq mark moves only with the content this comput
       h.rememberFault = () => ({ status: 503, body: { error: 'busy' } });
       const r = await A2.remember('memory 0 v3 from A', { cellId: ids[0]! }).then(() => 'stored', (e: { code?: string }) => e.code);
       assert.equal(r, 'busy', 'setup: the write is refused after its read');
-      assert.ok(readFileSync(pathA, 'utf-8').includes('memory 0 v2, edited on B'), 'the copy holds the version read');
+      assert.ok(copyText(pathA, MASTER).includes('memory 0 v2, edited on B'), 'the copy holds the version read');
     } finally {
       await h.close();
     }
@@ -2018,7 +2027,7 @@ const recipientOf = (fill: number) => {
  * until a read here shows the memory live again.
  */
 describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased is refused here, and asks nothing', () => {
-  it('copy on: erased on this device, saved again elsewhere: every edit here is refused here, before and after a recall', async () => {
+  it('copy on: erased on this device, saved again elsewhere: refused here until a recall shows the newer version (0.16.0, as with the copy off)', async () => {
     const h = await hosted();
     try {
       const A = computer(h, copyPath('A'));
@@ -2030,13 +2039,16 @@ describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased i
       await A.forget(id);
       // B read it before the erasure, so its edit goes at the next number and the endpoint stores it: the memory is back.
       assert.equal(await attempt(B, 'plan written again on B', id), 'stored', 'setup: saved again elsewhere');
-      for (const when of ['at once', 'after a recall', 'again after another']) {
-        if (when !== 'at once') assert.equal(text(await A.recall(), id), undefined, "this device's erasure keeps winning in its recall");
-        const r = await measured(h, () => attempt(A, 'plan v1 + added on A', id));
-        assert.equal(failText(r.value), refusedHere(ERASED), when);
-        assert.deepEqual([r.calls, r.charged], [0, 0], `${when}: nothing asked, nothing charged`);
-      }
+      const r = await measured(h, () => attempt(A, 'plan v1 + added on A', id));
+      assert.equal(failText(r.value), refusedHere(ERASED), 'at once');
+      assert.deepEqual([r.calls, r.charged], [0, 0], 'at once: nothing asked, nothing charged');
       assert.equal(await truth(h, id), 'plan written again on B', "nothing of A's was stored");
+      // Before 0.16.0 this device's erasure kept winning in its recall, so every edit stayed refused. Now the recall shows
+      // the version B saved after the erasure, and from then on an edit of it is checked as any other.
+      const seen = await A.recall();
+      assert.equal(text(seen, id), 'plan written again on B');
+      assert.equal(await editFrom(A, seen, id, 'added on A'), 'stored');
+      assert.equal(await truth(h, id), 'plan written again on B + added on A');
     } finally {
       await h.close();
     }
@@ -2082,7 +2094,7 @@ describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased i
         assert.equal(failText(again.value), refusedHere(ERASED));
         assert.deepEqual([again.calls, again.charged], [0, 0], 'then nothing is asked');
         assert.equal(await truth(h, id), undefined, 'the erasure stands');
-        if (path) assert.ok(!readFileSync(path, 'utf-8').includes('todo v1'), 'and its text has left the copy');
+        if (path) assert.ok(!copyText(path, MASTER).includes('todo v1'), 'and its text has left the copy');
       } finally {
         await h.close();
       }
@@ -2103,7 +2115,7 @@ describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased i
         }
         // The read after the first refusal moved no mark and put nothing in the copy: B's version was never seen here.
         assert.equal(await truth(h, id), 'rota v2, edited on B', "B's version is kept");
-        if (path) assert.ok(!readFileSync(path, 'utf-8').includes('rota v2'), 'the copy holds only what A saw');
+        if (path) assert.ok(!copyText(path, MASTER).includes('rota v2'), 'the copy holds only what A saw');
         assert.equal(await editFrom(A, await A.recall(), id, 'added on A'), 'stored', 'recalled, then edited: stored');
       } finally {
         await h.close();
@@ -2322,7 +2334,7 @@ describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased i
       hold.release();
       // The answers crossed: the one that found it gone arrived last, so it is taken as erased until a read settles it.
       assert.equal(failText(await edit), refusedHere(ERASED));
-      assert.ok(readFileSync(pathA, 'utf-8').includes('rules written again on B'), 'the version read meanwhile stays in the copy');
+      assert.ok(copyText(pathA, MASTER).includes('rules written again on B'), 'the version read meanwhile stays in the copy');
       const settled = await A2.recallOne(id);
       assert.equal(await attempt(A2, `${settled!.plaintext} + added on A`, id), 'stored');
     } finally {
@@ -2372,7 +2384,7 @@ describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased i
       h.oneFault = () => ({ status: 200, body: { found: true } }); // no envelope
       assert.equal(failText(await attempt(A, 'budget v1 + added', id)), refusal(CHANGED_SINCE));
       h.oneFault = undefined;
-      assert.ok(readFileSync(pathA, 'utf-8').includes('budget v1'), 'not taken for gone: the copy keeps what it held');
+      assert.ok(copyText(pathA, MASTER).includes('budget v1'), 'not taken for gone: the copy keeps what it held');
       assert.equal(await editFrom(A, await A.recall(), id, 'added on A'), 'stored', 'nor known erased: recalled, then edited');
     } finally {
       await h.close();

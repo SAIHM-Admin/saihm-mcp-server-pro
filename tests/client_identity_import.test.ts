@@ -187,7 +187,7 @@ test('an EMPTY default key file is named as holding no secret, never as absent',
       const { e, m } = message(() => withEnv({ SAIHM_HOME: home }, () => resolveIdentityFromEnv()));
       assert.ok(e instanceof SaihmConfigError);
       assert.match(m, /holds no secret/);
-      assert.doesNotMatch(m, /not there|Join SAIHM/);
+      assert.doesNotMatch(m, /not there|Join SAIHM|Add SAIHM/);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

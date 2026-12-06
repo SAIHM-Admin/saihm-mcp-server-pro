@@ -26,12 +26,13 @@ import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { WireEnvelope } from '@saihm/client-pro';
 import { SaihmProClient } from '../src/client.js';
+import { copyText } from './recall_copy_view.js';
 
 // The erasure feed's root derives from the IDENTITY's directory - `SAIHM_ERASURE_FEED_DIR`, then
 // `SAIHM_HOME`, then `~/.saihm` - so a `forget()` in an unpinned test appends a REAL erasure line to
@@ -146,7 +147,8 @@ async function stack(shape: Shape): Promise<Stack> {
       new Uint8Array(32).fill(9),
       { tier: 'PRO', recallCachePath: cachePath },
     ),
-    onDisk: () => (existsSync(cachePath) ? readFileSync(cachePath, 'utf-8') : ''),
+    // The copy as its owner reads it (0.16.0): the file itself holds no memory text.
+    onDisk: () => (existsSync(cachePath) ? copyText(cachePath, new Uint8Array(32).fill(9)) : ''),
     hold: () => {
       holding = true;
       gate = new Promise<void>((r) => (open = r));

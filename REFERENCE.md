@@ -26,7 +26,7 @@ your assistant. Keep the key out of project and workspace settings, which can be
 with a repository. Your key is already active, so there is nothing to join: a join there
 makes no new key.
 
-**If a join stops before you approve it.** A join, from the command or from *"Join
+**If a join stops before you approve it.** A join, from the command or from *"Add
 SAIHM"*, writes your key when it starts, before you approve. If the join stops while it
 waits (the terminal closes, or the session ends), the key stays. Join again on the same
 machine and follow its steps: it uses that same key, so it is the same identity, and it
@@ -35,7 +35,7 @@ memory tools answer with its steps (an identity that was already active keeps wo
 (Ctrl+C) or end the session, and don't enter the code; it expires after the time the
 join shows. Keep the key file all the same: a later join on this machine uses it.
 
-**Your assistant asks first.** When a join would create a new key, the first *"Join SAIHM"*
+**Your assistant asks first.** When a join would create a new key, the first *"Add SAIHM"*
 answers with a question for you: whether you already have a SAIHM identity, on another
 machine or from an earlier session, and whether this environment's home directory is kept
 between sessions and used only by you.
@@ -43,6 +43,31 @@ Only a call after that question creates the key, even when the assistant says at
 you want a new one. A join that would refuse anyway (a temporary home or a CI runner's, a
 `SAIHM_HOME` with the shape of a key, a paid `SAIHM_TIER` with no identity here) says so before
 asking.
+
+**An agent in a company Enterprise plan does not join.** Its plan owner adds the agent's ID
+to a slot, and the agent signs in on that slot. Create the agent's key on the computer where
+its AI client runs, with `npx -y @saihm/mcp-server-pro identity-record --create`: it writes
+the key file in `SAIHM_HOME` (`~/.saihm` by default, mode 600) with no device sign-in, shows
+its full path, then prints the identity record as `identity-record` does. The record's
+`agentIdHash`, all 64 characters, is the agent ID to give the plan owner; the status text
+shows only its first 16. The command creates nothing where an identity is already set: an
+identity token, `SAIHM_MASTER_SECRET_FILE`, `SAIHM_MASTER_SECRET_HEX` or a key file already
+in `SAIHM_HOME`, which it never overwrites. Run `identity-record` without `--create` for
+that identity's agent ID. Like a join, it refuses a temporary home or a CI runner's.
+
+In the client's settings, name the key file with `SAIHM_MASTER_SECRET_FILE` (its full path)
+and leave `SAIHM_TIER` unset: once the slot is filled, the client finds the plan at sign-in.
+With `SAIHM_SELF_JOIN=0`, the key file in `SAIHM_HOME` is read only when
+`SAIHM_MASTER_SECRET_FILE` names it, and you set `SAIHM_TIER` to `FREE`: the client switches
+to the slot's plan at sign-in. Until the owner fills the slot, a memory call says the key is
+set up for a company Enterprise plan.
+
+The command also writes `enterprise.<first 16 characters of the agent ID>.json` beside the
+key, a marker that holds no secret. While it is there, a join on that key starts no free
+activation and, until the plan is found, answers that the key waits for its slot, and a
+refused sign-in names the plan owner rather than a free join. To use the key as a personal
+identity instead, delete the marker. It belongs to that `SAIHM_HOME`: an identity brought
+elsewhere with `export-identity` does not carry it.
 
 ## Client setup in detail
 
@@ -66,8 +91,8 @@ Before you paste:
   not appear the first time, then restart the client.
 
 **Default endpoint.** From 0.11.2 the default endpoint is `https://saihm.net/mcp`. Versions 0.11.1 and
-earlier default to the previous host, `saihm.coti.global`, which is being retired: upgrade, or set
-`SAIHM_ENDPOINT_URL` explicitly. Every client block in the README sets it.
+earlier default to the previous host, `saihm.coti.global`, which serves SAIHM only until December 31,
+2026: upgrade, or set `SAIHM_ENDPOINT_URL` explicitly. Every client block in the README sets it.
 
 ### Claude Code (Anthropic)
 
@@ -175,6 +200,89 @@ The README's block for other clients is the generic MCP form. Add the `"saihm"` 
 inside the existing `mcpServers` object rather than replacing it. If your client documents
 a start-up time, give it about a minute, in the unit its documentation gives.
 
+### Adding another client on this computer
+
+`npx -y @saihm/mcp-server-pro add-client CLIENT` adds SAIHM to another AI client on this
+computer, with the settings of the identity you already use, so the new client uses the
+same key and memory with no second join. Run it in a terminal with the same `SAIHM_*`
+values your first client sets. It asks the endpoint nothing. `CLIENT` is one of these, and
+the entry goes in that client's user settings file:
+
+| `CLIENT` | Client | Settings file |
+|---|---|---|
+| `claude` | Claude Code | `~/.claude.json` |
+| `claude-desktop` | Claude Desktop | `claude_desktop_config.json` in `~/Library/Application Support/Claude` (macOS), `%APPDATA%\Claude` (Windows) or `~/.config/Claude` (Linux; `$XDG_CONFIG_HOME/Claude` when that is set) |
+| `cursor` | Cursor | `~/.cursor/mcp.json` |
+| `codex` | Codex CLI | `~/.codex/config.toml` (in `CODEX_HOME` when that is set) |
+| `gemini` | Gemini CLI | `~/.gemini/settings.json` |
+| `antigravity` | Antigravity CLI | `~/.gemini/config/mcp_config.json` |
+| `vscode` | VS Code | `mcp.json` in `~/Library/Application Support/Code/User` (macOS), `%APPDATA%\Code\User` (Windows) or `~/.config/Code/User` (Linux; `$XDG_CONFIG_HOME/Code/User` when that is set) |
+
+The entry is named `saihm`: `"command": "npx"`, `"args": ["-y", "@saihm/mcp-server-pro"]`
+and the `env` below, inside `mcpServers` (`servers` for VS Code), with `"type": "stdio"`
+for Claude Code and VS Code. An earlier `saihm` entry is replaced, so a second run leaves
+one, and the file's other entries stay; the file is written back with two-space
+indentation. When the file exists, it is first copied to `<file>.saihm-backup` beside it,
+and each run replaces that copy with the file as it was just before. The new content goes
+in by a temporary file and a rename, with the file's own permissions; a new file, and its
+folder when that is new, are readable only by you. When the settings file is a link, the
+file it points to is the one changed, and the backup goes beside that file.
+
+For Codex CLI, add-client creates `config.toml` when there is none, readable only by you,
+with the `[mcp_servers.saihm]` table and `startup_timeout_sec = 60`. It never changes a
+`config.toml` that is there already: it prints the table to paste at the end of the file,
+with the settings below, which gives the server a minute to start as the README's block
+does. If the file has a `saihm` entry already, remove it first with
+`codex mcp remove saihm`, which removes that entry and its settings and keeps your other
+settings. When a value has the shape of a key,
+passphrase or token, or holds a character add-client does not print, it names the settings
+instead.
+
+The `env` holds settings and paths, never a key:
+
+- `SAIHM_ENDPOINT_URL`, always: yours, or the default endpoint.
+- `SAIHM_MASTER_SECRET_FILE` and `SAIHM_HOME`, as full paths, when they are set. The default
+  key in `~/.saihm` needs neither: the new client finds it by itself.
+- `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD` for a stablecoin plan. Any other plan is found at
+  sign-in.
+- With `SAIHM_SELF_JOIN=0`: that setting, `SAIHM_TIER` (`FREE` unless you set one; a plan
+  paid by card or a slot in a company Enterprise plan is then found at sign-in),
+  `SAIHM_PAYMENT_METHOD` when it is set, and the key's full path as
+  `SAIHM_MASTER_SECRET_FILE`.
+- `SAIHM_RECALL_CACHE`, `SAIHM_SESSION_CACHE` and `SAIHM_ERASURE_FEED`, each when it is set
+  to `0`, so the new client keeps no recall copy, kept sign-in or erasure feed either.
+
+Nothing else is copied: add any other setting, such as `SAIHM_RECALL_CACHE_PATH`, to the
+new client's entry yourself.
+
+It prints the file it wrote, the names of the settings it set (never their values) and
+the backup's name. Restart the new client and say *"Recall my SAIHM memories."* Do not
+join again in it.
+
+It writes nothing, and says why, when:
+
+- the identity comes from `SAIHM_IDENTITY` and `SAIHM_IDENTITY_PASSPHRASE`, or from
+  `SAIHM_MASTER_SECRET_HEX`, which carry the key itself. Set the token's two values in the
+  new client's settings yourself (its environment or secrets, never a file in a
+  repository), or keep the key in a file only you can read and name it with
+  `SAIHM_MASTER_SECRET_FILE` in both clients.
+- `SAIHM_MASTER_SECRET_FILE` or `SAIHM_HOME` holds what looks like a key, passphrase or
+  token rather than a path (with `SAIHM_SELF_JOIN=0`, so does the path of your home
+  folder). The message names the setting, never its value.
+- `SAIHM_MASTER_SECRET_FILE` names no file you can read.
+- `SAIHM_ENDPOINT_URL` is not a URL, or carries a user name or password.
+- there is no SAIHM identity on this computer yet. Join in one client first (say
+  *"Add SAIHM"*), then add the others. With `SAIHM_SELF_JOIN=0`, run it with the settings
+  the first client uses.
+- the settings file is not a JSON object: it does not parse as JSON (a file with comments
+  does not), or its `mcpServers` (`servers` for VS Code) is not an object. The file is left
+  as it is: add the block from the README by hand.
+- the settings file cannot be reached: its path runs through a link to nothing, a link
+  loop or a file. Fix that path, then run it again.
+- Codex CLI's `config.toml` is there already. It prints the table to paste, as above.
+
+Any other `CLIENT`, or more than one, is refused with the list of names.
+
 ### Which clients are checked
 
 Before each release, the server is started from the README's configurations in Claude
@@ -247,7 +355,26 @@ identity record: one JSON document with your agent ID (`agentIdHash`) and your
 `FILE` it writes there, never over a file that exists and never into a folder that is not
 there; with no `FILE`, or `-`, it writes the document to stdout and what it is to stderr.
 It reads the identity a server started from this shell would use, as `export-identity`
-does, never creates one, and asks the endpoint nothing.
+does, and asks the endpoint nothing. Only `--create`, below, creates one.
+
+`npx -y @saihm/mcp-server-pro identity-record --create [FILE]` is for an agent in a
+company Enterprise plan (see [Joining in detail](#joining-in-detail)): it first creates
+this computer's key, with no device sign-in, then writes its record as above. `--create`
+goes before `FILE`. It writes two files in `SAIHM_HOME` (`~/.saihm` by default), each mode
+600 and never over a file that exists: the key, `free-identity.key`, and the plan mark,
+`enterprise.<first 16 characters of the agent ID>.json`, which holds no secret. Delete
+the mark to use the key as a personal identity. On stderr it shows the key's path and the
+mark's name; with `SAIHM_SELF_JOIN=0` it adds that the client's settings must name the key
+with `SAIHM_MASTER_SECRET_FILE`, since the default key file is not read then. It creates
+nothing, and writes no record, where an identity is already set (an identity token,
+`SAIHM_MASTER_SECRET_FILE`, `SAIHM_MASTER_SECRET_HEX` or a key file already in
+`SAIHM_HOME`; run it without `--create` for that identity's record), in a home marked
+temporary or a CI runner's (see [Temporary home directories](#temporary-home-directories)),
+or when `SAIHM_HOME` has the shape of a key. Wrong arguments, a `FILE` (or a link) that
+already exists, and a `FILE` that cannot be created (in a folder that is not there, or one
+you cannot write in, for example) are refused before any key is created. If the record still
+cannot be written to `FILE`, the key and its mark stay: run `identity-record` without
+`--create` to write it.
 
 The record holds no secret: nothing in it can read, change or erase your memory, so it can
 be sent to anyone. A colleague's agent uses it to share a memory with you: `saihm_share`
@@ -359,7 +486,8 @@ that runs local MCP servers, lets the server read both variables, and lets it re
 own secrets or environment settings, and add `SAIHM_EPHEMERAL_HOME=1` there if its home
 directory does not persist. A copy or sign-in already written on that host stays until
 you delete it: the `recall.` and `session.` files in `SAIHM_HOME` (`~/.saihm` by
-default). Use settings scoped to you alone, never ones shared with a
+default), except an unencrypted copy from a version before 0.16.0, which SAIHM deletes
+each time it starts. Use settings scoped to you alone, never ones shared with a
 team, in an environment only you use and for repositories you trust: the agent, and
 every command it runs, may be able to read them. Not verified on other hosts. Hosts
 that only connect to remote MCP servers cannot run this package.
@@ -373,7 +501,10 @@ listed under `SAIHM_EPHEMERAL_HOME` in [Configuration](#configuration)), or wher
 `SAIHM_EPHEMERAL_HOME` is set to anything but `0`/`false`/`no`/`off`. A key there would be
 lost with the session, or left where later jobs could read it. Join on your own computer
 instead, and bring the identity in; a CI job can take its own key file, as a secret file
-named by `SAIHM_MASTER_SECRET_FILE`. Nothing an agent passes to `saihm_join` overrides the
+named by `SAIHM_MASTER_SECRET_FILE`. For an agent in a company Enterprise plan, create its
+key with `identity-record --create` where a home is kept (see
+[Joining in detail](#joining-in-detail)), give the plan owner the agent ID it prints, and
+bring the key in the same way. Nothing an agent passes to `saihm_join` overrides the
 refusal; setting `SAIHM_EPHEMERAL_HOME=0` in the environment's settings does, and declares
 a home that is kept and that only you use, so set it only there. The `free-join` command
 reads it from its own environment, so a command-line setting overrides it there (a person
@@ -388,14 +519,14 @@ session.
 | No SAIHM tools appear, and no error anywhere | The client stopped waiting before `npx` finished its first download: keep the start-up setting in [your client's block](./README.md#add-saihm-to-your-ai-client). Then check the file is valid JSON |
 | Every other tool vanished too | The settings file is no longer valid JSON: a trailing comma, or non-breaking spaces (U+00A0) from a copy and paste. Claude Code may replace a broken `~/.claude.json` with a fresh one and keep the original under `~/.claude/backups/`: fix that copy and put it back |
 | The memory tools say the join is waiting for approval | Open the link the join gave, sign in, enter the code and approve. The join then finishes by itself, and the next memory call works |
-| A memory call fails with `verification_failed: no_free_entitlement` and says a free join may still be waiting for approval | This identity has no free memory yet: approve the join you started (in a terminal or another session), or say *"Join SAIHM"*, which reuses the key that is there and shows its link and code. A plan paid by card is found at sign-in; only a stablecoin plan needs `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD` |
-| `upgrade` says `already_subscribed` | The key already has a paid plan, so no second checkout was created. To change or cancel the plan, email ops@saihm.net with [billing] at the start of the subject |
+| A memory call fails with `verification_failed: no_free_entitlement` and asks *"Free join waiting?"* | This identity has no free memory yet: approve the join you started (in a terminal or another session), or say *"Add SAIHM"*, which reuses the key that is there and shows its link and code. A plan paid by card is found at sign-in; only a stablecoin plan needs `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD`. An agent in a company Enterprise plan does not join: its plan owner adds its agent ID to a slot. On a key that `identity-record --create` made, the message names only the plan owner, and the marker file to delete for a personal key (see [Joining in detail](#joining-in-detail)) |
+| `upgrade` says `already_subscribed` | The key already has a paid plan, so no second checkout was created. A plan bought with this key is changed or canceled in the billing portal, at the sign-in page the message names; when SAIHM cannot read that page's address, the message names ops@saihm.net instead (put [billing] at the start of the subject). A company Enterprise plan is changed by its plan owner, and a key that belongs to one gets no checkout |
 | "This key's plan is X, but your settings say Y", or "This key's X plan is paid through M" | That client's settings name a plan or payment method the key does not have. Remove `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD` from its settings to let SAIHM pick the plan, or set `SAIHM_TIER` to the plan the message names and, when it names one, `SAIHM_PAYMENT_METHOD` to its payment method |
-| "...found no active subscription for this key's X plan, and no free plan" (`plan_inactive`) | The plan lapsed or was canceled, or a renewal has not reached SAIHM yet. When a plan is active, the client switches to it on its own within the hour, or at the first sign-in after a restart (if the restart meets the sign-in limit, after the wait the limit names); to renew, email ops@saihm.net with [billing] at the start of the subject |
+| "...found no active subscription for this key's X plan, and no free plan" (`plan_inactive`) | The plan lapsed or was canceled, or a renewal has not reached SAIHM yet. When a plan is active, the client switches to it on its own within the hour, or at the first sign-in after a restart (if the restart meets the sign-in limit, after the wait the limit names); to renew, email ops@saihm.net with [billing] at the start of the subject, or, for a company Enterprise plan, ask its plan owner |
 | "SAIHM could not sign in: too many sign-ins in a short time" | The sign-in that starts a session, or renews it, met the endpoint's limit. Wait the time it names, then try again |
 | Tools appear but every call fails | `SAIHM_ENDPOINT_URL` unreachable |
 | Every call fails behind a proxy | In a hosted environment, allow the endpoint's host in its network settings; otherwise check `HTTPS_PROXY` (an `http://` URL) and `NO_PROXY`. A network that inspects TLS needs its CA certificate, from its administrator, in a file named by `NODE_EXTRA_CA_CERTS` |
-| "No SAIHM identity is configured" | Self-join is off (`SAIHM_SELF_JOIN=0`) and no identity is set here: set one, or remove that setting to join |
+| "No SAIHM identity is configured" | Self-join is off (`SAIHM_SELF_JOIN=0`) and no identity is set here: set one, or remove that setting to join. For a company Enterprise plan, create the key with `identity-record --create` instead, point `SAIHM_MASTER_SECRET_FILE` at it and set `SAIHM_TIER` to `FREE` (see [Joining in detail](#joining-in-detail)) |
 | A hosted session keeps asking to join | The environment has no identity of yours — see *Hosted agent environments* |
 | A different memory than you expected | This machine has its own key rather than yours |
 | `status` mentions `seq-state` | A small local safeguard file couldn't be read or written. Your memories are unaffected — see `SAIHM_SEQ_STATE_PATH` under [Configuration](#configuration) |
@@ -424,8 +555,8 @@ are.
 - **Encrypt before send** — `remember` encrypts client-side; `recall` decrypts
   client-side. The plaintext of your memories, your master secret and your
   key-encryption key are never sent to the endpoint. When the recall cache is on (by
-  default with a key file), your memories are also kept unencrypted on your device; see
-  Local recall cache below.
+  default with a key file), a copy of your memories is also kept on your device, encrypted
+  under a key derived from yours; see Local recall cache below.
 - **Post-quantum** — ML-DSA-65 for identity and signing, ML-KEM-768 for
   authenticated sharing, via
   [`@saihm/client-pro`](https://www.npmjs.com/package/@saihm/client-pro).
@@ -458,7 +589,7 @@ are.
 | Tenant isolation | Your `agentIdHash` (the JWT `sub`) namespaces your state; a write whose signed identity differs from the JWT is rejected. |
 | Authenticated sharing | Grantee public keys are pinned out-of-band and verified before any secret is bound to them; on the recipient side, `recallShared` pins the sharer's agent ID, checks that the sharer's key hashes to it before using that key, and verifies the share and cell signatures before returning any plaintext. |
 | Erasure | Destroying the endpoint-side wrapped DEK crypto-shreds the cell. |
-| Local recall cache | When the recall cache is on, every memory saved or read on this device and, after the first recall, all of your memories are also kept unencrypted in a mode-600 file in `SAIHM_HOME` (`~/.saihm` by default), one file shared by every process on the device that uses that key with the cache on. `forget` removes the memory from it, and `SAIHM_RECALL_CACHE` below says how to go without one. |
+| Local recall cache | When the recall cache is on, every memory saved or read on this device and, after the first recall, all of your memories are also kept in a mode-600 file in `SAIHM_HOME` (`~/.saihm` by default), one file shared by every process on the device that uses that key with the cache on. From 0.16.0 each entry is encrypted and authenticated under a key derived from your key-encryption key, and its memories are decrypted only in the process. A client older than 0.16.0 on the same key keeps its own unencrypted copy, which 0.16.0 deletes each time it starts; at a `SAIHM_RECALL_CACHE_PATH` both use, the older client writes the file unencrypted until 0.16.0 next loads it and encrypts it again. `forget` removes the memory from it, and `SAIHM_RECALL_CACHE` below says how to go without one. |
 | Kept sign-in | With the key file in `SAIHM_HOME`, the short-lived sign-in token is kept in a mode-600 file beside the key, for the next session on this device. It holds no key, is used only for the endpoint, identity, plan and payment method it was issued for, and expires on its own. To keep it in memory only, set `SAIHM_SESSION_CACHE` to `0` in every AI client and app that runs SAIHM with your key on this device: SAIHM then deletes the sign-in kept earlier, the next time it loads your key. |
 | Warm-start snapshots | Encrypted in this process under a fresh key per snapshot, which is wrapped under your key-encryption key and never stored unwrapped. The endpoint holds the ciphertext and the wrapped key. A forget that reaches your snapshots destroys them before it reports the erasure complete. |
 | Erasure cascade | Each `forget` appends one line to `$SAIHM_HOME/tenants/<agentIdHash>/erasures.ndjson`. The line carries the cell id, the identity and the time — never cell content — and, beside `complete: false`, the `reason` the forget returns: `not-found` means there was nothing (more) to erase, not a failed erasure. With your own cells followed (`SAIHM_EVENTS=1`), erasures made elsewhere are added as they are reported. |
@@ -484,22 +615,22 @@ the rest have working defaults.
 
 | Env | Required | Meaning |
 | --- | --- | --- |
-| `SAIHM_ENDPOINT_URL` | no | `https://…/mcp` (or `http://` for `127.0.0.1`/`localhost` only). **Defaults to `https://saihm.net/mcp`** — set it only to reach a different operator. Versions 0.11.1 and earlier defaulted to `saihm.coti.global`, which is being retired. |
+| `SAIHM_ENDPOINT_URL` | no | `https://…/mcp` (or `http://` for `127.0.0.1`/`localhost` only). **Defaults to `https://saihm.net/mcp`** — set it only to reach a different operator. Versions 0.11.1 and earlier defaulted to `saihm.coti.global`, which serves SAIHM only until December 31, 2026. |
 | `SAIHM_MASTER_SECRET_FILE` | see note | Path to a **mode-600** file holding the hex master secret. **The preferred way to supply a key**, because it keeps the key out of a config file that may be synced or shared. Takes precedence over `SAIHM_MASTER_SECRET_HEX`. Cannot be combined with `SAIHM_IDENTITY`. |
 | `SAIHM_IDENTITY` | see note | An identity token written by `export-identity`: your key, sealed. Set it with `SAIHM_IDENTITY_PASSPHRASE` to use that identity without a key file — see *Hosted agent environments*. Cannot be combined with either master-secret variable; blank counts as unset. |
 | `SAIHM_IDENTITY_PASSPHRASE` | with `SAIHM_IDENTITY` | The passphrase `export-identity` generated for that token. The two together are your identity: store them as secrets, never in a chat or a committed file. |
 | `SAIHM_MASTER_SECRET_HEX` | see note | The master secret inline, ≥ 64 hex characters (≥ 32 bytes), high-entropy, client-held, never sent. Prefer the file form: anything inline lands in the config file itself. |
 | `SAIHM_SELF_JOIN` | no | Controls the `saihm_join` onboarding tool — the one that answers *"Join SAIHM"* or *"Add SAIHM"*. **On by default**; set to `0` to remove it and expose only the canonical eight tools. |
 | `HTTPS_PROXY` / `NO_PROXY` | no | An HTTP proxy for reaching an `https://` endpoint, and the hosts to reach directly instead — `https_proxy`, or `HTTPS_PROXY` if that is unset (`HTTP_PROXY` is not used for https, as with npm and curl). Only an `http://` proxy URL is supported; any other fails with an error naming the setting rather than connecting directly. A network that inspects TLS presents its own certificate: get its CA certificate (PEM) from the network's administrator (never copy one from the connection itself), save it to a file and set `NODE_EXTRA_CA_CERTS` to that file's path in the server's environment; Node reads it at start. `NO_PROXY` (or `no_proxy`) takes `*`, host names, domain suffixes and ports. Loopback endpoints (`127.0.0.0/8`, `::1`, `localhost` and `*.localhost`) never use a proxy. Proxy credentials in the URL go to the proxy only and are never printed. |
-| `SAIHM_EPHEMERAL_HOME` | no | Says whether this environment's home directory is temporary, discarded when a session ends, or a CI runner's home that later jobs can reach. Set it (e.g. `1`) where it is: the join then refuses to create a key there (it would be lost, or left where those jobs could read it), and SAIHM keeps no recall copy and no sign-in there by default. A copy or sign-in already written there stays until you delete it: the `recall.` and `session.` files in `SAIHM_HOME` (`~/.saihm` by default). `0` declares a home that is kept and that only you use, and overrides a host's own signal: set it only there, never on a runner whose home later jobs can reach. Unset, SAIHM recognizes it where the host says so: `CLAUDE_CODE_REMOTE`, `GITHUB_ACTIONS` or `CI`, and on the runners that set no `CI`, by their own marker: Jenkins (`JENKINS_URL` with `BUILD_ID`), Azure Pipelines (`TF_BUILD`), TeamCity (`TEAMCITY_VERSION`), AWS CodeBuild (`CODEBUILD_BUILD_ARN`), Google Cloud Build (`BUILDER_OUTPUT`) and Bamboo (`bamboo_planKey`). On any other runner, and wherever the home folder outlives the job, set it to `1`. |
+| `SAIHM_EPHEMERAL_HOME` | no | Says whether this environment's home directory is temporary, discarded when a session ends, or a CI runner's home that later jobs can reach. Set it (e.g. `1`) where it is: the join then refuses to create a key there (it would be lost, or left where those jobs could read it), and SAIHM keeps no recall copy and no sign-in there by default. A copy or sign-in already written there stays until you delete it: the `recall.` and `session.` files in `SAIHM_HOME` (`~/.saihm` by default), except an unencrypted copy from a version before 0.16.0, which SAIHM deletes each time it starts. `0` declares a home that is kept and that only you use, and overrides a host's own signal: set it only there, never on a runner whose home later jobs can reach. Unset, SAIHM recognizes it where the host says so: `CLAUDE_CODE_REMOTE`, `GITHUB_ACTIONS` or `CI`, and on the runners that set no `CI`, by their own marker: Jenkins (`JENKINS_URL` with `BUILD_ID`), Azure Pipelines (`TF_BUILD`), TeamCity (`TEAMCITY_VERSION`), AWS CodeBuild (`CODEBUILD_BUILD_ARN`), Google Cloud Build (`BUILDER_OUTPUT`) and Bamboo (`bamboo_planKey`). On any other runner, and wherever the home folder outlives the job, set it to `1`. |
 | `SAIHM_HOME` | no | Where the identity file lives (`$SAIHM_HOME/free-identity.key`, mode 600), where per-restart bookkeeping is kept, and where the erasure feed is written unless `SAIHM_ERASURE_FEED_DIR` overrides it. Defaults to `~/.saihm`. Give a full path: a JSON config does not expand `~`, so `~/.saihm` there is a relative path, and a relative path (or one that begins with a space) is refused at start. Versions before 0.13.0 used it, under the server's working directory: a key made there is still there, so move it into the full path you set. |
 | `SAIHM_AUTH_HEADER` | no | `Bearer <JWT>`, used verbatim. **Omit to self-onboard** (recommended) — the client mints and refreshes its own token, so there is nothing to paste or re-paste. |
 | `SAIHM_SESSION_CACHE` | no | Keeps your sign-in between sessions on this device. **On by default** for the key file in `SAIHM_HOME` (the one a join creates), except where the home is temporary or kept for later jobs (see `SAIHM_EPHEMERAL_HOME`): after a sign-in, the token is kept in `$SAIHM_HOME/session.<first 16 characters of your agent ID>.json`, readable only by your user (mode 600), and a new session on this device uses it until it expires instead of signing in again. That makes one sign-in per device rather than one per session, so a team behind one office address signs in far less often. The file holds the sign-in token, which expires on its own, and the endpoint, agent ID, plan and payment method it was issued for. It holds no key, so it cannot make another sign-in. A session uses it only for that same endpoint, identity, plan and payment method, and only from a file of your user's that no one else can read; a token the service refuses is removed, and anything else is replaced at the next sign-in. To keep the sign-in in memory only, one per session as before 0.14.3, set `0` in every AI client and app that runs SAIHM with your key on this device. SAIHM then deletes the sign-in this identity kept here earlier when it next loads your key: that file only, and only while it holds a SAIHM sign-in for your agent ID. An identity token, an inline secret and a key file kept elsewhere sign in once per session either way. |
-| `SAIHM_TIER` | a plan paid in stablecoin; any self-onboard with `SAIHM_SELF_JOIN=0` | Plan label carried with each memory, among the details the service can see (`FREE`, `PRO`, …). Defaults to `FREE` while self-join is on (the default); set it with self-join off for every plan: `FREE` for the free plan or a plan paid by card, which the client then finds at sign-in. From 0.15.0 a plan on this key paid through Stripe or Paystack needs no setting: where the plan would otherwise be `FREE`, the client switches to it at sign-in and saves it in `$SAIHM_HOME/plan.<first 16 characters of your agent ID>.json` (mode 600) for the next session, and follows a later plan change. A paid value set here is kept as set and never switched; set one only for a plan the server does not report, such as one paid in stablecoin. An `export-identity` token carries its own, which a non-empty value here overrides. With self-join off and a static `SAIHM_AUTH_HEADER`, resolved via `status()`. |
+| `SAIHM_TIER` | a plan paid in stablecoin; any self-onboard with `SAIHM_SELF_JOIN=0` | Plan label carried with each memory, among the details the service can see (`FREE`, `PRO`, …). Defaults to `FREE` while self-join is on (the default); set it with self-join off for every plan: `FREE` for the free plan, a plan paid by card or a slot in a company Enterprise plan, which the client then finds at sign-in. From 0.15.0 a plan on this key paid through Stripe or Paystack needs no setting: where the plan would otherwise be `FREE`, the client switches to it at sign-in and saves it in `$SAIHM_HOME/plan.<first 16 characters of your agent ID>.json` (mode 600) for the next session, and follows a later plan change. A paid value set here is kept as set and never switched; set one only for a plan the server does not report, such as one paid in stablecoin. An `export-identity` token carries its own, which a non-empty value here overrides. With self-join off and a static `SAIHM_AUTH_HEADER`, resolved via `status()`. |
 | `SAIHM_PAYMENT_METHOD` | paid self-onboard with `SAIHM_TIER` set | Entitlement rail (`stripe`, `stablecoin`, …) for a paid plan named in `SAIHM_TIER` (a plan the client finds itself brings its own): `stripe` for the card checkout that `upgrade` prints, which keeps the key you have and its memories; `stablecoin` for a plan paid in stablecoin on [the join page](https://saihm.net/join), by a gasless signed authorization. Paying there starts a new identity with its own key, and the memories on a key you already have do not move to it, so upgrade an existing key with the card link. **Not used by the free tier.** Ignored when `SAIHM_AUTH_HEADER` is set. An identity token carries it; a non-empty value here overrides the token's. |
 | `SAIHM_SEQ_STATE_PATH` | no | Overrides where the anti-rollback bookkeeping is written. Running as an MCP server this is **on by default** at `$SAIHM_HOME/seq.<id>.json`; set it only to relocate it. The default location is ours to manage: if it can't be written, the tally stays in memory for the session and `status` says so. A location **you** set is yours: if it can't be written, calls fail and name the path, so a safeguard you asked for never goes quiet without telling you. `status` reports this as `seq-state=…` followed by `rollback-guard=persisting` (writes still work, so the next one rewrites the file) or `memory-only-this-run` (it retries at the next restart). Either way, if the file couldn't be READ at startup the safeguard starts from scratch and rebuilds as each memory is next read — so an older copy of a memory would not be caught during that window. At the default location that window is about accidental corruption rather than an attacker: writing to that file takes the same access that reads the identity key sitting beside it. Somewhere you relocate it to, that no longer follows — give it the protection you give `$SAIHM_HOME`. Give a full path: a relative one resolves against the server's working directory. |
-| `SAIHM_RECALL_CACHE` | no | Controls the recall cache: a copy of every memory saved or read on this device and, after the first recall, of all your memories, kept so that recall asks the service only for memories that are new or have changed, on this device or another. **On by default** when your key comes from a key file: the self-join identity file in `SAIHM_HOME`, or the file `SAIHM_MASTER_SECRET_FILE` names, wherever it is (from 0.14.3; before, only the first), as long as files can be written in `SAIHM_HOME` (where they cannot, recall fetches every memory, as with the copy off) and the home is not temporary or kept for later jobs (a hosted agent session or a CI runner, as `SAIHM_EPHEMERAL_HOME` describes: there a copy is made only at a `SAIHM_RECALL_CACHE_PATH` you set); `0` stops making one. Every process on this device that uses your key with the cache on writes the same file, so to keep no copy, set `0` in every AI client and app that runs SAIHM with your key on this device; the README's [How it works](./README.md#how-it-works) has the steps to turn the copy off everywhere and delete one already written. The copy is kept unencrypted, so recall can use it at once, in a file readable only by your user (mode 600) in `SAIHM_HOME`; `forget` removes a memory from it, and a memory erased from another device leaves it at the next successful recall. A memory erased on this device and then saved again elsewhere may not show in a recall here. |
-| `SAIHM_RECALL_CACHE_PATH` | no | Where the recall cache is written. **With a cache, a recall first checks each memory's version with the service and fetches only what is new or has changed since the last one; without a cache it fetches every memory, every time.** The cache is a file, so it survives a restart: only the very first run, which builds it, pays the full fetch. If the service offers no version check, the recall fetches every memory; if the check fails, the recall reports the error. It never answers from the cache unchecked. The cache defaults ON for an identity that boots from a key file: the one in `$SAIHM_HOME`, or one `SAIHM_MASTER_SECRET_FILE` names anywhere (from 0.14.3; before, only the first), except where the home is temporary or kept for later jobs (see `SAIHM_EPHEMERAL_HOME`), where only a path set here makes one. It is then written in `$SAIHM_HOME`, beside the sequence marks. For an identity token or an inline secret, which usually run where the home folder is not kept, it is OFF unless you set this, and the client says so once on its first recall. The copy is kept unencrypted, in a file only your user can read, so a recall can use it at once. `SAIHM_RECALL_CACHE=0` turns it off in every case, an explicit path included, and silences the notice. To keep no copy, set `SAIHM_RECALL_CACHE=0` in every AI client and app that runs SAIHM with your key on this device and delete the copy already written, in `$SAIHM_HOME` or at a path set here: the README's [How it works](./README.md#how-it-works) has the steps. Give a full path: a relative one resolves against the server's working directory. |
+| `SAIHM_RECALL_CACHE` | no | Controls the recall cache: a copy of every memory saved or read on this device and, after the first recall, of all your memories, kept so that recall asks the service only for memories that are new or have changed, on this device or another. **On by default** when your key comes from a key file: the self-join identity file in `SAIHM_HOME`, or the file `SAIHM_MASTER_SECRET_FILE` names, wherever it is (from 0.14.3; before, only the first), as long as files can be written in `SAIHM_HOME` (where they cannot, recall fetches every memory, as with the copy off) and the home is not temporary or kept for later jobs (a hosted agent session or a CI runner, as `SAIHM_EPHEMERAL_HOME` describes: there a copy is made only at a `SAIHM_RECALL_CACHE_PATH` you set); `0` stops making one. Every process on this device that uses your key with the cache on writes the same file, so to keep no copy, set `0` in every AI client and app that runs SAIHM with your key on this device; the README's [How it works](./README.md#how-it-works) has the steps to turn the copy off everywhere and delete one already written. The copy is kept in a file readable only by your user (mode 600) in `SAIHM_HOME`. From 0.16.0 it is encrypted under a key derived from your key, and named `recall.<first 16 characters of your agent ID>.sealed.json`; its memories are decrypted only in SAIHM's memory. Versions before 0.16.0 kept it unencrypted, as `recall.<first 16 characters of your agent ID>.json`: 0.16.0 deletes that file each time it starts, whatever this setting, and `status` then shows `old-recall-copy=removed`. A client older than 0.16.0 that still uses your key writes that file again, so the copy is encrypted throughout once every AI client and app that uses the key runs 0.16.0 or later (or keeps `SAIHM_RECALL_CACHE=0`). `forget` removes a memory from it, and a memory erased from another device leaves it at the next successful recall. A memory another device saves again under the id of one erased on this device appears here once a recall reads it, and the erased version never comes back. |
+| `SAIHM_RECALL_CACHE_PATH` | no | Where the recall cache is written. **With a cache, a recall first checks each memory's version with the service and fetches only what is new or has changed since the last one; without a cache it fetches every memory, every time.** The cache is a file, so it survives a restart: only the very first run, which builds it, pays the full fetch. If the service offers no version check, the recall fetches every memory; if the check fails, the recall reports the error. It never answers from the cache unchecked. The cache defaults ON for an identity that boots from a key file: the one in `$SAIHM_HOME`, or one `SAIHM_MASTER_SECRET_FILE` names anywhere (from 0.14.3; before, only the first), except where the home is temporary or kept for later jobs (see `SAIHM_EPHEMERAL_HOME`), where only a path set here makes one. It is then written in `$SAIHM_HOME`, beside the sequence marks. For an identity token or an inline secret, which usually run where the home folder is not kept, it is OFF unless you set this, and the client says so once on its first recall. The copy is kept in a file only your user can read, encrypted from 0.16.0 under a key derived from your key. Every version uses the file named here, so a copy an older version wrote there unencrypted is encrypted when 0.16.0 loads it, and `status` then shows `old-recall-copy=resealed`. While a client older than 0.16.0 uses the same path, it writes the file unencrypted again, and each switch between the versions costs the older client a full recall (on the free plan, from its allowance). `SAIHM_RECALL_CACHE=0` turns it off in every case, an explicit path included, and silences the notice. To keep no copy, set `SAIHM_RECALL_CACHE=0` in every AI client and app that runs SAIHM with your key on this device and delete the copy already written, in `$SAIHM_HOME` or at a path set here: the README's [How it works](./README.md#how-it-works) has the steps. Give a full path: a relative one resolves against the server's working directory. |
 | `SAIHM_STATE_DIR` | no | Where transient operator state (such as `checkout-url.txt`) is written. Does **not** relocate your identity or its bookkeeping. Give a full path: a relative one is refused at start. |
 | `SAIHM_ERASURE_FEED` | no | Controls the erasure feed — one line appended per `forget`, so a consumer can drop whatever it derived from that cell. **On by default**; set it to `0` in every AI client and app that runs SAIHM with your key on this device to write nothing. A feed already written stays until you delete it. Writing the line can never fail an erasure: the erasure is what you asked for and the line is a notification about it, so a feed that can't be written is reported beside the result and the erasure still stands. With `SAIHM_EVENTS=1`, `0` also means the own-cell kinds are never asked for, and while the endpoint offers them this process writes no `share-states.json` (the file would vouch for change files it does not write). |
 | `SAIHM_EVENTS` | no | Set to `1` to follow share events: from the moment the server starts, it long-polls the endpoint for shares made to you (new, updated, stale, ended, erased), and for changes to your own cells when the endpoint offers them (one process per identity and directory then writes `changes.ndjson`, rotating it and `erasures.ndjson`: see *Changes to your own cells* below). `saihm_recall` then returns a summary as `shareStates` when it lists memories, beside `shared`, with every entry when the call passes `shareEntries: true`, and the map is written to `share-states.json` beside the erasure feed for other processes to read (see *Following shares* below). **Off by default.** The map and the position in the feed survive a restart (see `SAIHM_SHARE_MAP_STORE`); a sender is marked verified only after a shared memory is read and its signature checked. Endpoints that do not offer events are left alone. |

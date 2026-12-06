@@ -25,10 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The latest Node 20 (`engines.node` is >=20.19) and the runtime `release.yml` publishes on.
-        # Not '20.19': tests/server_render_fence.test.ts pins a count from the Unicode data
-        # of later Node 20 releases.
-        node-version: ['20.x', '24.x']
+        # Every supported Node line (`engines.node` is >=24.13.1), including the runtime `release.yml`
+        # publishes on (24). The latest of each line, not its first release:
+        # tests/server_render_fence.test.ts pins a count from the Unicode data, which differs
+        # between releases.
+        node-version: ['24.x', '26.x']
     steps:
       - uses: actions/checkout@v6
       - name: Use Node.js ${{ matrix.node-version }}

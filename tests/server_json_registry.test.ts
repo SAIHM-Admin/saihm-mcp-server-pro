@@ -126,6 +126,11 @@ describe("RM2: the manifest cannot drift from the package it describes", () => {
     assert.equal(manifest.repository.source, "github");
     assert.match(manifest.repository.url, /^https:\/\/github\.com\/SAIHM-Admin\//);
   });
+
+  // 0.16.0: the npm author is the company, with its contact address and site (`npm view` reads it after publish).
+  it("the npm author is SAIHM, Inc., with its address and site", () => {
+    assert.deepEqual(pkg.author, { name: "SAIHM, Inc.", email: "ops@saihm.net", url: "https://saihm.net" });
+  });
 });
 
 describe("RM3: declared environment variables are real", () => {
@@ -151,11 +156,11 @@ describe("RM3: declared environment variables are real", () => {
     }
   });
 
-  it("SAIHM_TIER says a plan paid by card needs no setting, and self-join off needs it for every plan (0.15.0)", () => {
+  it("SAIHM_TIER says a plan paid by card or an Enterprise slot needs no setting, and self-join off needs it for every plan (0.15.0; slot 0.16.0)", () => {
     const tier = manifest.packages.flatMap((p: any) => p.environmentVariables ?? []).find((v: any) => v.name === "SAIHM_TIER");
     assert.equal(
       tier?.description,
-      "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). From 0.15.0 a plan paid by card needs no setting: the client finds it at sign-in. Set it for a stablecoin plan, and with SAIHM_SELF_JOIN=0 for every plan, FREE included. An export-identity token carries its own, which a non-empty value here overrides.",
+      "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). A plan paid by card (from 0.15.0) or a slot in a company Enterprise plan needs no setting: the client finds it at sign-in. Set it for a stablecoin plan, and with SAIHM_SELF_JOIN=0 for every plan: FREE for the free plan, a plan paid by card or an Enterprise slot, which the client then finds at sign-in. An export-identity token carries its own, which a non-empty value here overrides.",
     );
   });
 

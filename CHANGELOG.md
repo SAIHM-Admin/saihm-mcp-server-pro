@@ -2,6 +2,95 @@
 
 All notable changes to `@saihm/mcp-server-pro` are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.16.0] — 2026-12-06
+
+### Added
+- **Recall finds every word.** A recall query of several words finds the memories that
+  hold all of them, in any order and in any case; put a phrase in double quotes to find
+  that exact phrase. A query that matches nothing now says so, and how many memories it
+  searched; *"No memories stored."* means there are none.
+- **An agent's key for a company Enterprise plan.**
+  `npx -y @saihm/mcp-server-pro identity-record --create [FILE]` creates the agent's key
+  on its computer with no browser sign-in, marks it for the plan and writes its identity
+  record. The plan owner adds the record's agent ID to a slot. Where a SAIHM key is
+  already set up, it creates nothing and says so.
+- **A key waiting for its slot is not joined.** On a key that `identity-record --create`
+  made, with `SAIHM_TIER` unset or `FREE` and no plan found on the key yet, *"Add SAIHM"*
+  and `free-join` start no free activation. They say the key is waiting for the plan owner
+  to add it to a slot, and which file to delete to use it as a personal identity instead.
+- **Status shows a company Enterprise plan.** On a slot in a company Enterprise plan,
+  *"Show my SAIHM status"* has an `Enterprise plan` line, with the plan's period end
+  (`period-end=`) when the service gives one, and `saihm_status` returns an `enterprise`
+  field (`periodEnd`). Neither appears on any other plan.
+- **Plan refusals say who changes the plan.** When `upgrade` or a paid `join` finds a plan
+  already on the key, its refusal names where to change it: the billing portal's sign-in
+  page for a plan bought with the key (or ops@saihm.net when the page is not available),
+  and the plan owner for a company Enterprise plan, who adds or removes an agent's key.
+  The key that manages a company Enterprise plan is told it cannot buy one.
+- **`add-client` adds SAIHM to another AI client on this computer.**
+  `npx -y @saihm/mcp-server-pro add-client CLIENT` writes the SAIHM entry, with the
+  settings of the identity you already use, for Claude Code, Claude Desktop, Cursor,
+  Codex CLI, Gemini CLI, Antigravity CLI or VS Code. The new client uses the same key and
+  memory, with no second join. A copy of the settings file as it was is kept beside it,
+  and no key is ever written to it. For Codex CLI it creates `config.toml` when there is
+  none; when there is one, it leaves it as it is and prints the table to paste at the end
+  of that file, after `codex mcp remove saihm` removes any earlier entry.
+
+### Changed
+- **Your recall copy is encrypted on your device.** The copy that lets a recall fetch
+  only what changed is encrypted with a key derived from your identity's key, and its
+  memories are opened only in SAIHM's memory. It has a new name,
+  `recall.<first 16 characters of your agent ID>.sealed.json`. Each time SAIHM starts it
+  removes the unencrypted copy earlier versions kept, whatever your copy setting, and
+  *"Show my SAIHM status"* says so (`old-recall-copy=`). A copy at your own
+  `SAIHM_RECALL_CACHE_PATH` is encrypted when SAIHM loads it. While a client older than
+  0.16.0 still uses the same key, it writes its copy unencrypted again until it is
+  updated or keeps `SAIHM_RECALL_CACHE=0`.
+- **`upgrade` is for PRO and PRO_FAST.** A company Enterprise plan is not bought with
+  `upgrade`: its plan owner adds your agent ID to a slot, and `upgrade ENTERPRISE` says
+  so before it sends anything. An Enterprise plan on your key is still found and followed.
+- **`join` on the free plan names your options.** With no paid plan set, `join` answers
+  at once with the command for each route: `free-join` for the free plan, `upgrade PRO`
+  to pay by card, `SAIHM_TIER` with `SAIHM_PAYMENT_METHOD=stablecoin` for stablecoin, and
+  the plan owner for a company Enterprise plan.
+- **Sign-ins are renewed on time, whatever your clock says.** A computer whose clock is
+  off by up to an hour either way signs in about once an hour and never keeps using an
+  expired sign-in, and a plan's shorter sign-in is renewed before it expires.
+- The npm author is SAIHM, Inc.
+- Node.js 24.13.1 or later. Node.js 20 reached end of life on 2026-04-30, and 0.16.0 also moves past Node.js 22.
+- The README, REFERENCE and llms-install give *"Add SAIHM"* as the phrase that starts a join;
+  *"Join SAIHM"* still works. A new README section, *Connect an agent to a company
+  Enterprise plan*, shows how to create the agent's key with `identity-record --create`,
+  which agent ID to give the plan owner and what to put in the client's settings; REFERENCE
+  and llms-install carry the same steps.
+- To change or cancel a plan bought with your key, the README and REFERENCE point to the
+  billing portal, whose sign-in page `upgrade` names when the key already has a plan. A
+  company Enterprise plan is changed by its plan owner.
+
+### Fixed
+- **Two SAIHM processes creating this computer's key at the same moment keep one key.**
+  Each could write a key, and the later one replaced the earlier while its process was
+  still using it. Now the first key written is kept, and every process uses it.
+- **A memory saved again under an erased id appears.** On a device that keeps a recall
+  copy, a memory another device saved under the id of one erased here stayed out of
+  recalls while this device's erasure record named the id. It now appears once a recall
+  reads it, and the erased version itself never comes back. This closes the known
+  limitation listed under 0.13.0.
+- The README says to create Cline's `cline_mcp_settings.json`, and its folder, when the
+  Cline CLI has none yet.
+- REFERENCE and llms-install say that `saihm.coti.global`, the default endpoint of versions
+  0.11.1 and earlier, serves SAIHM only until December 31, 2026.
+- llms-install says not to set `SAIHM_TIER` to a plan paid by card, and the README says
+  that a colleague's agent reads what you share on its own plan: free, paid or a slot in a
+  company Enterprise plan.
+
+### Security
+- **Dependencies at fixed releases.** The lockfile moves the MCP library, the schema
+  library and the packages they bring in to fixed releases, and `npm audit --omit=dev`
+  reports none. `package.json` now asks for the schema library 4.6.6 or later, the first
+  fixed release, and the MCP library 1.23.0 or later, the first that reads this package's
+  tool schemas. The container image builds on Node.js 24.
+
 ## [0.15.0] — 2026-11-17
 
 After you pay, there is nothing to change: SAIHM finds the plan on your key and every
@@ -2358,6 +2447,7 @@ Initial public release.
 - API: `remember`, `recall`, `recallOne`, `forget`, `status`, `share`, `revokeShare`; `bootFromEnv()`; getters `agentIdHash`, `identityRecord`.
 - Endpoint hardening (HTTPS-only; loopback `http` permitted for local dev), signed monotonic anti-replay sequencing with optional mode-600 persistence, and a fully typed `SaihmEndpointError` surface.
 
+[0.16.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.16.0
 [0.15.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.15.0
 [0.14.4]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.14.4
 [0.14.3]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.14.3
@@ -2395,4 +2485,4 @@ Initial public release.
 [0.1.5]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.5
 [0.1.3]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.3
 [0.1.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.0
-[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.16.0...HEAD

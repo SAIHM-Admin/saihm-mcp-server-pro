@@ -1780,7 +1780,7 @@ test('server.ts: the erasure residual names the CACHE PATH in full, sentence and
     // The WHOLE line, anchored on the clause that FOLLOWS the path: a truncated path takes the
     // trailing clause with it, so this fails on the bug in the way `includes(cachePath)` would not.
     const m =
-      /\n {2}! .*plaintext may remain in (.+) until the next successful cache write$/.exec(f.text);
+      /\n {2}! .*the memory may remain in (.+) until the next successful cache write$/.exec(f.text);
     assert.ok(
       m,
       `the residual must render whole -- sentence, path, and closing clause. got: ${f.text}`,

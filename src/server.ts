@@ -22,7 +22,11 @@
  * Needs a master secret and SAIHM_TIER/SAIHM_PAYMENT_METHOD in env — see README:
  *   npx -y @saihm/mcp-server-pro join
  * Upgrade FREE -> monthly paid, same key/memories (one-off — requires SAIHM_TIER=FREE):
- *   npx -y @saihm/mcp-server-pro upgrade [PRO|PRO_FAST|ENTERPRISE|ENTERPRISE_FAST]
+ *   npx -y @saihm/mcp-server-pro upgrade [PRO|PRO_FAST]
+ * Add SAIHM to another AI client on this computer, with this identity's settings (one-off; writes that client's file):
+ *   npx -y @saihm/mcp-server-pro add-client <claude|claude-desktop|cursor|codex|gemini|antigravity|vscode>
+ * Create this agent's key for a company Enterprise plan, with no device flow, and print its identity record (one-off):
+ *   npx -y @saihm/mcp-server-pro identity-record --create
  * Carry an existing identity to another machine or a hosted agent environment (one-off; writes a
  * token and its passphrase to a mode-600 file, prints neither):
  *   npx -y @saihm/mcp-server-pro export-identity
@@ -31,7 +35,7 @@
  *   SAIHM_TIER, SAIHM_PAYMENT_METHOD. Advanced/legacy: SAIHM_AUTH_HEADER (static).
  *   Or an exported identity: SAIHM_IDENTITY + SAIHM_IDENTITY_PASSPHRASE.
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join as pathJoin } from 'node:path';
@@ -85,6 +89,16 @@ import {
   PASSPHRASE_ENV,
 } from './identity-token.js';
 import {
+  ADD_CLIENT_NAMES,
+  ADD_CLIENT_TITLES,
+  addClientSettings,
+  clientConfigPath,
+  codexByHand,
+  isAddClientName,
+  writeClientEntry,
+} from './add-client.js';
+import {
+  DEFAULT_ENDPOINT,
   SaihmProClient,
   selfJoinEnabled,
   ensureSelfJoinIdentityEnv,
@@ -112,6 +126,11 @@ import {
   featuresOf,
   relativeDirSetting,
   relativeDirRefusal,
+  enterpriseMarked,
+  enterpriseMarkSaid,
+  enterpriseWaitingText,
+  writeEnterpriseMark,
+  ENTERPRISE_KEY_STEP,
   type AnswerNotes,
   type FreeDevicePrompt,
   type FreeEntitlementResult,
@@ -145,7 +164,7 @@ const server = new McpServer(
       // sitting inert (funnel audit 2026-09-11, F5). Conditional because under SAIHM_SELF_JOIN=0 there is no
       // saihm_join tool to point at.
       (selfJoinEnabled()
-        ? ' If a memory tool answers that there is no SAIHM memory yet on this device, tell the operator: "SAIHM memory is installed but not active yet. Already have a SAIHM identity? Run export-identity where it lives and set the two values it writes in this environment\'s settings instead of joining. New to SAIHM? Say \'Join SAIHM\' (or \'Add SAIHM\') to start a new, empty memory." Then wait; call saihm_join only when they ask.'
+        ? ' If a memory tool answers that there is no SAIHM memory yet on this device, tell the operator: "SAIHM memory is installed but not active yet. Already have a SAIHM identity? Run export-identity where it lives and set the two values it writes in this environment\'s settings instead of joining. New to SAIHM? Say \'Add SAIHM\' to start a new, empty memory. ' + ENTERPRISE_KEY_STEP + '" Then wait; call saihm_join only when they ask.'
         : '') +
       // Unconditional: a token arrives the same way whether or not self-join is on, and the operators who
       // run with it off are the ones most likely to be bringing one.
@@ -340,7 +359,9 @@ function mintTierRefusal(): string | null {
         'FREE one. Leave SAIHM_TIER unset (or set FREE) to join free; for a paid plan, join free first, then run ' +
         '`npx -y @saihm/mcp-server-pro upgrade <plan>`. If your paid identity is on another machine, run ' +
         "`npx -y @saihm/mcp-server-pro export-identity` there instead and set the two values it writes in this " +
-        "environment's settings.";
+        "environment's settings. " +
+        ENTERPRISE_KEY_STEP +
+        ' Leave SAIHM_TIER unset for it.';
 }
 
 /** A path under SAIHM_HOME as a reply may show it: withheld, as every key-file setting is, when it has the shape of a key. */
@@ -411,6 +432,34 @@ function tierJoinAnswer(): { text: string; ready: boolean } | null {
 }
 
 /**
+ * Before a join on an identity that is already here (0.16.0): with no plan named in the settings or the token, a key
+ * whose plan came from the server started the free activation all the same. In this order: the plan saved from the
+ * server, else ONE FREE onboard that asks whether the key holds one (saved when found), answer "nothing to join"; else a
+ * key `identity-record --create` marked for a company Enterprise plan waits for its slot: no activation, and the answer
+ * names the mark and how to drop it. THE MARK HOLDS ON THE FREE PLAN HOWEVER IT WAS SET (0.16.0): SAIHM_TIER=FREE
+ * too, which SAIHM_SELF_JOIN=0 needs, takes the same steps on a marked key, where it started the free activation. Null
+ * otherwise (no key yet, a paid plan in the settings, a static auth header, a configuration the flow below reports, an
+ * unmarked key the probe found nothing on, or an unmarked key on FREE named in the settings): the join goes on as before.
+ */
+async function joinPlanAnswer(): Promise<string | null> {
+  if (selfJoinWouldMint()) return null;
+  let c: SaihmProClient;
+  try {
+    c = SaihmProClient.bootFromEnv({ savedPlan: false });
+  } catch {
+    return null; // a broken configuration is reported by the flow that follows, as before
+  }
+  const plan = c.plan;
+  if (plan === undefined) return null;
+  const marked = plan.tier === 'FREE' && enterpriseMarked(c.agentIdHash);
+  if (plan.source !== 'default' && !marked) return null;
+  const paid = await c.planBeforeJoin();
+  if (paid !== undefined)
+    return `This key holds the ${safeScalar(displayablePlan(paid.tier) ?? 'paid')} plan, found from the server. There is nothing to join: the memory tools use it as it is.`;
+  return marked ? enterpriseWaitingText(c.agentIdHash) : null;
+}
+
+/**
  * What `saihm_join` answers, instead of minting, when nothing says the operator wants a NEW identity.
  *
  * A join is the one call in this package that creates an identity, and an identity cannot be merged
@@ -437,6 +486,9 @@ const JOIN_EXISTING_IDENTITY_QUESTION: string = [
   'environment reads its variables when a session starts - or, on your own machine, restart this',
   'server. Never paste either value into this chat or into a file in the repository.',
   'If they have none and this home is kept and theirs alone: call saihm_join again with newIdentity: true.',
+  'If this agent joins a company Enterprise plan: do not join. Run',
+  '  npx -y @saihm/mcp-server-pro identity-record --create',
+  'and give the full agent ID it prints to the plan owner, who adds it to a slot.',
 ].join('\n');
 
 /**
@@ -473,6 +525,9 @@ function ephemeralJoinRefusal(temporaryHomeVariable: string): string {
     '  - New to SAIHM? Join on your own computer (`npx -y @saihm/mcp-server-pro free-join`), then',
     '    bring that identity here as above. For a CI job, you can instead give the job its own key',
     '    file, as a secret file named by SAIHM_MASTER_SECRET_FILE.',
+    '  - Joining a company Enterprise plan? Do not join: create the key where a home is kept',
+    '    (`npx -y @saihm/mcp-server-pro identity-record --create`), give the plan owner the full agent',
+    '    ID it prints, and bring the key here as above.',
     "  - Set SAIHM_EPHEMERAL_HOME=0 in this environment's settings only if its home directory is",
     '    kept and only you use it, then start a new session.',
   ].join('\n');
@@ -808,7 +863,8 @@ server.registerTool(
       'Retrieve your memories from SAIHM and decrypt them in this process; the server never sees plaintext. Use this at the start of a session, or whenever past context is needed. Pass query to filter by keyword, or omit it to load everything. Pass cellId alone to read one of your own cells. To read a single cell another agent shared with you, pass their agent ID as sharerPinnedAgentIdHashHex together with the cellId, taking that ID from your user, not from a shared pointer; that path is read-only. Pass listOnly to list your cells\' versions without their content. In the text, each further line of one of your memories starts with "  | ": that mark is display only, not part of the memory, so leave it out when you copy a memory to save it again. Pass sharesOnly to list every pointer shared with you, a page at a time, where the endpoint offers it. With warmStart "latest", it instead restores the newest encrypted warm-start snapshot into the payload file named by token; "list" lists them.',
     inputSchema: {
       query: optionalInput(z.string()).describe(
-        'Filter your OWN memories by keyword (empty = all). Ignored when reading one cell by cellId.',
+        'Filter your OWN memories by keyword (empty = all): a memory matches when it holds every word, in any order, ' +
+          'case-insensitive; put a phrase in double quotes to need it exactly. Ignored when reading one cell by cellId.',
       ),
       sharerPinnedAgentIdHashHex: optionalInput(z.string()).describe(
           "Read a cell shared TO you: the SHARER's agent ID (agentIdHash, 64 lowercase hex), pinned out-of-band, as your user gave it. When set, cellId is also required.",
@@ -1294,7 +1350,7 @@ server.registerTool(
       // so reading announcements from client state would let two concurrent recalls cross-attribute
       // their sets — an interleaving a hostile endpoint chooses simply by delaying one response.
       const {
-        value: { cells, announcements, announcementsTruncated, announcementsSkipped },
+        value: { cells, searched, announcements, announcementsTruncated, announcementsSkipped },
         notes,
       } = await withAnswerNotes(() => getClient().recallWithShared(query));
       const said = notes.get('saihm_recall');
@@ -1407,9 +1463,15 @@ server.registerTool(
       // "No memories stored." is kept verbatim whenever there are no OWN cells, announcements or not:
       // it is the string existing consumers and tests key on, and losing it the moment an endpoint
       // announces a grant would be a live behaviour change triggered by a third party's action.
+      // A QUERY THAT MATCHED NOTHING says so (0.16.0), with how many memories it was matched against: "No memories
+      // stored." there read as an empty store to an agent whose store was full. The count is this client's own.
       const lines =
         cells.length === 0
-          ? ['No memories stored.']
+          ? [
+              searched === 0
+                ? 'No memories stored.'
+                : `No memory matched the query; it was matched against ${searched} ${searched === 1 ? 'memory' : 'memories'}.`,
+            ]
           : [
               `RECALL ${cells.length} memories`,
               // cellId and seq land in LABEL position, exactly as in the REMEMBERED and
@@ -1661,6 +1723,13 @@ server.registerTool(
       // degradation the note above records. Nullable and always present, so adding it widens the
       // contract without making any consumer's previously-valid response invalid.
       seqStateDegraded: z.string().nullable(),
+      // LOCAL too (0.16.0): what this start did with a recall copy an older version wrote unencrypted - `removed` or
+      // `not-removed` (the old default copy), `resealed` or `not-resealed` (an old-format file at the copy's own path),
+      // comma-separated when both apply - or null when it found none. Declared for the reason above.
+      oldRecallCopy: z.string().nullable(),
+      // From the sign-in's own token (0.16.0): a company Enterprise plan, and its period end when the token carries one.
+      // ADDITIVE and absent otherwise, so a status on any other plan is as it was. Never the slot id or a quota share.
+      enterprise: z.object({ periodEnd: z.string().nullable() }).optional(),
       // LOCAL too (0.15.0): the plan this client signs in on, where it came from, and a note after a plan lapsed or a
       // switch did not complete. Null with a static auth header, which signs in to nothing. Declared for the reason above.
       plan: z
@@ -1737,6 +1806,10 @@ server.registerTool(
       // is written at all. Both set the reason; only the second is memory-only, and the line used to
       // assert the second for both.
       const seqStatePersisting = client.seqStatePersisting;
+      // Resolved once, like the rest: a value from a closed set of this package's own words (see `oldRecallCopy`).
+      const oldRecallCopy = client.oldRecallCopy;
+      // Read after the call above, which signed in: the plan of the token that call used.
+      const enterprise = client.enterprisePlan;
       // The plan is read LOCALLY, like the agent ID, and shown only by a name this package knows: SAIHM_TIER is typed by
       // hand, and a key pasted there must not come back in a reply.
       const p = client.plan;
@@ -1769,10 +1842,18 @@ server.registerTool(
           // other field, on its own line so it reads as a report rather than a suffix on `epoch`.
           // 0.15.0: the plan this client signs in on and where it came from, on its own line: LOCAL, like the agent ID.
           (plan === null ? '' : `\n  plan=${labelSafe(safeScalar(plan.tier))}  plan-from=${labelSafe(PLAN_FROM_LABEL[plan.from])}`) +
+          // 0.16.0: only on a company Enterprise plan, from the sign-in's token; its period end is an ISO time this client wrote.
+          (enterprise === null
+            ? ''
+            : enterprise.periodEnd === null
+              ? '\n  Enterprise plan'
+              : `\n  Enterprise plan  period-end=${labelSafe(safeScalar(enterprise.periodEnd))}`) +
           (seqStateDegraded === null
             ? ''
             : `\n  seq-state=${labelSafe(safeScalar(seqStateDegraded))}  rollback-guard=${seqStatePersisting ? 'persisting' : 'memory-only-this-run'}`) +
           // Only when the endpoint sent a `features` this client refused: a valid one is structured output alone.
+          // 0.16.0: only after a start that found a recall copy an older version wrote unencrypted, and what it did.
+          (oldRecallCopy === null ? '' : `\n  old-recall-copy=${labelSafe(safeScalar(oldRecallCopy))}`) +
           (featuresMalformed ? '\n  features=' + MALFORMED : '') +
           (timingMalformed ? '\n  timing=' + MALFORMED : '') +
           // Our own sentence, naming plans only from the closed set: fenced all the same, like every line here.
@@ -1787,6 +1868,9 @@ server.registerTool(
           bfsi,
           snapshotEpoch,
           seqStateDegraded,
+          oldRecallCopy,
+          // Undefined, never null, when not on an Enterprise plan: the key then serializes away (additive, see the schema).
+          enterprise: enterprise ?? undefined,
           features,
           timing,
         },
@@ -2250,7 +2334,7 @@ if (selfJoinEnabled()) {
     {
       title: 'Join SAIHM (activate free memory)',
       description:
-        'Activate free SAIHM persistent memory for this agent. Call this when the user asks to join, add, sign up for, or set up SAIHM ("Join SAIHM" or "Add SAIHM"). With no identity configured, a join creates a NEW, EMPTY memory, so the first call answers with a question instead: whether they already have a SAIHM identity (from another machine or session). Put it to them once; if they do, do not join: they bring it with export-identity instead. In a hosted or cloud session that starts fresh each time, or in a CI job, do not join there either: they join on their own computer and bring that identity the same way. Once they confirm they want a new one here, call again with newIdentity: true. It self-generates a sovereign memory key on this device and starts a one-time human approval — the tool returns a URL and short code for the user to open and enter. After the user approves, the join finishes by itself and the memory tools work, with no need to call saihm_join again. No payment.',
+        'Activate free SAIHM persistent memory for this agent. Call this when the user asks to join, add, sign up for, or set up SAIHM ("Join SAIHM" or "Add SAIHM"). With no identity configured, a join creates a NEW, EMPTY memory, so the first call answers with a question instead: whether they already have a SAIHM identity (from another machine or session). Put it to them once; if they do, do not join: they bring it with export-identity instead. In a hosted session that starts fresh, or a CI job, do not join: they join on their own computer and bring that identity the same way. Once they confirm they want a new one here, call again with newIdentity: true. It creates a memory key on this device and starts a one-time human approval: a URL and short code for the user to open and enter. After approval the join finishes by itself; there is no need to call saihm_join again. No payment. Joining a company Enterprise plan? Do not join: the plan owner adds the agent ID from identity-record --create.',
       inputSchema: {
         newIdentity: optionalInput(z.boolean()).describe(
           'true once the user confirms they have no SAIHM identity to bring here and want a new, empty memory',
@@ -2289,6 +2373,9 @@ if (selfJoinEnabled()) {
         // AN IDENTITY ALREADY ON A PAID PLAN has nothing to join; FREE written in another case is told so.
         const tierAnswer = tierJoinAnswer();
         if (tierAnswer !== null) return ok(tierAnswer.text);
+        // A KEY ALREADY HERE (0.16.0): its saved or found plan, or its Enterprise mark, answers before any activation.
+        const planAnswer = await joinPlanAnswer();
+        if (planAnswer !== null) return ok(planAnswer);
 
         // ASK BEFORE MINTING, and only then: a join that would ACTIVATE an identity already here (a key
         // file from an earlier join, a configured secret or token) creates nothing and is not gated.
@@ -2576,6 +2663,12 @@ async function runFreeJoin(): Promise<void> {
     }
     return;
   }
+  // The tool's answer for a key already here, on the verb (0.16.0): its saved or found plan, or its Enterprise mark.
+  const planAnswer = await joinPlanAnswer();
+  if (planAnswer !== null) {
+    process.stdout.write(planAnswer + '\n');
+    return;
+  }
   // The tool's refusal for a SAIHM_HOME with the shape of a key, on the verb: no key is created there.
   if (selfJoinEnabled() && selfJoinWouldMint() && pathHoldsIdentitySecret(defaultIdentityPath())) {
     process.stderr.write('saihm: not joined - ' + keyShapedHomeRefusal('join') + '\n');
@@ -2849,6 +2942,201 @@ function runExportIdentity(): void {
 }
 
 /**
+ * `add-client <client>` (0.16.0): add SAIHM to another AI client on this computer with this identity's own settings
+ * (see add-client.ts), then say what to do next: restart it, ask it to recall, and never join again in it. Writes only
+ * that client's settings file and a backup of it; a path is shown fenced, and a setting's value only in Codex CLI's
+ * command and table for a file that is there already, fenced, and only when the fence leaves each line whole.
+ */
+function runAddClient(): void {
+  const name = (process.argv[3] ?? '').trim();
+  if (process.argv.length > 4 || !isAddClientName(name)) {
+    process.stderr.write(`saihm: add-client takes one client name: ${ADD_CLIENT_NAMES.join(', ')}.\n`);
+    process.exitCode = 2;
+    return;
+  }
+  const settings = addClientSettings({
+    env: process.env,
+    selfJoin: selfJoinEnabled(),
+    defaultKeyPath: defaultIdentityPath(),
+    defaultKeyExists: existsSync(defaultIdentityPath()),
+    defaultEndpoint: DEFAULT_ENDPOINT,
+  });
+  if ('refused' in settings) {
+    process.stderr.write(`saihm: nothing written - ${settings.refused}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const title = ADD_CLIENT_TITLES[name];
+  const settingNames = Object.keys(settings.env).join(', ');
+  let wrote: ReturnType<typeof writeClientEntry>;
+  try {
+    wrote = writeClientEntry(name, settings.env);
+  } catch (e) {
+    process.stderr.write(`saihm: nothing written - ${failText(markPathBearing(e))}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  if (wrote === 'link-to-nothing') {
+    process.stderr.write(
+      [
+        `saihm: nothing written - the ${title} settings file cannot be reached: its path runs through a link to nothing, a link loop or a file: ${safePathField(shownPath(clientConfigPath(name), 'its settings file'), MAX_PATH_FIELD_CHARS)}`,
+        '  Fix that path, then run add-client again.',
+        '',
+      ].join('\n'),
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (wrote === 'codex-file-there') {
+    // CODEX CLI'S FILE IS NEVER CHANGED (0.16.0): what adds the entry is printed instead, with the settings
+    // add-client would have written. Each value is shown only when the path fence leaves the whole line as it is, so
+    // what is printed is exactly what runs; otherwise the settings are named, as the success text names them.
+    const byHand = codexByHand(settings.env);
+    const envLine = byHand === null ? null : safePathField(byHand.envLine, MAX_PATH_FIELD_CHARS);
+    const exact = byHand !== null && envLine === byHand.envLine;
+    process.stderr.write(
+      [
+        "saihm: nothing written - Codex CLI's settings file is there already, and add-client only ever creates that file: " +
+          safePathField(shownPath(clientConfigPath(name), 'its settings file'), MAX_PATH_FIELD_CHARS),
+        // ONE ROUTE (0.16.0): the table, which carries the start timeout. `codex mcp add` writes the
+        // settings to a separate env table, so mixing its entry with a pasted table, or a timeout line added after it,
+        // leaves Codex CLI refusing its whole file. `codex mcp remove saihm` removes an earlier entry with its env table.
+        "  To add SAIHM to it: if it has a saihm entry already, remove it first with `codex mcp remove saihm`. Then paste",
+        ...(exact
+          ? [
+              '  this table at the end of the file; it gives the server a minute to start:',
+              '    [mcp_servers.saihm]',
+              '    command = "npx"',
+              '    args = ["-y", "@saihm/mcp-server-pro"]',
+              `    ${envLine}`,
+              '    startup_timeout_sec = 60',
+            ]
+          : [
+              "  the README's table at the end of the file, with these settings as your first client has them",
+              `  (one holds a value add-client does not show): ${settingNames}.`,
+            ]),
+        '  Then restart Codex CLI and say "Recall my SAIHM memories". Do not join again in it.',
+        '',
+      ].join('\n'),
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (wrote === 'unkept') {
+    process.stderr.write(
+      `saihm: nothing written - the ${title} settings file is not one add-client can keep (it is not a JSON object), ` +
+        'so it is left as it is. Add the block from the README by hand.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(
+    [
+      `SAIHM added to ${title}: ${safePathField(shownPath(wrote.file, 'its settings file'), MAX_PATH_FIELD_CHARS)}`,
+      `  It uses this computer's SAIHM identity, with these settings: ${settingNames}.`,
+      ...(wrote.backup === undefined
+        ? []
+        : [`  The file as it was is saved as ${safePathField(shownPath(wrote.backup, 'its backup'), MAX_PATH_FIELD_CHARS)}.`]),
+      `  Restart ${title}, then say "Recall my SAIHM memories".`,
+      '  Do not join again in it: it already uses the same key and memory as your other clients here.',
+      '',
+    ].join('\n'),
+  );
+}
+
+/**
+ * `identity-record --create` (0.16.0): this machine's default key, created with no device flow and marked for a company
+ * Enterprise plan, for an agent whose plan owner adds it to a slot. Created ONLY where no key source is set - a token,
+ * SAIHM_MASTER_SECRET_FILE, SAIHM_MASTER_SECRET_HEX or the default key file - so it never overwrites a key and marks
+ * only a key it created; with any of them it refuses and writes nothing. The temporary-home and key-shaped SAIHM_HOME
+ * refusals of a join apply too. Written by the join's own reviewed writer, so the key is mode 600 in a 700 folder, and
+ * SAIHM_MASTER_SECRET_FILE names it in this process, which is how the record below reads it even under
+ * SAIHM_SELF_JOIN=0 (then the default key file is not read at boot, and the output says to name it in the settings).
+ * True when the key and its mark were written.
+ */
+function createEnterpriseKey(): boolean {
+  const refuse = (why: string): false => {
+    process.stderr.write(`saihm: no key created - ${why}\n`);
+    process.exitCode = 1;
+    return false;
+  };
+  const markNote =
+    ` No key and no mark were written. (A key this verb creates is marked for a company Enterprise plan by` +
+    ` enterprise.<first 16 characters of its agent ID>.json in ${identityHomeName()}; delete that file to use the key as` +
+    ' a personal identity.)';
+  const set = identityTokenConfigured() || identityTokenSet()
+    ? 'SAIHM_IDENTITY is set'
+    : process.env.SAIHM_MASTER_SECRET_FILE
+      ? 'SAIHM_MASTER_SECRET_FILE is set'
+      : process.env.SAIHM_MASTER_SECRET_HEX
+        ? 'SAIHM_MASTER_SECRET_HEX is set'
+        : existsSync(defaultIdentityPath())
+          ? `a key is already in ${identityHomeName()} (free-identity.key), and a key is never overwritten`
+          : null;
+  if (set !== null)
+    return refuse(`${set}, so this machine has an identity already. Run identity-record without --create for its agent ID.${markNote}`);
+  const temporary = ephemeralHomeSignal();
+  if (temporary !== null)
+    return refuse(
+      `${temporary} marks this home as temporary, or as a CI runner's that later jobs can read, so a key created here ` +
+        "would be lost or left for them. Create it where the agent's home is kept; set SAIHM_EPHEMERAL_HOME=0 only if " +
+        'this home is kept and only you use it.',
+    );
+  if (pathHoldsIdentitySecret(defaultIdentityPath())) return refuse(keyShapedHomeRefusal('join'));
+  let made: { created: boolean; keyPath: string | null };
+  try {
+    made = ensureSelfJoinIdentityEnv();
+  } catch (e) {
+    return refuse(failText(e));
+  }
+  if (!made.created) return refuse(`a key appeared in ${identityHomeName()} while this ran, and it is never overwritten.${markNote}`);
+  const shown = made.keyPath === null ? 'the key file' : safePathField(shownPath(made.keyPath), MAX_PATH_FIELD_CHARS);
+  let agentIdHash: string;
+  try {
+    const id = resolveIdentityFromEnv();
+    try {
+      agentIdHash = toHex(deriveIdentity(id.master).agentIdHash);
+    } finally {
+      id.master.fill(0);
+    }
+    writeEnterpriseMark(agentIdHash);
+  } catch (e) {
+    // THE KEY IS MADE (0.16.0): a step after it failed, the mark's write on a full disk for one, and this said
+    // "no key created" over a key left unmarked. It says what is there instead, and the way on. The key is never removed.
+    // Under SAIHM_SELF_JOIN=0 the way on names the key file (0.16.0), as the success text does: identity-record
+    // does not read the default key file there, and refused the run this text named.
+    process.stderr.write(
+      [
+        `saihm: created this agent's key: ${shown}, readable only by you. It could not be marked for a company Enterprise plan - ${failText(e)}`,
+        selfJoinEnabled()
+          ? '  It works without the mark: run identity-record (without --create) for its agent ID, and give that to the plan owner.'
+          : '  It works without the mark: run identity-record (without --create) with SAIHM_MASTER_SECRET_FILE set to that path for its agent ID, and give that to the plan owner.',
+        "  Do not join on it: with no mark, a join starts a free activation. Back it up: it is the only key to this agent's memory.",
+        ...(selfJoinEnabled()
+          ? []
+          : ['  Under SAIHM_SELF_JOIN=0 the default key file is not read: set SAIHM_MASTER_SECRET_FILE to that path in the settings.']),
+        '',
+      ].join('\n'),
+    );
+    process.exitCode = 1;
+    return false;
+  }
+  process.stderr.write(
+    [
+      'SAIHM: created this agent\'s key for a company Enterprise plan, with no device flow:',
+      `  ${shown}, readable only by you. Back it up: it is the only key to this agent's memory.`,
+      `  Marked for the plan by ${enterpriseMarkSaid(agentIdHash)}; delete that file to use the key as a personal identity.`,
+      '  Give the agent ID below (agentIdHash, all 64 characters) to the plan owner, who adds it to a slot. Do not join.',
+      ...(selfJoinEnabled()
+        ? []
+        : ['  Under SAIHM_SELF_JOIN=0 the default key file is not read: set SAIHM_MASTER_SECRET_FILE to that path in the settings.']),
+      '',
+    ].join('\n'),
+  );
+  return true;
+}
+
+/**
  * Write this identity's PUBLIC identity record (0.14.3): its agentIdHash, its two public keys and the self-signature
  * over its ML-KEM key, as one JSON document, to FILE or to stdout. It is what a colleague's agent needs to share a
  * memory with this identity (saihm_share's recipientRecordFile, or recipientRecord and recipientPinnedAgentIdHashHex).
@@ -2860,7 +3148,9 @@ function runExportIdentity(): void {
  * The file is never overwritten, and its folder is not created: the reader names where it goes.
  */
 function runIdentityRecord(): void {
-  const args = process.argv.slice(3);
+  // `--create` FIRST, and only first (0.16.0): the headless key for a company Enterprise plan, then the record as below.
+  const create = process.argv[3] === '--create';
+  const args = process.argv.slice(create ? 4 : 3);
   if (args.length > 1) {
     process.stderr.write('saihm: identity-record takes at most one argument: the file to write, or - for stdout.\n');
     process.exitCode = 2;
@@ -2882,6 +3172,54 @@ function runIdentityRecord(): void {
     process.exitCode = 1;
     return;
   }
+  // --create WITH A FILE CREATES THE FILE FIRST (0.16.0), empty (`wx`, 644), and writes the record into it once
+  // the key is made. Whatever keeps a new file from that name - a file or a link there already, a name that ends in a
+  // separator, a folder that is not there or cannot be written - is refused here, before any key or mark is made, by the
+  // open the record is written through: checks that guessed what that open would do let a link to nothing and a name
+  // ending in "/" through, and the key and mark were left with no agent ID printed. The empty file is removed when no
+  // record goes into it.
+  let recordFd: number | undefined;
+  if (create && target !== undefined && target !== '-') {
+    try {
+      recordFd = openSync(target, 'wx', 0o644);
+    } catch (e) {
+      const code = nodeErrorCode(e);
+      process.stderr.write(
+        code === 'EEXIST'
+          ? 'saihm: no key created - a file or link by that name exists already, and identity-record never writes over one. Name a new file, or - for stdout.\n'
+          : `saihm: no key created - that file could not be created: ${safeScalar(code)}. identity-record writes only a new file, in a folder that is there and that you can write in. Name such a file, or - for stdout.\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+  let recorded = false;
+  try {
+    recorded = writeIdentityRecord(create, target, recordFd);
+  } finally {
+    if (recordFd !== undefined && target !== undefined) {
+      try {
+        closeSync(recordFd);
+      } catch {
+        /* closed already */
+      }
+      if (!recorded) {
+        try {
+          unlinkSync(target);
+        } catch {
+          /* gone already */
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The rest of {@link runIdentityRecord}: with `create`, the key and its mark, then the record, to `target` (or stdout
+ * for undefined or `-`), and into `recordFd` when `--create` made that file. True when the record was written.
+ */
+function writeIdentityRecord(create: boolean, target: string | undefined, recordFd: number | undefined): boolean {
+  if (create && !createEnterpriseKey()) return false;
   // WHAT BOOT WOULD READ, as export-identity decides it: with no identity there is no record, and none is created.
   const configured =
     identityTokenConfigured() ||
@@ -2893,12 +3231,13 @@ function runIdentityRecord(): void {
         'saihm: no identity record - no SAIHM identity is configured here.',
         'Run identity-record where your memory lives, with the same SAIHM_* values your MCP client gives',
         'the server there, or join first. Under SAIHM_SELF_JOIN=0 the default key file is not read: point',
-        'SAIHM_MASTER_SECRET_FILE at it.',
+        'SAIHM_MASTER_SECRET_FILE at it. For an agent joining a company Enterprise plan, create its key with',
+        'identity-record --create, which also prints this record.',
         '',
       ].join('\n'),
     );
     process.exitCode = 1;
-    return;
+    return false;
   }
   const id = resolveIdentityFromEnv();
   let agentIdHash: string;
@@ -2943,20 +3282,25 @@ function runIdentityRecord(): void {
     // The document alone on stdout, so it can be redirected to a file; what it is, on stderr.
     process.stdout.write(doc);
     process.stderr.write(['', `SAIHM identity record above, for agent ID ${hexOrMarker(agentIdHash)}.`, ...guidance].join('\n'));
-    return;
+    return true;
   }
   try {
-    // `wx`: never over a file that is there, which may be anything, an earlier record of another identity included.
-    writeFileSync(target, doc, { mode: 0o644, flag: 'wx' });
+    // `wx`: never over a file that is there, which may be anything, an earlier record of another identity included. The
+    // file `--create` made is that file, already open.
+    if (recordFd === undefined) writeFileSync(target, doc, { mode: 0o644, flag: 'wx' });
+    else writeFileSync(recordFd, doc);
   } catch (e) {
     const code = nodeErrorCode(e);
     process.stderr.write(
       code === 'EEXIST'
         ? 'saihm: no identity record written - that file already exists. Name a new file, or remove it first.\n'
-        : `saihm: no identity record written - the file could not be written: ${safeScalar(code)}. Check that its folder exists and is yours.\n`,
+        : recordFd !== undefined
+          ? // --create made the key and its mark before this write: say so, give the agent ID, name the recovery.
+            `saihm: no identity record written - the file could not be written: ${safeScalar(code)}. The key and its mark stay; its agent ID (agentIdHash) is ${hexOrMarker(agentIdHash)}. To write the record, run identity-record without --create, ${selfJoinEnabled() ? 'with the same SAIHM_* settings' : 'with SAIHM_MASTER_SECRET_FILE set to the key file above'}.\n`
+          : `saihm: no identity record written - the file could not be written: ${safeScalar(code)}. Check that its folder exists and is yours.\n`,
     );
     process.exitCode = 1;
-    return;
+    return false;
   }
   process.stdout.write(
     [
@@ -2967,6 +3311,7 @@ function runIdentityRecord(): void {
       ...guidance,
     ].join('\n'),
   );
+  return true;
 }
 
 /**
@@ -3055,18 +3400,27 @@ const CLI_USAGE: string = [
   '  npx -y @saihm/mcp-server-pro identity-record [FILE]',
   '                                                write your public identity record, for a',
   '                                                colleague who shares memories with you',
+  '  npx -y @saihm/mcp-server-pro add-client CLIENT',
+  '                                                add SAIHM to another AI client on this computer',
+  '                                                (claude, claude-desktop, cursor, codex, gemini,',
+  '                                                antigravity, vscode), with this identity\'s settings',
+  '  npx -y @saihm/mcp-server-pro identity-record --create [FILE]',
+  '                                                create a key for a company Enterprise plan',
+  '                                                (no device flow), then write its record',
   '',
   'Environment:',
   '  free-join        nothing — it generates and stores your key for you',
   '  join             SAIHM_MASTER_SECRET_HEX or SAIHM_MASTER_SECRET_FILE (or SAIHM_IDENTITY and',
   '                   SAIHM_IDENTITY_PASSPHRASE), plus SAIHM_TIER and SAIHM_PAYMENT_METHOD',
-  '  upgrade          your key, and SAIHM_TIER=FREE. TIER defaults to PRO and can also be',
-  '                   given as SAIHM_UPGRADE_TIER',
+  '  upgrade          your key, and SAIHM_TIER=FREE. TIER is PRO (the default) or PRO_FAST and',
+  '                   can also be given as SAIHM_UPGRADE_TIER',
   '  export-identity  the identity a server started from this shell boots - run it with the',
   '                   SAIHM_* values your MCP client sets; it writes SAIHM_IDENTITY and',
   '                   SAIHM_IDENTITY_PASSPHRASE to a file readable only by you',
   '  identity-record  the same identity; it writes only public keys and the agent ID, to FILE',
-  '                   (never over one that exists) or, with no FILE or -, to stdout',
+  '                   (never over one that exists) or, with no FILE or -, to stdout. With',
+  '                   --create, only where no key is set: the key goes in SAIHM_HOME, marked',
+  '                   for the plan (delete enterprise.<id>.json there to use it as your own)',
   '',
   'Options:',
   '  -h, --help     show this message',
@@ -3117,6 +3471,10 @@ async function main(): Promise<void> {
   }
   if (verb === 'export-identity') {
     runExportIdentity();
+    return;
+  }
+  if (verb === 'add-client') {
+    runAddClient();
     return;
   }
   if (verb === 'identity-record') {

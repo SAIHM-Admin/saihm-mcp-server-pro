@@ -53,7 +53,7 @@ describe("SC3: bootFromEnv validation", () => {
       // A missing endpoint is NOT an error: it defaults to the hosted operator that
       // server.json already declares, so boot proceeds to the identity check and the
       // agent is pointed at saihm_join instead of a bare env-var dead end.
-      assert.throws(() => SaihmProClient.bootFromEnv(), /Join SAIHM.*saihm_join/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /Add SAIHM.*saihm_join/);
       rmSync(emptyHome, { recursive: true, force: true });
       process.env.SAIHM_ENDPOINT_URL = "https://saihm.net/mcp";
       process.env.SAIHM_AUTH_HEADER = "Bearer test";

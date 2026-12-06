@@ -61,7 +61,8 @@ before transport (ML-DSA-65 identity/signing, ML-KEM-768 sharing, AES-256-GCM
 per cell). The operator endpoint stores ciphertext, wrapped keys and the
 routing details each cell needs, meters usage, and holds no key that can
 decrypt. When the local recall copy is on (by default with a key file), memories
-are also kept unencrypted on the user's device.
+are also kept on the user's device, encrypted under a key derived from the user's
+key once every client that uses that key runs 0.16.0 or later.
 
 If a vulnerability is in the protocol specification itself rather than this
 implementation, please indicate that in your report.

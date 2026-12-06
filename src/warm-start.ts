@@ -281,14 +281,15 @@ const keyAad = (agentIdHash: Uint8Array, coversThrough: string, nonce: Uint8Arra
 /** A part's nonce under its snapshot's key: its index, so no two parts of one key share one. */
 const partIv = (index: number): Uint8Array => concat(new Uint8Array(GCM_IV_BYTES - 4), u32be(index));
 
-function gcmSeal(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, plaintext: Uint8Array): Uint8Array {
+/** One AES-256-GCM seal: the ciphertext and its tag. Also the recall copy's entry seal (client.ts, 0.16.0). */
+export function gcmSeal(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, plaintext: Uint8Array): Uint8Array {
   const c = createCipheriv('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_BYTES });
   c.setAAD(aad);
   return concat(c.update(plaintext), c.final(), c.getAuthTag());
 }
 
 /** Opens a sealed value, or null when it does not authenticate. */
-function gcmOpen(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, sealed: Uint8Array): Uint8Array | null {
+export function gcmOpen(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, sealed: Uint8Array): Uint8Array | null {
   if (sealed.length < GCM_TAG_BYTES) return null;
   try {
     const d = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_BYTES });

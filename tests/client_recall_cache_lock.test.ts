@@ -142,14 +142,14 @@ test('an empty lock is treated as being written until it is a second old, then t
   });
 });
 
-test('a lock held by a live process past the wait: the forget writes the erasure line, reports the plaintext may remain, and the next save drops it', { timeout: 60_000 }, async () => {
+test('a lock held by a live process past the wait: the forget writes the erasure line, reports the memory may remain, and the next save drops it', { timeout: 60_000 }, async () => {
   await withStack(async ({ client, dir, cachePath, env }) => {
     const holder = child(dir, env, `writeFileSync(${JSON.stringify(cachePath)} + '.lock', process.pid + ' ' + Date.now() + ' feedface'); signal('held'); sleep(8000);`);
     await waitFor(join(dir, 'held'));
     const started = Date.now();
     const r = await client.forget('x');
     assert.ok(Date.now() - started < 8_000, 'one wait, not one per step');
-    assert.match(String(r.localCacheResidual), /recall cache lock could not be taken, so the local plaintext cache was not purged/);
+    assert.match(String(r.localCacheResidual), /recall cache lock could not be taken, so the local recall cache was not purged: the memory may remain in /);
     assert.ok(readFileSync(join(dir, 'feed', 'tenants', client.agentIdHash, 'erasures.ndjson'), 'utf-8').includes('"x"'), 'the erasure line was written');
     await holder.exited;
     // Once the holder is gone, this session's next save drops the erased cell from disk.

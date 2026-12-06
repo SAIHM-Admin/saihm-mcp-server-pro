@@ -175,6 +175,8 @@ async function stop(d: ReturnType<typeof startServer>): Promise<void> {
   await ended(10_000);
 }
 
+// Waits are 60 s (0.16.0): these tests run one or two real server processes and took 11-21 s per run on the release
+// machine, 18.7 s on 0.15.0, so a 30 s wait timed out under load (3 of 23 measured runs) with no defect behind it.
 async function until(cond: () => boolean, ms: number, what: string): Promise<void> {
   const end = Date.now() + ms;
   while (!cond()) { if (Date.now() > end) throw new Error(`timed out waiting for ${what}`); await new Promise((r) => setTimeout(r, 25)); }
@@ -209,14 +211,14 @@ test('own-cell events end to end: receipts, change lines, read by id, listing, e
     // The first tool call starts the feed; it asks for the two own-cell kinds and nothing else.
     const a = await d.call('saihm_remember', { content: 'alpha', cellId: 'note-a' });
     assert.equal(a.isError, undefined, JSON.stringify(a));
-    await until(() => mock.polls.some((p) => Array.isArray(p.kinds)), 30_000, 'a poll asking for the own-cell kinds');
+    await until(() => mock.polls.some((p) => Array.isArray(p.kinds)), 60_000, 'a poll asking for the own-cell kinds');
     for (const p of mock.polls.filter((x) => x.kinds !== undefined)) assert.deepEqual(p.kinds, ['cell-written', 'cell-erased']);
     // The receipt: commitment beside the deprecated commitmentHash, and the origin's commit time.
     const ra = a.structuredContent;
     assert.equal(ra.commitment, ra.commitmentHash);
     assert.match(ra.at, ISO_MS);
     // Its change line carries the same seq and commitment: how a consumer recognises its own write.
-    await until(() => lines(changes).some((l) => l.cellId === 'note-a'), 30_000, 'the change line for the write');
+    await until(() => lines(changes).some((l) => l.cellId === 'note-a'), 60_000, 'the change line for the write');
     const wa = lines(changes).find((l) => l.cellId === 'note-a')!;
     assert.deepEqual([wa.kind, wa.seq, wa.commitment, wa.at, wa.agentIdHash, wa.source], ['cell-written', ra.seq, ra.commitment, ra.at, H, 'server-event']);
     assert.ok(existsSync(join(dir, 'feed.lock')), 'the lease is held while the process runs');
@@ -254,12 +256,12 @@ test('own-cell events end to end: receipts, change lines, read by id, listing, e
     const f = await d.call('saihm_forget', { id: 'note-c' });
     assert.equal(f.isError, undefined, JSON.stringify(f));
     // The feed's report of the erasure follows the receipt; wait until a position marker covers it.
-    await until(() => mock.head() === before + 1, 30_000, 'the erasure event');
+    await until(() => mock.head() === before + 1, 60_000, 'the erasure event');
     const covered = (pos: number) => lines(changes).some((l) => l.kind === 'position' && Number(String(l.cursor).slice(1)) >= pos);
-    await until(() => covered(before + 1), 30_000, 'a position marker past the erasure');
+    await until(() => covered(before + 1), 60_000, 'a position marker past the erasure');
     // Another device erases a cell: a feed line, with the time it arrived.
     mock.remoteErase('note-remote');
-    await until(() => lines(erasures).some((l) => l.cellId === 'note-remote'), 30_000, 'the remote erasure line');
+    await until(() => lines(erasures).some((l) => l.cellId === 'note-remote'), 60_000, 'the remote erasure line');
     const er = lines(erasures);
     // One line for this process's erasure, its own, complete with the receipt's anchor: the feed's report of it was
     // recognised and not written again. One feed line for the other device's.
@@ -272,7 +274,7 @@ test('own-cell events end to end: receipts, change lines, read by id, listing, e
     assert.ok(String(remote.receivedAt) >= String(remote.at));
     // Liveness: the map's asOf moves with the answers even when nothing changes.
     const asOf1 = JSON.parse(readFileSync(map, 'utf8')).asOf;
-    await until(() => JSON.parse(readFileSync(map, 'utf8')).asOf > asOf1, 30_000, 'the share map asOf to move on empty answers');
+    await until(() => JSON.parse(readFileSync(map, 'utf8')).asOf > asOf1, 60_000, 'the share map asOf to move on empty answers');
     // The change file: a fresh-start gap first (no saved position), every line this identity's, markers carry cursors.
     const ch = lines(changes);
     assert.deepEqual([ch[0].kind, ch[0].reason], ['gap', 'fresh-start']);
@@ -293,7 +295,7 @@ test('an endpoint without the own-cell kinds: polls and files as before; receipt
     const w = await d.call('saihm_remember', { content: 'alpha', cellId: 'note-a' });
     assert.equal(w.structuredContent.commitment, w.structuredContent.commitmentHash);
     assert.equal(w.structuredContent.at, null, 'no time stated, none invented');
-    await until(() => mock.polls.length >= 3, 30_000, 'the feed to poll');
+    await until(() => mock.polls.length >= 3, 60_000, 'the feed to poll');
     for (const p of mock.polls) assert.deepEqual(Object.keys(p), ['v', 'cursor', 'waitMs', 'max'], 'not one poll names a kind');
     const f = await d.call('saihm_forget', { id: 'note-a' });
     assert.equal(f.isError, undefined);
@@ -333,7 +335,7 @@ test('a second process of the identity waits: it reports the writer\'s map, reco
       d.notify('notifications/initialized');
     }
     await a.call('saihm_remember', { content: 'from a', cellId: 'note-a' });
-    await until(() => existsSync(join(dir, 'feed.lock')) && lines(join(dir, 'changes.ndjson')).some((l) => l.cellId === 'note-a'), 30_000, 'the first process to write');
+    await until(() => existsSync(join(dir, 'feed.lock')) && lines(join(dir, 'changes.ndjson')).some((l) => l.cellId === 'note-a'), 60_000, 'the first process to write');
     b = startServer(mockB.base() + '/mcp', home, { SAIHM_EVENTS: '1' });
     await b.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } });
     b.notify('notifications/initialized');
@@ -373,7 +375,7 @@ test('with the erasure feed off, the own-cell kinds are never asked for, and nei
   // The share map is the own-cell files' heartbeat while the endpoint offers those kinds: only their writer writes it.
   await session({ own: true, receiptsCarryAt: true, extra: { SAIHM_EVENTS: '1', SAIHM_ERASURE_FEED: '0' } }, async ({ d, mock, dir }) => {
     await d.call('saihm_remember', { content: 'alpha', cellId: 'note-a' });
-    await until(() => mock.polls.length >= 3, 30_000, 'the feed to poll');
+    await until(() => mock.polls.length >= 3, 60_000, 'the feed to poll');
     for (const p of mock.polls) assert.deepEqual(Object.keys(p), ['v', 'cursor', 'waitMs', 'max']);
     d.proc.stdin!.end();
     await Promise.race([d.exited, new Promise((r) => setTimeout(r, 15_000))]);
@@ -385,7 +387,7 @@ test('an own erasure whose line could not be written is not mistaken for one alr
   await session({ own: true, receiptsCarryAt: true }, async ({ d, mock, dir }) => {
     const erasures = join(dir, 'erasures.ndjson');
     await d.call('saihm_remember', { content: 'x', cellId: 'note-x' });
-    await until(() => lines(join(dir, 'changes.ndjson')).some((l) => l.cellId === 'note-x'), 30_000, 'the write to be reported');
+    await until(() => lines(join(dir, 'changes.ndjson')).some((l) => l.cellId === 'note-x'), 60_000, 'the write to be reported');
     // The own line cannot be written: its path is a directory for the moment.
     mkdirSync(erasures);
     const before = mock.head();
@@ -394,9 +396,9 @@ test('an own erasure whose line could not be written is not mistaken for one alr
     rmSync(erasures, { recursive: true });
     // The feed's report of the erasure arrives after the receipt. With no own line it is not this process's echo: it
     // becomes a feed line, or, if the path is still a directory when it arrives, a gap marker. Never nothing.
-    await until(() => mock.head() === before + 1, 30_000, 'the erasure event');
+    await until(() => mock.head() === before + 1, 60_000, 'the erasure event');
     const covered = () => lines(join(dir, 'changes.ndjson')).some((l) => l.kind === 'position' && Number(String(l.cursor).slice(1)) >= before + 1);
-    await until(covered, 30_000, 'a position marker past the erasure');
+    await until(covered, 60_000, 'a position marker past the erasure');
     const fed = lines(erasures).filter((l) => l.cellId === 'note-x').map((l) => [l.source, l.complete]);
     const gapped = lines(join(dir, 'changes.ndjson')).some((l) => l.kind === 'gap' && l.reason === 'unwritable-event' && Number(String(l.cursor).slice(1)) >= before + 1);
     assert.ok((fed.length === 1 && fed[0][0] === 'server-event' && fed[0][1] === true) || gapped, `recorded neither as a line nor as a gap: ${JSON.stringify({ fed, gapped })}`);

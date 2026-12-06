@@ -36,11 +36,15 @@ or a different company's product.
 
 **Encrypted before it leaves your machine.** Nobody else can read your memories — not
 the storage, not SAIHM. There is nothing to switch on. With your key in a file, as in the
-standard setup, SAIHM also keeps an unencrypted copy of your memories on your own device
-for fast recall. Only your account can read it, and [one setting](#how-it-works) turns it
-off.
+standard setup, SAIHM also keeps a copy of your memories on your own device for fast
+recall, readable only by your account. The copy is encrypted under your key once every AI
+client that uses the key runs SAIHM 0.16.0 or later, and [one setting](#how-it-works)
+turns it off.
 
 ## Start free — one command
+
+Connecting an agent to your company's Enterprise plan? Skip the join and see
+[Connect an agent to a company Enterprise plan](#connect-an-agent-to-a-company-enterprise-plan).
 
 ```sh
 npx -y @saihm/mcp-server-pro free-join
@@ -73,14 +77,50 @@ free key there.
 
 **Rather let your assistant set it up?** Install SAIHM in your AI client first: for Claude
 Code that is the one command under [Claude Code](#claude-code-anthropic), and the other
-clients are [below](#add-saihm-to-your-ai-client). Restart the client, then say **"Join
-SAIHM"** or **"Add SAIHM"** to your assistant. It asks whether you already have a SAIHM
-identity, then runs the same setup and gives you the same link and code to approve.
+clients are [below](#add-saihm-to-your-ai-client). Restart the client, then say **"Add
+SAIHM"** to your assistant. It asks whether you already have a SAIHM identity, then runs
+the same setup and gives you the same link and code to approve.
 
 **If a join is interrupted**, join again on the same machine: it reuses the key it
 already created, so you keep the same identity. To cancel a join, stop it and don't
 enter the code; the code expires on its own. Keep the key file either way.
 [Joining in detail](./REFERENCE.md#joining-in-detail).
+
+## Connect an agent to a company Enterprise plan
+
+In a company Enterprise plan, the plan owner gives each agent a slot. The agent needs no
+sign-up and no join of its own, only its key:
+
+1. On the computer where the agent's AI client runs, create the key:
+
+   ```sh
+   npx -y @saihm/mcp-server-pro identity-record --create
+   ```
+
+   It saves the key in `~/.saihm` (or your `SAIHM_HOME`), readable only by you, with no
+   browser sign-in, and shows the full path. Back the key up: it is the only key to this
+   agent's memory. Where a SAIHM key is already set up, the command creates nothing and
+   says so.
+2. Give the plan owner the agent ID the command prints: the `agentIdHash` value, all 64
+   characters. The owner adds it to a slot.
+3. Add [your client's block](#add-saihm-to-your-ai-client) and name the key file in its
+   settings, with the full path the command showed. Leave `SAIHM_TIER` out:
+
+   ```json
+   "env": {
+     "SAIHM_ENDPOINT_URL": "https://saihm.net/mcp",
+     "SAIHM_MASTER_SECRET_FILE": "/home/you/.saihm/free-identity.key"
+   }
+   ```
+
+   With `SAIHM_SELF_JOIN=0`, also set `"SAIHM_TIER": "FREE"`: SAIHM still switches to the
+   slot's plan when it signs in.
+4. Restart the client and say **"Recall my SAIHM memories."** Once the owner has filled the
+   slot, SAIHM finds the plan when it signs in. Until then, a memory call says the key is
+   set up for a company Enterprise plan.
+
+There is nothing to join in that client. The [reference](./REFERENCE.md#joining-in-detail)
+has the details, including how to use the key as a personal identity instead.
 
 ## Add SAIHM to your AI client
 
@@ -90,7 +130,7 @@ the others are documented from each vendor's own documentation. Every configurat
 subject to change at the vendor's discretion.
 
 SAIHM runs on your machine as a local MCP server that your AI client starts with
-`npx`, so you need Node.js 20.19 or later. The package is
+`npx`, so you need Node.js 24.13.1 or later. The package is
 [`@saihm/mcp-server-pro`](https://www.npmjs.com/package/@saihm/mcp-server-pro) on npm,
 and the official [MCP Registry](https://registry.modelcontextprotocol.io) lists it as
 `io.github.SAIHM-Admin/saihm-mcp-server-pro`.
@@ -120,6 +160,17 @@ memories."* Give it the same settings as your first client:
 - **A paid plan:** nothing to add if you paid by card or M-PESA: each client finds your
   plan when it signs in. For a stablecoin plan, add `SAIHM_TIER` and
   `SAIHM_PAYMENT_METHOD` to its block, wherever your key is, `~/.saihm` included.
+
+Or let SAIHM add the block: run `npx -y @saihm/mcp-server-pro add-client cursor` in a
+terminal, with your first client's `SAIHM_*` settings if it has any. It copies the
+endpoint, where your key is, a stablecoin plan, `SAIHM_SELF_JOIN=0` with its plan, and
+`SAIHM_RECALL_CACHE`, `SAIHM_SESSION_CACHE` or `SAIHM_ERASURE_FEED` when set to `0`; add any
+other setting to the new client's block yourself. It also takes `claude`,
+`claude-desktop`, `codex`, `gemini`, `antigravity` and `vscode`, and keeps a copy of the
+file it changes. For Codex CLI it creates `config.toml` when there is none; when there is
+one, it prints the table to paste at the end of that file, after `codex mcp remove saihm`
+removes any earlier entry
+([details](./REFERENCE.md#adding-another-client-on-this-computer)).
 
 ### Claude Code (Anthropic)
 
@@ -307,7 +358,7 @@ allow SAIHM:
      ```
 
      VS Code's MCP server gallery installs SAIHM pinned to the current version and
-     without `-y`, for example `["npx", "@saihm/mcp-server-pro@0.15.0"]`. Copilot matches
+     without `-y`, for example `["npx", "@saihm/mcp-server-pro@0.16.0"]`. Copilot matches
      the command and each argument exactly, so list each form your users run.
    - In a list without command entries, add `{ "serverName": "saihm" }`, and have your
      users add SAIHM with this README's setup blocks, which give it that name. A copy
@@ -321,17 +372,19 @@ is `io.github.SAIHM-Admin/saihm-mcp-server-pro`. GitHub's
 [guide to enterprise MCP allowlists](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/administer-copilot/manage-mcp-usage/configure-enterprise-allowlist)
 covers the rest, including how entries are matched and how changes reach your users.
 
-With a key file, as in the standard setup, SAIHM keeps an unencrypted copy of each user's
-memories on their device for fast recall, readable only by their account. Users who prefer
-not to keep one can turn it off, as [How it works](#how-it-works) describes; the allowlist
-can't do this for them.
+With a key file, as in the standard setup, SAIHM keeps a copy of each user's memories on
+their device for fast recall, readable only by their account and encrypted under their key
+once every client they run with that key is on 0.16.0 or later. Users who prefer not to
+keep one can turn it off, as [How it works](#how-it-works) describes; the allowlist can't
+do this for them.
 
 ### Cline
 
 Add the `"saihm"` entry inside the existing `mcpServers` object of Cline's MCP settings.
 In the editor, open the Cline panel, select the **MCP Servers** icon, then **Configure >
 Configure MCP Servers**. The Cline CLI reads `~/.cline/data/settings/cline_mcp_settings.json`,
-or the file `CLINE_MCP_SETTINGS_PATH` names.
+or the file `CLINE_MCP_SETTINGS_PATH` names. If that file does not exist yet, create it,
+and its folder if needed, with the block below as its whole content.
 
 ```json
 {
@@ -363,7 +416,7 @@ in a terminal, then restart the client.
 ## Agent frameworks
 
 Building agents in Python? The same encrypted memory plugs into the major frameworks. Each
-adapter needs Node.js 20.19 or later, like this server, and encrypts inside your process,
+adapter needs Node.js 24.13.1 or later, like this server, and encrypts inside your process,
 so Python never holds a key.
 
 | Framework | What you get | Install |
@@ -494,8 +547,9 @@ someone else could change, check the agent ID with your colleague another way an
 to your agent with the share: SAIHM then refuses a file that names a different one. The
 record is not the `export-identity` file: never send that one to anyone.
 
-To read what you share, your colleague's agent needs only your agent ID and the memory's
-cellId, which arrives with the share. Send them your agent ID yourself: the
+To read what you share, your colleague's agent signs in on its own plan, free, paid or a
+slot in a company Enterprise plan, and needs only your agent ID and the memory's cellId,
+which arrives with the share. Send them your agent ID yourself: the
 `identity-record` command prints it. SAIHM checks the memory against that agent ID before
 it opens it, and labels it with your agent ID as another agent's memory, never as one of
 theirs, in the text and in the structured result alike, whichever their AI client reads.
@@ -515,7 +569,8 @@ the job's secrets. On a runner SAIHM does not recognize (the
 [reference](./REFERENCE.md#configuration) lists the ones it does), also set
 `SAIHM_EPHEMERAL_HOME=1`, so that SAIHM keeps no copy of your memories and no sign-in on
 it. A copy or sign-in already written on the runner stays until you delete it: the
-`recall.` and `session.` files in `~/.saihm` (or your `SAIHM_HOME`).
+`recall.` and `session.` files in `~/.saihm` (or your `SAIHM_HOME`). The one exception is
+an unencrypted copy from a version before 0.16.0, which SAIHM deletes each time it starts.
 
 - **Claude Code on the web** — add both values under the environment's *Environment
   variables*. Anyone who uses that environment can read them, so use a dedicated
@@ -583,13 +638,17 @@ it. A copy or sign-in already written on the runner stays until you delete it: t
   an environment only you use: the agent, and every command it runs, may be able to
   read them. Add `SAIHM_EPHEMERAL_HOME=1` there if its home directory does not
   persist. A copy or sign-in already written on that host stays until you delete it:
-  the `recall.` and `session.` files in `~/.saihm` (or your `SAIHM_HOME`). Hosts that
-  only connect to remote MCP servers cannot run this package.
+  the `recall.` and `session.` files in `~/.saihm` (or your `SAIHM_HOME`), except an
+  unencrypted copy from a version before 0.16.0, which SAIHM deletes each time it starts.
+  Hosts that only connect to remote MCP servers cannot run this package.
 
 Where it can tell that the home directory is temporary, or is a CI runner's home that later
 jobs can reach, a join refuses to create a key there: join on your own computer and bring
-your identity in. Set `SAIHM_EPHEMERAL_HOME=0` only where the home is kept and only you use
-it.
+your identity in. For an agent in a company Enterprise plan, create its key on a computer
+whose home is kept, as in
+[Connect an agent to a company Enterprise plan](#connect-an-agent-to-a-company-enterprise-plan),
+and bring that key in the same way. Set `SAIHM_EPHEMERAL_HOME=0` only where the home is kept
+and only you use it.
 
 ## See it run
 
@@ -630,7 +689,9 @@ be updated to 0.15.0 or later first. If SAIHM finds a plan already paid on the k
 If your plan changes later, PRO to PRO_FAST for example, your clients follow it the same
 way. A client whose settings name a paid `SAIHM_TIER` keeps those settings: remove
 `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD` there to let SAIHM pick the plan. To change or
-cancel a plan, email ops@saihm.net with [billing] at the start of the subject.
+cancel a plan bought with your key, use the billing portal: when the key already has a
+plan, `upgrade` names the portal's sign-in page. Or email ops@saihm.net with [billing] at
+the start of the subject. A company Enterprise plan is changed by its plan owner.
 
 | How you pay | Where | Your key and memories | `SAIHM_PAYMENT_METHOD` |
 |---|---|---|---|
@@ -651,7 +712,7 @@ Pay-as-you-go has no subscription: each call is settled on-chain at write time, 
 | No SAIHM tools appear, and no error anywhere | The client stopped waiting before `npx` finished its first download. Keep the start-up setting in [your client's block](#add-saihm-to-your-ai-client), and check that the file is valid JSON |
 | Every other tool vanished too | The settings file is no longer valid JSON: look for a trailing comma, or non-breaking spaces from a copy and paste |
 | The memory tools say the join is waiting for approval | Open the link the join gave, sign in, enter the code and approve. The join then finishes by itself, and the next memory call works |
-| A memory call says a free join may still be waiting for approval | Approve the join you started. Or say *"Join SAIHM"*: it reuses the key that is there and shows its link and code |
+| A memory call asks *"Free join waiting?"* | Approve the join you started. Or say *"Add SAIHM"*: it reuses the key that is there and shows its link and code. An agent in a company Enterprise plan does not join: its plan owner adds its agent ID to a slot |
 | SAIHM could not sign in: too many sign-ins in a short time | Wait the time it names, then try again |
 | Tools appear but every call fails | The machine cannot reach the endpoint (`saihm.net`, unless you set another). In a hosted environment, allow it in the network settings |
 | A hosted session keeps asking to join | The environment has no identity of yours: see [Hosted agent environments](#hosted-agent-environments) |
@@ -681,19 +742,24 @@ service, such as text your assistant already showed you, stay where they are.
   file `SAIHM_MASTER_SECRET_FILE` names, wherever it is), SAIHM keeps a local copy of every
   memory you save or read on this device and, after the first recall, of all your
   memories. A recall then fetches only what is new or has changed, on this device or
-  another, so it is faster and uses fewer reads. The copy is kept unencrypted on your
-  device, in `~/.saihm` (or your `SAIHM_HOME`), so recall can use it at once, and only
-  your user account can read it. `forget` removes a memory from it too, and your other
-  devices drop it at their next successful recall. A memory erased on this device and
-  then saved again elsewhere may not show in a recall here. Backups of your device keep
-  the copy as it was when they were made. From 0.14.3, a key file kept anywhere has the
-  copy, not only the standard one. Where the home is temporary or kept for later jobs,
-  SAIHM keeps no copy unless you name one: in a hosted agent session, on the CI runners it
-  recognizes (the [reference](./REFERENCE.md#configuration) lists them under
-  `SAIHM_EPHEMERAL_HOME`), and wherever `SAIHM_EPHEMERAL_HOME=1` is set. Set it on any
-  other runner, and wherever the home folder outlives the job. A copy or sign-in already
-  written there stays until you delete it: the `recall.` and `session.` files in
-  `~/.saihm` (or your `SAIHM_HOME`).
+  another, so it is faster and uses fewer reads. The copy is kept in `~/.saihm` (or your
+  `SAIHM_HOME`), where only your user account can read it. From 0.16.0 it is encrypted
+  under a key derived from your identity's key, and its memories are decrypted only in
+  SAIHM's memory. An AI client or app on a version before 0.16.0 that uses the same key
+  still writes its own unencrypted copy, which 0.16.0 deletes each time it starts, so your
+  copy is encrypted throughout once every one of them runs 0.16.0 or later.
+  `forget` removes a memory from it too, and your other devices drop it at their
+  next successful recall. A memory another device saves again under the id of one erased
+  here appears here once a recall reads it, and the erased version never comes back.
+  Backups of your device keep the copy as it was when they were made. From 0.14.3, a key
+  file kept anywhere has the copy, not only the standard one. Where the home is temporary
+  or kept for later jobs, SAIHM keeps no copy unless you name one: in a hosted agent
+  session, on the CI runners it recognizes (the [reference](./REFERENCE.md#configuration)
+  lists them under `SAIHM_EPHEMERAL_HOME`), and wherever `SAIHM_EPHEMERAL_HOME=1` is set.
+  Set it on any other runner, and wherever the home folder outlives the job. A copy or
+  sign-in already written there stays until you delete it: the `recall.` and `session.`
+  files in `~/.saihm` (or your `SAIHM_HOME`), except an unencrypted copy from a version
+  before 0.16.0, which SAIHM deletes each time it starts.
 - **One sign-in per device.** With the standard key file, the one a join creates, a session
   keeps its short-lived sign-in in a file beside the key, readable only by your user
   account, and the next session on this device uses it until it expires. It holds no key
@@ -702,16 +768,16 @@ service, such as text your assistant already showed you, stay where they are.
   only, set `SAIHM_SESSION_CACHE` to `0` in every AI client and app that runs SAIHM with
   your key on this device: SAIHM then deletes the sign-in kept earlier, the next time it
   loads your key.
-- **Everything encrypted at rest, if you prefer.** Set `SAIHM_RECALL_CACHE` to `0` in
+- **No copy on this device, if you prefer.** Set `SAIHM_RECALL_CACHE` to `0` in
   every AI client and app that runs SAIHM with your key on this device, in the same place
   as its `SAIHM_ENDPOINT_URL` setting and written the same way. Then quit all of them,
   every open session and window included, delete the files in `~/.saihm` (or your
   `SAIHM_HOME`) whose names start with `recall.`, and start them again. From then on SAIHM
-  keeps no local copy, so every memory it holds at rest is ciphertext, and each recall
-  fetches all your memories again. That is slower and, on a plan that limits recalls, such
-  as the free tier, uses up its allowance faster. Add the setting to any client or app you
-  set up later, too. If a `recall.` file ever comes back there, a client or app still has
-  the copy on.
+  keeps no recall copy, and each recall fetches all your memories again. That is slower
+  and, on a plan that limits recalls, such as the free tier, uses up its allowance faster.
+  Add the setting to any client or app you set up later, too. If a `recall.` file ever
+  comes back there, or *"Show my SAIHM status"* shows `old-recall-copy=`, a client or app
+  still has the copy on.
 
 The [technical reference](./REFERENCE.md#how-it-works) has the security model, where
 the encrypted memories are stored, and every setting.

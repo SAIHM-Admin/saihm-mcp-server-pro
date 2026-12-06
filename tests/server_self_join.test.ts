@@ -326,7 +326,7 @@ test('saihm_join DEFAULT: initialize instructions tell the agent to surface the 
     const instr = String(init.result.instructions ?? '');
     assert.match(instr, /persistent memory/, 'base instructions must still be present');
     assert.match(instr, /installed but not active yet/, 'operator activation line must be present when self-join is on');
-    assert.match(instr, /Join SAIHM/);
+    assert.match(instr, /Add SAIHM/);
     assert.match(instr, /saihm_join/);
   } finally {
     d.proc.kill();
@@ -700,9 +700,10 @@ test('saihm_join: no bridge-chosen expiry reaches the human unbounded', async ()
 // prompt, and `client_free_onboard.test.ts` asserts its exact value. Rendered minutes cannot see it —
 // 60 and 59 both render as 1 — which is why asserting on this text surface could never have worked.
 
-// The 0.15.0 round-1 reviewer's kill test: saihm_join reads the FREE plan, never a saved one (a mutant that read it
-// survived the suite).
-test('K10 saihm_join on an existing key with a saved PRO plan starts the FREE join', async () => {
+// A kill test from 0.15.0: saihm_join never reads a saved plan as a plan the settings name (a mutant
+// that did refused the join as a paid tier). 0.16.0 (P06): the saved plan answers the join before any sign-in:
+// nothing to join, no FREE probe, no activation, and still never the paid-tier refusal.
+test('K10 saihm_join on an existing key with a saved PRO plan: nothing to join, no sign-in, no activation (0.16.0)', async () => {
   const mock = startMock({ pendingBeforeGrant: 1 });
   await new Promise<void>((r) => mock.server.listen(0, '127.0.0.1', () => r()));
   const home = mkdtempSync(join(tmpdir(), 'saihm-k10-'));
@@ -714,7 +715,8 @@ test('K10 saihm_join on an existing key with a saved PRO plan starts the FREE jo
     await handshake(d);
     const r = await callText(d, 3, 'saihm_join', {});
     assert.doesNotMatch(r.text, /not_free_tier|requires the FREE tier/, r.text);
-    assert.match(r.text, /https:\/\/device\.test\/activate/, r.text);
+    assert.equal(r.text, 'This key holds the PRO plan, found from the server. There is nothing to join: the memory tools use it as it is.');
+    assert.equal(mock.onboardPubkey(), '', 'the saved plan answers: no FREE probe');
   } finally {
     d.proc.kill();
     await new Promise<void>((r) => mock.server.close(() => r()));

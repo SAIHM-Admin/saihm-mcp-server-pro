@@ -1,0 +1,55 @@
+/**
+ * The refusal of a second plan names the route that changes the first (0.16.0, P18 + P19), against the Enterprise rig.
+ * The check `upgrade` makes before a checkout cannot tell a plan bought with the key from a company Enterprise slot,
+ * so it names both: the billing portal (its address from the service's checkout settings, https only, else the email
+ * address) and the plan owner. A checkout the service refuses can tell: with a tier, the portal; with a reason and no
+ * tier, the Enterprise text, which names the plan owner and the key that manages a plan.
+ * Runner: npx tsx --test tests/client_plan_refusals.test.ts
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { SaihmProClient, SaihmEndpointError } from '../src/client.js';
+import { failText, MAX_ERROR_MESSAGE_CHARS } from '../src/render_fence.js';
+import { enterpriseRig, type Checkout409, type RigState } from './enterprise_rig.js';
+
+const PORTAL = 'https://billing.stripe.com/p/login/test_7sYabc123';
+
+async function refusal(state: RigState, how: 'upgrade' | 'checkout', portal: string | undefined | 'fail', c409: Checkout409 = 'none'): Promise<string> {
+  const rig = await enterpriseRig(state);
+  rig.portal = portal;
+  rig.checkout409 = c409;
+  try {
+    const c =
+      how === 'upgrade'
+        ? new SaihmProClient(rig.base + '/mcp', undefined, new Uint8Array(32).fill(51), { tier: 'FREE', detectPlan: true })
+        : new SaihmProClient(rig.base + '/mcp', undefined, new Uint8Array(32).fill(52), { tier: 'PRO', paymentMethod: 'stripe' });
+    const e = await (how === 'upgrade' ? c.requestUpgradeUrl('PRO') : c.requestCheckoutUrl()).then(() => undefined, (x: unknown) => x);
+    assert.ok(e instanceof SaihmEndpointError && e.code === 'already_subscribed', String(e));
+    assert.ok(e.message.length <= MAX_ERROR_MESSAGE_CHARS && failText(e).endsWith(e.message), `rendered whole: ${e.message.length}`);
+    return e.message;
+  } finally {
+    await rig.close();
+  }
+}
+
+test('P19 + P18: the check before a checkout names both routes, the portal by the address the service gives', async () => {
+  const m = await refusal('slot', 'upgrade', PORTAL);
+  assert.equal(m, `This key already has ENTERPRISE, so no checkout was created. Bought with this key: change it at ${PORTAL}. A company Enterprise plan: ask its plan owner.`);
+});
+
+test('P18: no usable portal address (none, unreachable, not https, malformed, too long) falls back to the email address', async () => {
+  for (const portal of [undefined, 'fail', '', 'http://billing.stripe.com/p/login/x', 'https://billing.stripe.com/p/login/x?next=evil', 'https://bad host/x', `https://billing.stripe.com/${'a'.repeat(120)}`] as const) {
+    const m = await refusal('slot', 'upgrade', portal);
+    assert.match(m, /Bought with this key: change it by email to ops@saihm\.net\. A company Enterprise plan: ask its plan owner\.$/, String(portal));
+  }
+});
+
+test('P19: a checkout refused with a tier names the portal; with a reason and no tier, the Enterprise route for an agent and for the key that manages a plan', async () => {
+  assert.equal(await refusal('retail', 'checkout', PORTAL, 'retail'), `This key already has PRO, so no checkout was created. To change or cancel it, sign in at ${PORTAL}.`);
+  assert.equal(await refusal('retail', 'checkout', undefined, 'retail'), 'This key already has PRO, so no checkout was created. To change or cancel it, email ops@saihm.net.');
+  for (const who of ['assigned', 'owner'] as const) {
+    const m = await refusal('retail', 'checkout', PORTAL, who);
+    assert.match(m, /belongs to a company Enterprise plan, so no checkout was created: an agent's key is added or removed by the plan owner, and the key that manages a plan cannot buy one\.$/, who);
+    assert.ok(!m.includes(PORTAL), `${who}: not sent to the portal`);
+  }
+});

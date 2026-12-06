@@ -7,18 +7,22 @@
 // Runner: npx tsx --test tests/self_join.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert';
-import {
+import fs, {
   mkdtempSync,
   mkdirSync,
   writeFileSync,
   existsSync,
   statSync,
   readFileSync,
+  readdirSync,
   rmSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { spawn } from 'node:child_process';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   SaihmProClient,
   selfJoinEnabled,
@@ -178,11 +182,11 @@ test('bootFromEnv: opted out + no secret => an env error naming every identity s
   });
 });
 
-test('bootFromEnv: DEFAULT (flag unset) + no identity => friendly "Join SAIHM" hint', () => {
+test('bootFromEnv: DEFAULT (flag unset) + no identity => friendly "Add SAIHM" hint', () => {
   const home = mkdtempSync(join(tmpdir(), 'saihm-uj0-'));
   try {
     withEnv({ SAIHM_ENDPOINT_URL: 'https://x.test/mcp', SAIHM_HOME: home }, () => {
-      assert.throws(() => SaihmProClient.bootFromEnv(), /Join SAIHM.*saihm_join/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /Add SAIHM.*saihm_join/);
       assert.throws(() => SaihmProClient.bootFromEnv(), /installed but not active yet/);
     });
   } finally {
@@ -190,11 +194,11 @@ test('bootFromEnv: DEFAULT (flag unset) + no identity => friendly "Join SAIHM" h
   }
 });
 
-test('bootFromEnv: flag ON + no identity => friendly "Join SAIHM" hint', () => {
+test('bootFromEnv: flag ON + no identity => friendly "Add SAIHM" hint', () => {
   const home = mkdtempSync(join(tmpdir(), 'saihm-uj3-'));
   try {
     withEnv({ SAIHM_ENDPOINT_URL: 'https://x.test/mcp', SAIHM_SELF_JOIN: '1', SAIHM_HOME: home }, () => {
-      assert.throws(() => SaihmProClient.bootFromEnv(), /Join SAIHM.*saihm_join/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /Add SAIHM.*saihm_join/);
       assert.throws(() => SaihmProClient.bootFromEnv(), /installed but not active yet/);
     });
   } finally {
@@ -214,7 +218,7 @@ test('bootFromEnv: endpoint UNSET + no identity => join hint, NOT an endpoint er
   try {
     withEnv({ SAIHM_HOME: home }, () => {
       assert.equal(process.env.SAIHM_ENDPOINT_URL, undefined, 'precondition: genuinely unset');
-      assert.throws(() => SaihmProClient.bootFromEnv(), /Join SAIHM.*saihm_join/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /Add SAIHM.*saihm_join/);
       assert.throws(() => SaihmProClient.bootFromEnv(), (e: unknown) => {
         assert.ok(e instanceof Error);
         assert.ok(
@@ -275,7 +279,7 @@ test('bootFromEnv: a bad endpoint is reported even when no identity exists', () 
     });
     // Loopback http stays legal for local development.
     withEnv({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: 'http://127.0.0.1:3001/mcp' }, () => {
-      assert.throws(() => SaihmProClient.bootFromEnv(), /Join SAIHM.*saihm_join/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /Add SAIHM.*saihm_join/);
     });
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -302,7 +306,7 @@ test('setup hint: opted OUT must never name saihm_join (that tool is not registe
       assert.throws(() => SaihmProClient.bootFromEnv(), (e: unknown) => {
         assert.ok(e instanceof Error);
         assert.match(e.message, /SAIHM_MASTER_SECRET_HEX must hold canonical lowercase hex\.$/);
-        assert.ok(!/saihm_join|Join SAIHM/.test(e.message), 'a broken configured key must not invite a join');
+        assert.ok(!/saihm_join|Join SAIHM|Add SAIHM/.test(e.message), 'a broken configured key must not invite a join');
         return true;
       });
     });
@@ -319,7 +323,7 @@ test('bootFromEnv: endpoint set but EMPTY => configuration error (not silently d
       // An identity is configured, so there is nothing to join: the hint would start a second one.
       assert.throws(
         () => SaihmProClient.bootFromEnv(),
-        (e: unknown) => e instanceof Error && !/saihm_join|Join SAIHM/.test(e.message),
+        (e: unknown) => e instanceof Error && !/saihm_join|Join SAIHM|Add SAIHM/.test(e.message),
       );
     });
     // With nothing configured, the join hint is still how to start.
@@ -752,6 +756,131 @@ test('ensureSelfJoinIdentityEnv creates the key under a folder that only looks l
       assert.equal(ensureSelfJoinIdentityEnv().created, true);
     });
   } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ── concurrent key writers (0.16.0) ──────────────────────────────────────────────────────────────────────
+// The writer checked that no key was there, then published its temporary file with a RENAME, which replaces a key
+// another writer published in between: measured, 5 or 6 of 6 writers started together reported created, and up to 4
+// read back a key that was not the one left on disk. `identity-record --create` then printed and marked an agent ID
+// that no key could use. It now publishes with a link, which never replaces a file.
+
+test('a key that appears between the check and the publish is never replaced: created is false, and the key there is the one booted', () => {
+  const home = mkdtempSync(join(tmpdir(), 'saihm-race-'));
+  const keyPath = join(home, 'free-identity.key');
+  const theirs = 'ab'.repeat(32);
+  const realWrite = fs.writeFileSync;
+  // ANOTHER WRITER PUBLISHES while this one writes its temporary file: after the check, before the publish.
+  fs.writeFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (typeof p === 'string' && p.startsWith(`${keyPath}.tmp.`) && !existsSync(keyPath)) realWrite(keyPath, theirs, { mode: 0o600 });
+    return (realWrite as (...a: unknown[]) => void)(p, ...rest);
+  }) as typeof fs.writeFileSync;
+  syncBuiltinESMExports();
+  try {
+    withEnv({ SAIHM_HOME: home }, () => {
+      const r = ensureSelfJoinIdentityEnv();
+      assert.equal(r.created, false, 'this writer did not create the key on disk');
+      assert.equal(readFileSync(keyPath, 'utf8'), theirs, "the other writer's key is still there");
+      assert.equal(process.env.SAIHM_MASTER_SECRET_FILE, keyPath, 'and it is the key this process boots');
+    });
+    assert.deepEqual(readdirSync(home).filter((n) => n.includes('.tmp.')), [], 'no temporary file is left');
+  } finally {
+    fs.writeFileSync = realWrite;
+    syncBuiltinESMExports();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('where hard links fail, the key is published by an exclusive copy: mode 600, and never over a key that is there', () => {
+  const home = mkdtempSync(join(tmpdir(), 'saihm-nolink-'));
+  const keyPath = join(home, 'free-identity.key');
+  const realLink = fs.linkSync;
+  let linkCalls = 0;
+  fs.linkSync = (() => {
+    linkCalls++;
+    throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' });
+  }) as typeof fs.linkSync;
+  syncBuiltinESMExports();
+  try {
+    withEnv({ SAIHM_HOME: home }, () => {
+      const r = ensureSelfJoinIdentityEnv();
+      assert.equal(r.created, true);
+      assert.ok(linkCalls > 0, 'positive control: the link was tried and failed');
+      assert.match(readFileSync(keyPath, 'utf8'), /^[0-9a-f]{64}$/);
+      if (process.platform !== 'win32') assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    });
+    assert.deepEqual(readdirSync(home).filter((n) => n.includes('.tmp.')), [], 'no temporary file is left');
+    // A key that appears before the copy is not replaced by it either.
+    const home2 = join(home, 'two');
+    const key2 = join(home2, 'free-identity.key');
+    const realWrite = fs.writeFileSync;
+    fs.writeFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (typeof p === 'string' && p.startsWith(`${key2}.tmp.`) && !existsSync(key2)) realWrite(key2, 'cd'.repeat(32), { mode: 0o600 });
+      return (realWrite as (...a: unknown[]) => void)(p, ...rest);
+    }) as typeof fs.writeFileSync;
+    syncBuiltinESMExports();
+    try {
+      withEnv({ SAIHM_HOME: home2 }, () => assert.equal(ensureSelfJoinIdentityEnv().created, false));
+    } finally {
+      fs.writeFileSync = realWrite;
+      syncBuiltinESMExports();
+    }
+    assert.equal(readFileSync(key2, 'utf8'), 'cd'.repeat(32), "the other writer's key is still there");
+    assert.deepEqual(readdirSync(home2).filter((n) => n.includes('.tmp.')), [], 'no temporary file is left');
+  } finally {
+    fs.linkSync = realLink;
+    syncBuiltinESMExports();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('N writers started together on one home: exactly one reports created, and every one reads the key left on disk', { timeout: 120_000 }, async () => {
+  const N = 6;
+  const base = mkdtempSync(join(tmpdir(), 'saihm-writers-'));
+  const home = join(base, 'home');
+  const script = join(base, 'writer.mts');
+  const clientUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '../src/client.ts')).href;
+  // Each writer reports a DIGEST of the key it reads back, never the key.
+  writeFileSync(
+    script,
+    `import { createHash } from 'node:crypto';\nimport { readFileSync } from 'node:fs';\n` +
+      `import { ensureSelfJoinIdentityEnv } from ${JSON.stringify(clientUrl)};\n` +
+      `process.stdout.write('ready\\n');\n` +
+      `process.stdin.once('data', (d) => {\n` +
+      `  const at = Number(String(d).trim());\n` +
+      `  while (performance.timeOrigin + performance.now() < at) {} // every writer starts at the same instant\n` +
+      `  let out;\n` +
+      `  try {\n` +
+      `    const r = ensureSelfJoinIdentityEnv();\n` +
+      `    const digest = createHash('sha256').update(readFileSync(process.env.SAIHM_MASTER_SECRET_FILE, 'utf8')).digest('hex');\n` +
+      `    out = { created: r.created, digest };\n` +
+      `  } catch (e) { out = { error: String(e && e.message) }; }\n` +
+      `  process.stdout.write(JSON.stringify(out) + '\\n', () => process.exit(0));\n` +
+      `});\n`,
+  );
+  const env: NodeJS.ProcessEnv = { ...process.env, SAIHM_HOME: home, HOME: base };
+  for (const k of KEYS) if (k !== 'SAIHM_HOME') delete env[k];
+  const tsx = join(dirname(fileURLToPath(import.meta.url)), '../node_modules/.bin/tsx');
+  const writers = Array.from({ length: N }, () => {
+    const p = spawn(tsx, [script], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = '';
+    const ready = new Promise<void>((r) => p.stdout.on('data', (d) => ((buf += d), buf.includes('ready\n') && r())));
+    const done = new Promise<string>((r) => p.on('close', () => r(buf.slice(buf.indexOf('ready\n') + 6).trim())));
+    return { p, ready, done };
+  });
+  try {
+    await Promise.all(writers.map((w) => w.ready));
+    const at = performance.timeOrigin + performance.now() + 300;
+    for (const w of writers) w.p.stdin.write(`${at}\n`); // one start time for all
+    const results = (await Promise.all(writers.map((w) => w.done))).map((l) => JSON.parse(l) as { created?: boolean; digest?: string; error?: string });
+    assert.deepEqual(results.filter((r) => r.error !== undefined), [], 'no writer failed');
+    const onDisk = createHash('sha256').update(readFileSync(join(home, 'free-identity.key'), 'utf8')).digest('hex');
+    assert.equal(results.filter((r) => r.created === true).length, 1, `exactly one writer created the key: ${JSON.stringify(results.map((r) => r.created))}`);
+    assert.deepEqual(results.map((r) => r.digest), Array(N).fill(onDisk), "every writer read back the key that is on disk");
+    assert.deepEqual(readdirSync(home).filter((n) => n.includes('.tmp.')), [], 'no temporary file is left');
+  } finally {
+    for (const w of writers) w.p.kill();
     rmSync(base, { recursive: true, force: true });
   }
 });

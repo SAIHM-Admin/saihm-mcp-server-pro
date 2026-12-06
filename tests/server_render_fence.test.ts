@@ -408,6 +408,8 @@ const RENDER_SITES_PIN: Record<string, number> = {
   'share-events.ts': 0,
   // 0 - the own-cell event writer renders nothing: it writes lines for a program and reports outcomes as values.
   'change-feed.ts': 0,
+  // 0 (0.16.0) - add-client renders nothing: it writes a client's settings file and returns values its CLI renders.
+  'add-client.ts': 0,
   // 0 - the share map file writer renders nothing: it writes a file, and its caller swallows a failure.
   'share-states-file.ts': 0,
   // 0 - the feed state file neither renders nor reports: a state it cannot read is simply not restored.
@@ -458,7 +460,23 @@ const RENDER_SITES_PIN: Record<string, number> = {
   // its refusals of a second argument, an option, a key-shaped file name, no identity and a file it could not write
   // (`stderr`, fixed text and the Node error code), the record on `stdout` with what it is on `stderr`, and the summary
   // naming the file written (`stdout`).
-  'server.ts': 61,
+  // Four more in 0.16.0: `identity-record --create`'s refusal and its summary of the key it created (`stderr`, its
+  // path through `shownPath` and `safePathField`, the mark by its file name), and the answer of a join on a key already
+  // here, in the tool (`ok`) and on `free-join` (`stdout`): a plan name from the closed set, or the Enterprise mark's
+  // fixed text with the agent ID's first 16 hex characters and the identity folder's name.
+  // Five more in 0.16.0, `add-client`: its refusal of an unknown client, of what it does not copy, of a write that
+  // failed (through failText) and of a file it cannot keep (`stderr`, fixed text and the client's title from a closed
+  // map), and its summary (`stdout`): paths through shownPath and safePathField, settings by NAME only, never a value.
+  // +2 in 0.16.0's review: `identity-record --create` refuses a FILE whose folder is not there or cannot be written
+  // (`stderr`, fixed text), and says the key it created is there, unmarked, when the mark could not be written (`stderr`,
+  // the key's path through `shownPath` and `safePathField`, the cause through `failText`, after a dash).
+  // +1 in its second round: `--create`'s two refusals of a FILE (one there already, a folder not there) became one, of
+  // a FILE it could not create (`stderr`, fixed text or the Node error code through `safeScalar`), and `add-client`'s
+  // refusal of a file it cannot keep became three: a link to nothing (`stderr`, the path through `shownPath` and
+  // `safePathField`), a Codex CLI file that is there already (`stderr`, its path so fenced, and Codex CLI's command and
+  // table with each line through `safePathField` and shown only when that leaves it exactly as it is, or else the
+  // settings by NAME), and a JSON file it cannot keep (`stderr`, fixed text and the client's title).
+  'server.ts': 74, // +1 0.16.0: --create refuses a FILE that exists before any key is made
 };
 // Values rendered WITHOUT a fence, each with the reason it cannot carry the grammar. The bar for an
 // entry is a sentence explaining why a delimiter, a label or a newline cannot reach it - no count is
@@ -546,6 +564,30 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
     'is an `IdentityTokenError` - anything else is rethrown - whose message is fixed text naming a variable ' +
     'from a fixed list, never a value. It is the text `failText` rendered for it before, now with the prefix ' +
     'every other refusal of this verb carries',
+  'server.ts:planAnswer':
+    "0.16.0: a join's answer on a key already here, composed by `joinPlanAnswer`: fixed text with a plan name from the " +
+    'closed set (safeScalar over displayablePlan), or the Enterprise mark text, whose only values are the first 16 hex ' +
+    "characters of this client's own agent ID and the identity folder's name (SAIHM_HOME or ~/.saihm), never a path",
+  "server.ts:planAnswer + '\\n'":
+    'the same answer on `free-join`, on stdout',
+  "server.ts:ADD_CLIENT_NAMES.join(', ')":
+    "0.16.0: `add-client`'s list of the client names it knows, a constant of this package",
+  'server.ts:settings.refused':
+    "0.16.0: why `add-client` writes nothing, one of addClientSettings' own fixed sentences; they name variables, never a value",
+  'server.ts:`saihm: nothing written - the ${title} settings file is not ':
+    "0.16.0: `add-client`'s refusal of a file it cannot keep; `title` is a client's name from the closed ADD_CLIENT_TITLES map",
+  'server.ts:title':
+    "0.16.0: a client's display name from the closed ADD_CLIENT_TITLES map, keyed by a name isAddClientName admitted",
+  'server.ts:settingNames':
+    "0.16.0: the NAMES of the settings `add-client` wrote, or (its review) would have written to a Codex CLI file that is " +
+    "there already, `Object.keys(settings.env).join(', ')`: each a SAIHM_* name addClientSettings chose; never a value",
+  'server.ts:enterpriseMarkSaid(agentIdHash)':
+    "0.16.0: the Enterprise mark by name, `enterprise.<first 16 hex of the agent ID>.json in SAIHM_HOME|~/.saihm`: the " +
+    'agent ID is derived here from the key this verb just created, and the folder is named, never shown as a path',
+  'server.ts:why':
+    "0.16.0: `identity-record --create`'s refusal reason, our own sentence in every arm: fixed text naming a variable " +
+    "or the identity folder by name, the temporary-home signal's variable NAME, keyShapedHomeRefusal, or failText's " +
+    'already-fenced rendering of a write failure',
   'server.ts:tierAnswer.text':
     'the saihm_join tool\'s tier answer, from `tierJoinAnswer`: fixed text whose one value is a plan ' +
     'name from the package\'s own list of known plans, `safeScalar`-fenced besides',
@@ -569,7 +611,7 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
     'if a fourth occurrence appeared unfenced. Reported only because the predicate cannot see ' +
     'through a call boundary to the fence on the other side',
 };
-const SAFESCALAR_SITES_PIN = 39; // +1 (0.15.0): `saihm_status`'s local plan name, from a closed set; +1 (0.14.3): `identity-record`'s file error, the Node error code; +1 (warm start): a listed snapshot's `created=` time; +1 (0.13.0 review): the version listing tests whether the next page's `after` renders EXACTLY, and says so instead when it would not; +1: `saihm_status`'s local seq-state degradation token; +2: `saihm_remember`'s two local share re-issue counts; +1: `export-identity`'s tier in its summary; +1: `saihm_join`'s paid-plan answer; +2: the plan name meant, in the join's tier answer and in `export-identity`'s refusal of a tier slip; +2 (0.13.0): the own-cell read by id, its cellId and seq in label position as on every own-memory line; +3 (0.13.0): the version listing, each entry's cellId and seq and the next page's `after`, all endpoint claims
+const SAFESCALAR_SITES_PIN = 44; // +1 (0.16.0): the --create record-write failure that keeps the key and mark, the Node error code;// +1 (0.16.0): `identity-record --create`'s refusal of a FILE it could not create, the Node error code; +1 (0.16.0): `saihm_status`'s Enterprise plan period end, an ISO time this client wrote; +1 (0.16.0): a join's answer naming the plan found on the key, from the closed set; +1 (0.16.0): `saihm_status`'s old-recall-copy, words from a closed set; +1 (0.15.0): `saihm_status`'s local plan name, from a closed set; +1 (0.14.3): `identity-record`'s file error, the Node error code; +1 (warm start): a listed snapshot's `created=` time; +1 (0.13.0 review): the version listing tests whether the next page's `after` renders EXACTLY, and says so instead when it would not; +1: `saihm_status`'s local seq-state degradation token; +2: `saihm_remember`'s two local share re-issue counts; +1: `export-identity`'s tier in its summary; +1: `saihm_join`'s paid-plan answer; +2: the plan name meant, in the join's tier answer and in `export-identity`'s refusal of a tier slip; +2 (0.13.0): the own-cell read by id, its cellId and seq in label position as on every own-memory line; +3 (0.13.0): the version listing, each entry's cellId and seq and the next page's `after`, all endpoint claims
 const RENDER_HELPER_EXPORTS: string[] = [
   'ABBREV_CHARS', 'BLANK_SYMBOLS', 'MALFORMED', 'MAX_ERROR_MESSAGE_CHARS',
   'MAX_JOIN_FIELD_CHARS', 'MAX_PATH_FIELD_CHARS', 'MAX_PATH_MESSAGE_CHARS', 'MAX_SCALAR_CHARS',
@@ -1317,6 +1359,8 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
   // they carry the reasoning for their particular values, and this test deliberately carries none,
   // so that it never becomes the place a value gets justified.
   const PINNED: Record<string, Record<string, number | number[] | bigint>> = {
+    // add-client.ts (0.16.0) declares no numeric constant.
+    'add-client.ts': {},
     'render_fence.ts': {
       MAX_SCALAR_CHARS: 64,
       ABBREV_CHARS: 16,
@@ -1345,6 +1389,14 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
       RECALL_CACHE_LOCK_WAIT_MS: 5000,
       RECALL_CACHE_LOCK_STALE_MS: 30000,
       RECALL_CACHE_LOCK_MALFORMED_GRACE_MS: 1000,
+      // The billing portal's sign-in address (0.16.0): the longest one a refusal names, so that refusal renders whole.
+      MAX_PORTAL_URL_CHARS: 100,
+      // The years an Enterprise plan's period end is believed in (0.16.0), 2000 to 2200, as epoch-ms. Not render budgets.
+      PERIOD_END_MIN_MS: 946684800000,
+      PERIOD_END_MAX_MS: 7258118400000,
+      // The recall copy's seal (0.16.0). Not render budgets: the key's length and each entry's random nonce length.
+      RECALL_COPY_KEY_BYTES: 32,
+      RECALL_COPY_IV_BYTES: 12,
       // TCP keep-alive probe interval for the client's own HTTP agent. Not a render budget and
       // not an idle cap — socket lifetime is bounded by the server, measured at >180 s. Pinned
       // here because this sweep reads SOURCE and a declared constant must be a stated fact.
@@ -2348,7 +2400,13 @@ test('EVERY safeField call site carries a PINNED budget - the defect class, mech
       // folder under SAIHM_HOME. The name must round-trip whole too: it is how the operator finds the file.
       // TEN since `identity-record` (0.14.3) names the file it wrote: the operator's own path, which must round-trip so
       // they can send that file.
-      'safePathField:MAX_PATH_FIELD_CHARS': 10,
+      // ELEVEN since `identity-record --create` (0.16.0) names the key it created, as a join names the key it made.
+      // THIRTEEN since `add-client` (0.16.0) names the settings file it wrote and the backup it made of it.
+      // SEVENTEEN since its review: `add-client` names the settings file that is a link to nothing, and the Codex CLI
+      // file that is there already, each as the success text names a file; and prints Codex CLI's own command and the
+      // table's env line, the operator's own settings, shown only when this fence leaves each line exactly as it is, so
+      // that what is printed is what runs. Paths must round-trip whole, and so must a command that carries them.
+      'safePathField:MAX_PATH_FIELD_CHARS': 16, // -1 (0.16.0): the printed codex mcp add command is gone (the table is the one route)
       // TWO erasure residuals, not one. The first embeds the local cache path; the second embeds the
       // erasure-feed path, and it is a SEPARATE rendered line because the two say different things to
       // the operator - plaintext may remain HERE, versus the erasure happened and nothing downstream
@@ -2395,6 +2453,7 @@ test('EVERY safeField call site carries a PINNED budget - the defect class, mech
     // {} - the lock calls no fence.
     'file-lock.ts': {},
     // {} - the own-cell event writer calls no fence: it writes lines for a program to read and renders nothing.
+    'add-client.ts': {},
     'change-feed.ts': {},
     'index.ts': {},
     // {} - the identity token module calls no fence: its errors carry no value to fence, by design.
@@ -2544,7 +2603,13 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
   // persist-reaching call. Both `persist()` methods are the subject of this whole test; the other
   // two write a key file and a checkout URL, neither of which is the seq/cell cache.
   const FS_WRITES: Record<string, number> = {
-    'client.ts:ensureSelfJoinIdentityEnv': 4, // writes the self-join key file, not the cache
+    // THREE (0.16.0), and none is the cache: the identity folder, the key's temporary file (`wx`, 0600), and the
+    // unlink of that temporary file once the key is published or refused. The publish itself is `publishWithoutReplacing`.
+    'client.ts:ensureSelfJoinIdentityEnv': 3,
+    // TWO (0.16.0), and neither is the cache: the link that publishes the self-join key under its name, never over
+    // a file there, and where links fail the exclusive copy (`COPYFILE_EXCL`) that does the same. Its one caller's catch
+    // renders a failure as the key writer always has, through `markPathBearing`.
+    'client.ts:publishWithoutReplacing': 2,
     // FOUR EACH, where the pair once summed to EIGHT under one name. The rename that split them was
     // made for an unrelated reason - a method called `write` collided with the render sweep's stream
     // predicate - and it incidentally closed the aggregation this census was flagged for: two
@@ -2552,19 +2617,43 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // unchanged. Keyed by enclosing function, that move is now visible.
     'client.ts:flushMarks': 4, // SeqState's writer
     'client.ts:persistLocked': 4, // RecallCache's writer (`persist` now takes the write lock and calls it)
-    // FOUR, and none of them writes the cache: `withWriteLock` creates `<cache>.lock` (and its directory) and removes
-    // it twice (an abandoned lock, then its own on release). Its failure is a thrown lock error that carries no path,
-    // and it reaches callers only through `persist`, whose routes are the ones this test sweeps, or through `forget`,
-    // which catches it and reports a residual.
-    'client.ts:withWriteLock': 4,
+    // FOUR, and none of them writes the cache: `withCopyFileLock` (0.16.0; the lock `withWriteLock` held inline before)
+    // creates `<cache>.lock` (and its directory) and removes it twice (an abandoned lock, then its own on release). Its
+    // failure is a thrown lock error that carries no path, and it reaches callers only through `persist`, whose routes
+    // are the ones this test sweeps, through `forget`, which catches it and reports a residual, and through the copy's
+    // load and the removal of an older version's copy, both of which catch every failure and render nothing of it.
+    'client.ts:withCopyFileLock': 4,
+    // ONE (0.16.0), an UNLINK, not a write to the cache: `removeLegacyRecallCopy` removes the copy an older version kept
+    // unencrypted under the old default name. Its failure never reaches the renderer: it is caught at the site, and what
+    // the status says of it is a word from a closed set (`removed`, `not-removed`), never an error or a path.
+    'client.ts:removeLegacyRecallCopy': 1,
+    // ONE (0.16.0), an UNLINK: `sweepCopyTemps` removes the temporary files a killed save left beside the copy, as
+    // `sweepStaleIdentityTemps` does for the key. Each entry is attempted inside its own try/catch and a failure is
+    // counted, never thrown, so no path-bearing error leaves it.
+    'client.ts:sweepCopyTemps': 1,
+    // TWO (0.16.0), and neither writes the cache: `writeEnterpriseMark` creates the identity folder (0700) and the
+    // Enterprise mark (`wx`, 0600) beside the key `identity-record --create` just made. Its one caller turns a failure
+    // into that verb's refusal through `failText`, which fences a path-bearing error as every other.
+    'client.ts:writeEnterpriseMark': 2,
+    // SEVEN (0.16.0), and none is the cache: `writeClientEntry` writes another AI client's settings file - its folder
+    // (0700), the backup copy of the file as it was, a temporary file, the rename over the file, and the unlink of that
+    // temporary file when the rename fails; and for Codex CLI (0.16.0), whose file is only ever created, its
+    // folder (0700) and the file itself (`wx`, 0600, never over a file or link there). Its one caller, `add-client`,
+    // renders a failure through failText(markPathBearing(e)), so a path-bearing error is fenced as a path.
+    'add-client.ts:makeSettingsFolder': 1, // 0.16.0: the settings folder's mkdir moved here from writeClientEntry (two sites), so a folder that is a link to nothing is refused plainly
+    'add-client.ts:writeClientEntry': 7, // 0.16.0: the Codex file is opened wx, written through its fd and unlinked on a failed write or close; both mkdir calls are in makeSettingsFolder
     'server.ts:persistCheckoutUrl': 4, // writes the checkout URL, and is already wrapped
     // TWO, and neither writes the cache: the export directory (mkdir, 0700) and the one export file
     // (`wx`, 0600). Both sit inside a `markPathBearing` rethrow at the site, so a failure names its path whole.
     'server.ts:runExportIdentity': 2,
-    // ONE (0.14.3), and it is not the cache: `identity-record` writes the public identity record to the file the
-    // operator named (`wx`, never over one that exists). Its failure is caught at the site and rendered as fixed text
-    // with the Node error code alone, so no path-bearing error leaves it.
-    'server.ts:runIdentityRecord': 1,
+    // TWO (0.16.0), and neither is the cache: with `--create` and a FILE, `runIdentityRecord` creates that file
+    // empty (`wx`, 0644) before any key is made, and removes it when no record went into it. A failure of the first is
+    // caught at the site and rendered as fixed text with the Node error code alone; the removal's is swallowed.
+    'server.ts:runIdentityRecord': 2,
+    // TWO, and neither is the cache: `writeIdentityRecord` writes the public identity record to the file the operator
+    // named (`wx`, never over one that exists, 0.14.3), or into the file `--create` made. Its failure is caught at the
+    // site and rendered as fixed text with the Node error code alone, so no path-bearing error leaves it.
+    'server.ts:writeIdentityRecord': 2,
     // ONE, and it is an UNLINK, not a write to the cache. `sweepStaleIdentityTemps` removes
     // orphaned `<identity>.tmp.*` files stranded by a hard kill between the atomic write and the
     // rename. It is listed here rather than wrapped because its failure never reaches the
@@ -2796,6 +2885,8 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     'unlink', 'unlinkSync', 'rm', 'rmSync', 'rmdir', 'rmdirSync', 'mkdir', 'mkdirSync',
     'open', 'openSync', 'copyFile', 'copyFileSync', 'cp', 'truncate', 'truncateSync',
     'chmod', 'chmodSync', 'createWriteStream', 'write', 'writev',
+    // 0.16.0: a link gives a file a new name, and the self-join key is now published by one.
+    'link', 'linkSync',
   ]);
   const FS_SPECIFIERS = ['node:fs', 'node:fs/promises', 'fs', 'fs/promises'];
   /**
@@ -3129,7 +3220,7 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // `persist()`.
     // `record-file.ts: 0` - it reads one file and reaches no `persist()`. `session-token-file.ts: 0` - it writes its own
     // file (censused in `FS_WRITES`) and reaches no `persist()`.
-    { 'change-feed.ts': 0, 'client.ts': 5, 'erasure-feed.ts': 0, 'feed-state-file.ts': 0, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'plan-file.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 0, 'session-token-file.ts': 0, 'share-events.ts': 0, 'share-states-file.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 0 },
+    { 'add-client.ts': 0, 'change-feed.ts': 0, 'client.ts': 5, 'erasure-feed.ts': 0, 'feed-state-file.ts': 0, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'plan-file.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 0, 'session-token-file.ts': 0, 'share-events.ts': 0, 'share-states-file.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 0 },
     'a persist-reaching call site was added, removed, or moved between modules',
   );
   assert.equal(total, 5, 'the number of persist-reaching call sites changed');
@@ -3242,6 +3333,40 @@ test('every tmp-then-rename arm unlinks ITS OWN tmp — at its own site, not by 
       );
     }
   }
+  // THE LINK ARM (0.16.0). The self-join key is published by `publishWithoutReplacing` - a link, or an exclusive
+  // copy - which never replaces a key another writer published, where a rename did. It renames nothing, so the census
+  // above no longer counts it, and its tmp still holds THE MASTER SECRET; after a link the key keeps its own name, so the
+  // tmp is unlinked WHATEVER the publish did: in a `finally`, by the same symbol the publish was handed. A link anywhere
+  // else is a new arm, and a decision.
+  let links = 0;
+  let linkArms = 0;
+  for (const { file, sf } of SOURCES()) {
+    for (const n of walk(sf)) {
+      if (isFsCall(n, 'linkSync')) {
+        links++;
+        assert.equal(`${file}:${enclosingFn(n)}`, 'client.ts:publishWithoutReplacing', 'a link outside the key publisher is a new arm');
+      }
+      if (!(ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'publishWithoutReplacing')) continue;
+      linkArms++;
+      const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+      const tmpArg = n.arguments[0];
+      assert.ok(tmpArg !== undefined && ts.isIdentifier(tmpArg), `${file}:${line}: the publish's tmp is not a plain identifier`);
+      const tmpSym = CHECKER().getSymbolAtLocation(tmpArg as ts.Identifier);
+      let t: ts.Node | undefined = n;
+      while (t !== undefined && !(ts.isTryStatement(t) && t.finallyBlock !== undefined)) t = t.parent;
+      assert.ok(t !== undefined, `${file}:${line}: the publish is not inside a try with a finally, so its tmp can outlive it`);
+      const unlinksSame = walk((t as ts.TryStatement).finallyBlock as ts.Node).some(
+        (u) =>
+          isFsCall(u, 'unlinkSync') &&
+          u.arguments.length === 1 &&
+          ts.isIdentifier(u.arguments[0]) &&
+          CHECKER().getSymbolAtLocation(u.arguments[0] as ts.Identifier) === tmpSym,
+      );
+      assert.ok(unlinksSame, `${file}:${line}: the finally around this publish does not unlink \`${tmpArg.getText(sf)}\` itself`);
+    }
+  }
+  assert.equal(links, 1, 'one link, in the key publisher');
+  assert.equal(linkArms, 1, 'one publish of a key by link');
   // Per FILE and pinned. FOUR, not three: this pin's first run found `persistCheckoutUrl` in
   // server.ts, which the round-18 audit and the note that corrected it BOTH recorded as a third arm
   // when it is a fourth. It already had the property - it was never counted, which is the difference
@@ -3275,8 +3400,9 @@ test('every tmp-then-rename arm unlinks ITS OWN tmp — at its own site, not by 
     // file of mode 600 and renamed over the old one under the lock, and the arm unlinks its own temporary file when the
     // rename fails. `client.ts: 4` from 0.15.0's review: the upgrade marker is an empty file of mode 600 created `wx` and
     // renamed over the marker's name (never written through it: a link planted there emptied the key file), and the arm
-    // unlinks its own temporary file when the rename fails.
-    { 'change-feed.ts': 0, 'client.ts': 4, 'erasure-feed.ts': 0, 'feed-state-file.ts': 1, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'plan-file.ts': 1, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 0, 'share-states-file.ts': 1, 'tool-input.ts': 0, 'warm-start.ts': 1 },
+    // unlinks its own temporary file when the rename fails. THREE from 0.16.0's review: the self-join key is published by a
+    // link that never replaces a key, checked above as the link arm, not by a rename.
+    { 'add-client.ts': 1, 'change-feed.ts': 0, 'client.ts': 3, 'erasure-feed.ts': 0, 'feed-state-file.ts': 1, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'plan-file.ts': 1, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 0, 'share-states-file.ts': 1, 'tool-input.ts': 0, 'warm-start.ts': 1 },
     'a tmp-then-rename arm was added, removed, or moved between modules',
   );
   assert.equal(rotations, 1, 'the rotation exemption names exactly one rename');
@@ -3773,6 +3899,12 @@ test('EVERY structured field on EVERY tool is DECLARED — the map in `render_fe
       // `unrecognized`/`none`), its source from a closed set, and a note this module writes itself. A plan the endpoint
       // reported reaches it only through `paidPlanOf`, which admits the closed sets alone.
       plan: 'CLIENT-ORIGIN: closed-set plan name and source, and a note this client writes',
+      // LOCAL too (0.16.0): what this start did with a recall copy an older version wrote unencrypted, as words from a
+      // closed set (`removed`, `not-removed`, `resealed`, `not-resealed`, comma-joined in a fixed order), or null.
+      oldRecallCopy: 'CLIENT-ORIGIN: closed-set words for what this start did with an old unencrypted copy',
+      // From the sign-in's own token (0.16.0), present only on a company Enterprise plan: its period end as an ISO time
+      // this client re-serialised from the claim (or null), and nothing else of the claim, never the slot id.
+      enterprise: "BOUNDED IN THE CLIENT: the token's pool claim reduced to an ISO period end or null",
       // ENDPOINT-CHOSEN, and passed on whole: the one structured field here that is an object rather than a scalar. It
       // is bounded, not checked: a plain object of at most 16 levels and 16,384 JSON characters, else null.
       features: 'BOUNDED IN THE CLIENT: a plain object of at most 16 levels and 16,384 JSON characters, or null',
@@ -4289,6 +4421,10 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
     // {} - the lock reads no caller-chosen value; it is given a path and returns or throws.
     'file-lock.ts': {},
     // {} - the own-cell event writer reads no variable itself; its root comes from the erasure feed's resolver.
+    // add-client.ts (0.16.0): SAIHM_HOME is read as a setting and written, resolved, into the other client's settings
+    // file as that client's own setting; it is never rendered (the CLI names settings by name only). TWO since the read
+    // goes into a local once, which the key-shape test asks before anything is written (refused by name, never shown).
+    'add-client.ts': { SAIHM_HOME: 2 },
     'change-feed.ts': {},
     'index.ts': {},
     'render_fence.ts': {},
@@ -4336,8 +4472,11 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
       // routing both join verbs through `identityKeyFile()` removed the `identity?.keyPath` reads
       // and the local that held them. The remaining nine are all in the join-state plumbing.
       // THIRTEEN for a while (a key this process created stayed "created" for a later join of it); NINE again since only a
-      // key THIS join created counts as created.
-      keyPath: 9,
+      // key THIS join created counts as created. THIRTEEN from 0.16.0: `identity-record --create` holds the path of the key
+      // it created (declared, set, tested for null, and shown only through `shownPath` and `safePathField`). ELEVEN from its
+      // review: it reads the path from the writer's answer (`made.keyPath`, typed, tested for null and shown as before)
+      // instead of copying it to a local first.
+      keyPath: 11,
     },
   };
   // `seedOf` is defined once, at module scope, with the widening and the residual it carries.
@@ -4444,7 +4583,13 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
   // renderer.
   // plan-file.ts: 1 (0.15.0) - the saved plan counts a parsed file's own keys to refuse one with a field too many, as the
   // kept sign-in does; the plan it returns is read field by field through `paidPlanOf`. Nothing it counts is rendered.
-  const ANON: Record<string, number> = { 'change-feed.ts': 1, 'client.ts': 7, 'plan-file.ts': 1, 'record-file.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 4, 'tool-input.ts': 1 };
+  // add-client.ts: 2 (0.16.0) - the Codex table's env line walks the settings it was given (names and values this process
+  // built from its own environment) to write them as TOML strings; and (0.16.0) `codexByHand` walks them once to
+  // build Codex CLI's command, after refusing any value with the shape of a key. Both lines reach a renderer only as
+  // whole lines through the path fence in server.ts, and only when that fence leaves each exactly as it is.
+  // server.ts: 1 (0.16.0) - `add-client` names the settings it wrote by their NAMES (the keys of the map it built from a
+  // closed list of SAIHM_* names), never a value.
+  const ANON: Record<string, number> = { 'add-client.ts': 2, 'server.ts': 1, 'change-feed.ts': 1, 'client.ts': 7, 'plan-file.ts': 1, 'record-file.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 4, 'tool-input.ts': 1 };
   // ...and resolved to the BINDING, not the spelling at the call site. Matching the call site's
   // text closed `const { entries } = Object;` and left `const { entries: pairs } = Object;` open -
   // measured green, which is this round's whole lesson landing on the fix for this round's finding.
@@ -5555,7 +5700,7 @@ test('a fenced value is never rendered INSIDE a delimiter it could close', () =>
   // +2 (0.14.3), measured: with these two replaced by literal text in a scratch copy and nothing else changed, the sweep
   // examined 124 again. `identity-record`'s summary naming the file written (`safePathField`, a pure template) and its
   // refusal naming the Node error code (`safeScalar`, after a colon). Neither inside a delimiter.
-  const EXAMINED_SPANS_PIN = 131; // +5 (0.15.0): the fenced spans of saihm_status's local plan line and plan note
+  const EXAMINED_SPANS_PIN = 145; // -1 (0.16.0): the printed codex mcp add command is gone;// +1 (0.16.0): the --create record-write failure's agent ID;// +5 (0.16.0): add-client's Codex CLI file that is there already, its path in a `+` chain, and the command and env line, one template each; its link to nothing, the path in a template; identity-record --create's FILE it could not create, the error code; +1 (0.16.0): identity-record --create's line for a key it could not mark, its path through safePathField; +2 (0.16.0): saihm_status's Enterprise plan period end, a template in a `+` chain; +2 (0.16.0): add-client's file and backup lines, one template each; +2 (0.16.0): a join's plan answer and identity-record --create's key line, one template each; +2 (0.16.0): saihm_status's old-recall-copy line, a template in a `+` chain; +5 (0.15.0): the fenced spans of saihm_status's local plan line and plan note
   let examinedSpans = 0;
   // The fence guarantees what a value cannot CONTAIN. It guarantees nothing about what a sentence
   // wraps it in, and those are different questions: `Using your existing memory key (<path>).`

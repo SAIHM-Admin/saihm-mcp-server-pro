@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.SAIHM-Admin/saihm-mcp-server-pro",
-  "description": "Free-to-start portable memory for AI agents: encrypted, shareable, provably erased. Join SAIHM.",
+  "description": "Free-to-start portable memory for AI agents: encrypted, shareable, provably erased. Add SAIHM.",
   "websiteUrl": "https://saihm.net",
   "repository": {
     "url": "https://github.com/SAIHM-Admin/saihm-mcp-server-pro",
     "source": "github"
   },
-  "version": "0.15.0",
+  "version": "0.16.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@saihm/mcp-server-pro",
-      "version": "0.15.0",
+      "version": "0.16.0",
       "transport": {
         "type": "stdio"
       },
@@ -26,7 +26,7 @@
         },
         {
           "name": "SAIHM_SELF_JOIN",
-          "description": "Self-join is ON by default: the saihm_join tool creates a non-custodial identity on this device and starts activating its free memory, which needs one browser sign-in; no master secret is needed. Set to '0' to suppress the tool.",
+          "description": "Self-join is ON by default: the saihm_join tool creates a non-custodial identity on this device and starts activating its free memory, which needs one browser sign-in; no master secret is needed. Set to '0' to suppress the tool. A company Enterprise plan needs no join: identity-record --create makes the agent's key, and the plan owner adds its agent ID to a slot.",
           "isRequired": false,
           "format": "string"
         },
@@ -53,7 +53,7 @@
         },
         {
           "name": "SAIHM_TIER",
-          "description": "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). From 0.15.0 a plan paid by card needs no setting: the client finds it at sign-in. Set it for a stablecoin plan, and with SAIHM_SELF_JOIN=0 for every plan, FREE included. An export-identity token carries its own, which a non-empty value here overrides.",
+          "description": "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). A plan paid by card (from 0.15.0) or a slot in a company Enterprise plan needs no setting: the client finds it at sign-in. Set it for a stablecoin plan, and with SAIHM_SELF_JOIN=0 for every plan: FREE for the free plan, a plan paid by card or an Enterprise slot, which the client then finds at sign-in. An export-identity token carries its own, which a non-empty value here overrides.",
           "isRequired": false,
           "format": "string"
         },
@@ -65,7 +65,7 @@
         },
         {
           "name": "SAIHM_EPHEMERAL_HOME",
-          "description": "Set it (e.g. 1) where the home directory is discarded at session end, or is a CI runner's home that later jobs can reach: the join then refuses to create a key, and SAIHM keeps no recall copy and no sign-in there. A copy or sign-in already written there stays until you delete it: the recall.* and session.* files in SAIHM_HOME (~/.saihm by default). 0 declares a home that is kept and that only you use, and overrides the host's own signal. Unset: detected where the host or CI runner says so (the REFERENCE lists the markers).",
+          "description": "Set it (e.g. 1) where the home directory is discarded at session end, or is a CI runner's home that later jobs can reach: the join then refuses to create a key, and SAIHM keeps no recall copy and no sign-in there. A copy or sign-in already written there stays until you delete it: the recall.* and session.* files in SAIHM_HOME (~/.saihm by default), except an unencrypted copy from a version before 0.16.0, which SAIHM deletes at each start. 0 declares a home that is kept and that only you use, and overrides the host's own signal. Unset: detected where the host or CI runner says so (the REFERENCE lists the markers).",
           "isRequired": false,
           "format": "string"
         },

@@ -52,9 +52,10 @@
  *   SAIHM_RECALL_CACHE_PATH path (mode 600) of the recall cache; with a cache, `recall` runs in DELTA
  *                           mode — it reads the version listing, then fetches only cells not cached
  *                           at their listed version, cutting a recall from O(all cells) to O(new or
- *                           changed). Holds plaintext at rest. The MCP server's boot
+ *                           changed). Encrypted at rest under a key derived from the identity's
+ *                           (0.16.0). The MCP server's boot
  *                           path turns the cache ON by default at `dirname(defaultIdentityPath())/
- *                           recall.<id>.json` when this identity boots from a key file (the default
+ *                           recall.<id>.sealed.json` when this identity boots from a key file (the default
  *                           one, or SAIHM_MASTER_SECRET_FILE's; 0.14.3); set this to relocate it or to
  *                           enable it for an identity token or an inline secret.
  *   SAIHM_RECALL_CACHE      `0` turns the recall cache off, default and explicit path alike.
@@ -65,7 +66,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, hkdfSync, randomBytes } from 'node:crypto';
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import { connect as tlsConnect } from 'node:tls';
@@ -77,7 +78,9 @@ import {
   accessSync,
   closeSync,
   constants as fsConstants,
+  copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -89,7 +92,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join as pathJoin } from 'node:path';
+import { basename, dirname, isAbsolute, join as pathJoin, resolve as pathResolve } from 'node:path';
 import { homedir } from 'node:os';
 
 import {
@@ -113,6 +116,8 @@ import {
   toHex,
   utf8,
   fromUtf8,
+  concat,
+  concatLP,
   ctEqual,
   SeqHighWaterMark,
 } from '@saihm/client-pro';
@@ -135,6 +140,8 @@ import {
   committedSnapshot,
   contentDigestOf,
   contentDigestSha256,
+  gcmOpen,
+  gcmSeal,
   listedSnapshots,
   openSnapshotKey,
   openSnapshotParts,
@@ -338,7 +345,13 @@ export const SIGN_IN_LIMITED = 'SAIHM could not sign in: too many sign-ins in a 
  * enough that the whole message, with every endpoint-chosen part at its slice, stays inside the
  * plain-message render budget.
  */
-function onboardRemedy(status: number, code: string | undefined, reason: string | undefined, followsPlan: boolean): string {
+function onboardRemedy(
+  status: number,
+  code: string | undefined,
+  reason: string | undefined,
+  followsPlan: boolean,
+  enterpriseMark?: string,
+): string {
   if (status !== 401 || code !== 'verification_failed') return '';
   // The join comes FIRST (0.14.3, O22): this is what an identity whose free join waits for approval meets, from any
   // process but the one running the join (that one answers with the join's own steps), and the paid-plan variables
@@ -347,16 +360,30 @@ function onboardRemedy(status: number, code: string | undefined, reason: string 
   // key, and switched to it: only a plan the server does not report this way, such as one paid in stablecoin, still
   // needs the two settings. An identity token's paid plan is not followed (0.15.0 review): it gets the plain hint,
   // since with no settings the token's plan applies and "leave them unset" was a dead end.
-  if (reason === 'no_free_entitlement')
+  // THE ENTERPRISE ROUTE (0.16.0): an agent in a company Enterprise plan signs in on the slot its plan owner gives it,
+  // so these refusals also name the owner. On a key `identity-record --create` marked for such a plan, a refused free
+  // sign-in says ONLY that, with the mark and how to drop it: no free join waits on that key. "Add SAIHM" is named only
+  // where the join tool exists (see setupHint): under SAIHM_SELF_JOIN=0 no activation phrase is.
+  if (reason === 'no_free_entitlement') {
+    if (enterpriseMark !== undefined)
+      return ` This key is set up for a company Enterprise plan: its owner adds this agent ID to a slot. For a personal key, delete ${enterpriseMark}.`;
+    const waiting = selfJoinEnabled()
+      ? ' Free join waiting? Open its link and enter its code, or say "Add SAIHM".'
+      : ' Free join waiting? Open its link and enter its code.';
     return followsPlan
-      ? ' A free join may still be waiting for approval: open its link and enter its code, or say "Join SAIHM". Stablecoin plan? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD.'
-      : ' A free join may still be waiting for approval: open its link and enter its code, or say "Join SAIHM". Paid plan? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD for it.';
+      ? waiting + ENTERPRISE_SLOT_HINT + ' Stablecoin? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD.'
+      : waiting + ENTERPRISE_SLOT_HINT + ' Paid plan? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD for it.';
+  }
   if (reason === 'no_active_subscription')
     return followsPlan
-      ? ' Check that SAIHM_TIER names the plan this identity was bought on, or leave SAIHM_TIER and SAIHM_PAYMENT_METHOD unset so SAIHM finds the plan.'
-      : ' Check that SAIHM_TIER names the plan this identity was bought on.';
+      ? ' Check that SAIHM_TIER names the plan this identity was bought on, or leave it and SAIHM_PAYMENT_METHOD unset so SAIHM finds it.' +
+          ENTERPRISE_SLOT_HINT
+      : ' Check that SAIHM_TIER names the plan this identity was bought on.' + ENTERPRISE_SLOT_HINT;
   return '';
 }
+
+/** The Enterprise route in an onboard refusal's remedy (0.16.0), kept short: the whole message has 256 characters. */
+const ENTERPRISE_SLOT_HINT = ' Enterprise plan? Ask its owner for a slot.';
 
 /**
  * What an onboard refusal said about the plan (0.15.0), kept beside the error it became: its reason, when it is one of
@@ -389,7 +416,7 @@ const heldPlanKey = (tier: string, paymentMethod: string | undefined): string =>
  * way. "Within the hour" is the free sign-in's refresh, past the hold. `plan` is a name from the closed set.
  */
 const planLapsedNote = (plan: string): string =>
-  `SAIHM found no active subscription for this key's ${plan} plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. To renew, email ops@saihm.net.`;
+  `SAIHM found no active subscription for this key's ${plan} plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. Renew: ops@saihm.net; Enterprise plan: its owner.`;
 
 /**
  * The same with no free plan to fall back to (0.15.0): after "SAIHM " as the status note, and after "SAIHM could not
@@ -399,7 +426,7 @@ const planLapsedNote = (plan: string): string =>
  * sign-in comes after the wait that limit names.
  */
 const planInactiveSaid = (plan: string): string =>
-  `found no active subscription for this key's ${plan} plan, and no free plan. Once a plan is active, this client switches to it within the hour, or at the first sign-in after a restart. To renew, email ops@saihm.net.`;
+  `found no active subscription for this key's ${plan} plan, and no free plan. An active plan is taken within the hour, or at the first sign-in after a restart. Renew: ops@saihm.net; Enterprise plan: its owner.`;
 
 /**
  * Appended to the one boot error that is not about an identity: an empty SAIHM_ENDPOINT_URL. A bare
@@ -418,12 +445,23 @@ const planInactiveSaid = (plan: string): string =>
  */
 function setupHint(): string {
   return selfJoinEnabled()
-    ? ' To start free with no configuration, ask me to "Join SAIHM" (the saihm_join tool).' +
+    ? ' To start free with no configuration, ask me to "Add SAIHM" (the saihm_join tool). ' +
+        ENTERPRISE_KEY_STEP +
         ' To use a different operator, set SAIHM_ENDPOINT_URL to its endpoint.'
     : ' Self-join is off (SAIHM_SELF_JOIN=0), so supply a master secret via' +
-        ' SAIHM_MASTER_SECRET_FILE or SAIHM_MASTER_SECRET_HEX. Unset SAIHM_SELF_JOIN' +
-        ' to start free with no configuration instead.';
+        ' SAIHM_MASTER_SECRET_FILE or SAIHM_MASTER_SECRET_HEX. For a company Enterprise plan, create one with' +
+        ' `npx -y @saihm/mcp-server-pro identity-record --create`, point SAIHM_MASTER_SECRET_FILE at it and give the' +
+        ' agent ID it prints to the plan owner. Otherwise, unset SAIHM_SELF_JOIN to start free with no configuration.';
 }
+
+/**
+ * What an agent with no key yet does to join a company Enterprise plan (0.16.0): no join, no free activation. The
+ * headless verb creates the key and marks it for the plan, and the plan owner adds the agent ID it prints to a slot.
+ * The FULL agent ID: the status shows its first 16 characters.
+ */
+export const ENTERPRISE_KEY_STEP =
+  'Joining a company Enterprise plan? Do not join: run `npx -y @saihm/mcp-server-pro identity-record --create` and ' +
+  'give the full agent ID it prints to the plan owner.';
 
 /**
  * Whether part of an endpoint setting has the shape of a key, passphrase or token, as a message may not show it: the
@@ -516,9 +554,9 @@ const OPAQUE_TOKEN_TTL_MS = 5 * 60_000;
 const FREE_ONBOARD_POLL_MS = 5_000;
 
 /**
- * The monthly-subscription tiers a FREE identity may upgrade to via {@link SaihmProClient.requestUpgradeUrl}.
- * FREE (the origin) and any usage-metered/PAYG label are deliberately excluded: the free->paid door lands on
- * a mandatory monthly subscription (ratified), never a pay-as-you-go plan.
+ * The monthly paid plans this package knows by name: what it may be granted, detect from the server and show. FREE (the
+ * origin) and any usage-metered/PAYG label are deliberately excluded. Which of them `upgrade` buys is
+ * {@link SELF_SERVE_UPGRADE_TIERS}.
  */
 const MONTHLY_PAID_TIERS: ReadonlySet<string> = new Set([
   'PRO',
@@ -528,13 +566,56 @@ const MONTHLY_PAID_TIERS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The refusal {@link SaihmProClient.requestUpgradeUrl} gives a key that already holds a paid plan (0.15.0): a second
- * checkout for the same key would bill it twice. `tier` comes from the closed set `paidPlanOf` admits, or is undefined
- * when a checkout refused this way named no plan from that set. Only the address is named (0.15.0 review): the site
- * offers no billing-portal sign-in for a returning customer, so the address is the route every buyer has.
+ * The monthly plans a FREE identity may buy through {@link SaihmProClient.requestUpgradeUrl} (0.16.0): the free->paid
+ * door lands on a mandatory monthly subscription (ratified), never a pay-as-you-go plan. ENTERPRISE and ENTERPRISE_FAST
+ * stay in {@link MONTHLY_PAID_TIERS}: a company's plan owner adds an agent to one, it is never bought here, and the
+ * service refuses a checkout for either, so asking for one is refused before any request.
  */
-const alreadySubscribedText = (tier: string | undefined): string =>
-  `This key already has ${tier ?? 'a paid plan'}, so no checkout was created. To change or cancel your plan, email ops@saihm.net.`;
+const SELF_SERVE_UPGRADE_TIERS: ReadonlySet<string> = new Set(['PRO', 'PRO_FAST']);
+
+/** How an agent joins a company Enterprise plan (0.16.0): no checkout and no join, the plan owner adds its agent ID. */
+const ENTERPRISE_ROUTE = 'A company Enterprise plan needs no join: its owner adds your agent ID to a slot.';
+
+/** What `join` answers on the FREE plan (0.16.0): `join` buys a paid plan, so it names the command for each route. */
+const JOIN_ON_FREE_TEXT =
+  'join buys a paid plan; this identity is on FREE. Free plan: run free-join. Card: run upgrade PRO. Stablecoin: set ' +
+  'SAIHM_TIER and SAIHM_PAYMENT_METHOD=stablecoin, then join. ' +
+  ENTERPRISE_ROUTE;
+
+/**
+ * The refusals a second checkout for a key that already holds a plan gets (0.15.0): it would bill the key twice. `tier`
+ * comes from the closed set `paidPlanOf` admits, or is undefined when a refusal named no plan from that set. `portal`
+ * is the billing portal's sign-in page the service names (0.16.0, see `portalLoginUrl`), or undefined, and then the
+ * address is the route.
+ *
+ * WHICH ROUTE (0.16.0): a plan bought with this key is changed in the billing portal; a company Enterprise plan is the
+ * plan owner's to change. The check `upgrade` makes before a checkout cannot tell the two apart (a usable Enterprise
+ * slot is reported as a card plan), so it names both. A checkout the service refuses can: a plan bought with the key
+ * comes back with its tier, an Enterprise key's refusal with a reason and no tier.
+ */
+const alreadySubscribedText = (tier: string | undefined, portal: string | undefined): string =>
+  `This key already has ${tier ?? 'a paid plan'}, so no checkout was created. To change or cancel it, ` +
+  (portal !== undefined ? `sign in at ${portal}.` : 'email ops@saihm.net.');
+
+/** The same, from the check before a checkout (0.16.0): both routes, since that check cannot tell them apart. */
+const heldPlanText = (tier: string, portal: string | undefined): string =>
+  `This key already has ${tier}, so no checkout was created. Bought with this key: change it ` +
+  (portal !== undefined ? `at ${portal}` : 'by email to ops@saihm.net') +
+  '. A company Enterprise plan: ask its plan owner.';
+
+/**
+ * A checkout the service refused because the key belongs to a company Enterprise plan (0.16.0): a refusal with a reason
+ * and no tier, which the service gives an agent's key in a slot and the key that manages a plan alike.
+ */
+const ENTERPRISE_KEY_REFUSAL =
+  "This key belongs to a company Enterprise plan, so no checkout was created: an agent's key is added or removed by " +
+  'the plan owner, and the key that manages a plan cannot buy one.';
+
+/**
+ * The longest billing-portal sign-in address this client names (0.16.0); a longer one is not used. Sized so the longest
+ * refusal that names it (the check before a checkout, at the longest plan name) renders whole within its 256 characters.
+ */
+const MAX_PORTAL_URL_CHARS = 100;
 
 /** Lifetime-usage fractions (percent) at which the FREE tier surfaces an upgrade nag. 100 = hard cap reached. */
 const QUOTA_NAG_THRESHOLDS = [80, 95, 100] as const;
@@ -583,6 +664,58 @@ function parseDecimalBig(v: unknown): bigint | null {
 /** Minimal async sleep used by the FREE device-flow poll loop. */
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * A JWT's own life in ms, `exp` minus `iat` (0.16.0): both set by the server's clock, so the difference holds whatever
+ * this computer's clock says. `undefined` unless both are finite numbers and the life is positive.
+ */
+function jwtLifeMs(jwt: string): number | undefined {
+  const parts = jwt.split('.');
+  const payloadB64 = parts[1];
+  if (parts.length !== 3 || !payloadB64) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as { exp?: unknown; iat?: unknown };
+    const { exp, iat } = payload;
+    if (typeof exp === 'number' && typeof iat === 'number' && Number.isFinite(exp) && Number.isFinite(iat) && exp > iat) {
+      return (exp - iat) * 1000;
+    }
+  } catch {
+    /* opaque / non-JWT token: no life to read */
+  }
+  return undefined;
+}
+
+/** The earliest and latest instants a plan's period end is believed at (0.16.0): years 2000 to 2200, as epoch-ms. */
+const PERIOD_END_MIN_MS = 946684800000;
+const PERIOD_END_MAX_MS = 7258118400000;
+
+/**
+ * The company Enterprise plan a sign-in is on, from its token's `pool` claim (0.16.0): null for a token with none (a
+ * plan bought with the key, or the free plan). Only the period end is read, as an ISO time when it is a time (epoch
+ * seconds or ms, or an ISO string, within the years 2000 to 2200), else null. Nothing else of the claim is kept: its
+ * slot id is the service's internal tally key, and its quota share reads like usage, so neither is ever shown.
+ */
+function jwtEnterprisePlan(jwt: string): { periodEnd: string | null } | null {
+  const payloadB64 = jwt.split('.')[1];
+  if (!payloadB64) return null;
+  let pool: unknown;
+  try {
+    pool = (JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as { pool?: unknown }).pool;
+  } catch {
+    return null;
+  }
+  if (pool === null || typeof pool !== 'object' || Array.isArray(pool)) return null;
+  const end = (pool as { periodEnd?: unknown }).periodEnd;
+  const ms =
+    typeof end === 'number' && Number.isFinite(end)
+      ? end < PERIOD_END_MIN_MS
+        ? end * 1000
+        : end
+      : typeof end === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$/.test(end)
+        ? Date.parse(end)
+        : NaN;
+  return { periodEnd: ms >= PERIOD_END_MIN_MS && ms <= PERIOD_END_MAX_MS ? new Date(ms).toISOString() : null };
 }
 
 /** Decode a JWT's `exp` (seconds since epoch) into epoch-ms; `undefined` if it is not parseable. */
@@ -1784,9 +1917,32 @@ export interface SharedAnnouncement {
  * share announcements the SAME response carried. The two travel together so they can never be
  * cross-attributed between concurrent recalls — see `recallWithShared`.
  */
+/**
+ * How a recall query matches a memory (0.16.0), case-insensitively: every word of it must appear, in any order, and a
+ * part in double quotes must appear as that exact phrase, so `"release plan"` needs the phrase and `plan release` finds
+ * "the release plan" too. Before, the whole query was one phrase, so two words matched only side by side and in that
+ * order. A double quote with no partner is a space (0.16.0): `"release plan` was the word `"release`, which no
+ * memory holds. Undefined, which filters nothing, for no query or one with no words (empty = all, as before).
+ */
+export function recallQueryMatcher(query: string | undefined): ((text: string) => boolean) | undefined {
+  if (query === undefined) return undefined;
+  const terms: string[] = [];
+  for (const m of query.toLowerCase().matchAll(/"([^"]*)"|([^\s"]+)/g)) {
+    const term = m[1] ?? m[2] ?? '';
+    if (term !== '') terms.push(term);
+  }
+  if (terms.length === 0) return undefined;
+  return (text: string): boolean => {
+    const t = text.toLowerCase();
+    return terms.every((term) => t.includes(term));
+  };
+}
+
 export interface RecallWithShared {
   /** This agent's own cells, opened and authenticated. Identical to what {@link SaihmProClient.recall} returns. */
   cells: RecalledCell[];
+  /** How many of this agent's own cells the query was matched against (0.16.0): all of them, before the filter. */
+  searched: number;
   /** Unauthenticated pointers — read {@link SharedAnnouncement} before surfacing any of these. */
   announcements: SharedAnnouncement[];
   /** `true` when the endpoint announced more than the cap and the list was cut. Surface it: a silently
@@ -2412,8 +2568,9 @@ export interface SaihmProClientOpts {
    * Path to persist this agent's opened cells (mode 600), keyed by cellId. When set, `recall`
    * switches to DELTA mode: it reads the endpoint's version listing of this identity's cells, sends
    * as known the cached cells at their listed version, and fetches only the others (new, or changed
-   * elsewhere), cutting a session-start recall from O(all cells) to O(new or changed cells). Holds
-   * plaintext at rest, so it is opt-in (unset = full recall-all every call, the prior behavior).
+   * elsewhere), cutting a session-start recall from O(all cells) to O(new or changed cells). Each entry
+   * is encrypted under a key derived from the identity's key (0.16.0); a directly constructed client
+   * keeps a copy only when given one (unset = full recall-all every call, the prior behavior).
    * Requires an endpoint that supports the listing and delta recall; degrades to a full recall if
    * the endpoint does not support them.
    */
@@ -2422,6 +2579,8 @@ export interface SaihmProClientOpts {
    * Use {@link defaultRecallCachePath} when `recallCachePath` is not given. Off unless asked for, on
    * the same asymmetry as `persistSeqState`: a directly-constructed client writes nothing. `bootFromEnv`
    * turns it on for an identity booted from a key file (from 0.14.3, any key file), unless `SAIHM_RECALL_CACHE=0`.
+   * When on, the client removes the unencrypted copy versions before 0.16.0 kept under the old default name as it is
+   * built ({@link legacyRecallCachePath}; `oldRecallCopy` says what it did).
    */
   persistRecallCache?: boolean;
   /**
@@ -2580,7 +2739,7 @@ type DirSetting = 'SAIHM_HOME' | 'SAIHM_STATE_DIR';
 /**
  * The first of `names` set to a path that is not absolute, or null; blank counts as unset, as everywhere. A relative
  * value, or one that begins with a space, resolves against the working directory - in a hosted agent a repository
- * checkout an agent may commit - and the key, an export, the sequence marks and the plaintext recall cache land there.
+ * checkout an agent may commit - and the key, an export, the sequence marks and the recall copy land there.
  */
 export function relativeDirSetting(names: readonly DirSetting[] = ['SAIHM_HOME', 'SAIHM_STATE_DIR']): DirSetting | null {
   for (const name of names) {
@@ -2784,9 +2943,14 @@ export function defaultSeqStatePath(agentIdHashHex: string): string {
  * the one SAIHM_MASTER_SECRET_FILE names (0.14.3; before, only this one) — see `bootFromEnv`. For a key
  * file kept elsewhere the copy is still here, in SAIHM_HOME, beside the sequence marks this process
  * already keeps here for every identity.
+ *
+ * A NEW NAME (0.16.0), `recall.<first 16 of the agent ID>.sealed.json`: the copy is encrypted from this version on, and
+ * the name older versions used ({@link legacyRecallCachePath}) holds their unencrypted copy, which an older client still
+ * running on the same key may write again. Two names keep the two formats apart, so neither version reads the other's
+ * file as its own, and the old one is removed at every start.
  */
 export function defaultRecallCachePath(agentIdHashHex: string): string {
-  return pathJoin(dirname(defaultIdentityPath()), `recall.${agentIdHashHex.slice(0, 16)}.json`);
+  return pathJoin(dirname(defaultIdentityPath()), `recall.${agentIdHashHex.slice(0, 16)}.sealed.json`);
 }
 
 /**
@@ -2813,6 +2977,65 @@ const UPGRADE_PENDING_MS = 24 * 60 * 60_000;
 /** The empty file whose age says `upgrade` printed a checkout link on this device (0.15.0); see `markUpgradePending`. */
 export function defaultUpgradePendingPath(agentIdHashHex: string): string {
   return pathJoin(dirname(defaultIdentityPath()), `upgrade.${agentIdHashHex.slice(0, 16)}.pending`);
+}
+
+/** What an Enterprise mark says it is (0.16.0); see {@link enterpriseMarkPath}. */
+const ENTERPRISE_MARK_KIND = 'saihm-enterprise-mark';
+
+/** The Enterprise mark's file name (0.16.0): `enterprise.<first 16 of the agent ID>.json`. */
+export function enterpriseMarkName(agentIdHashHex: string): string {
+  return `enterprise.${agentIdHashHex.slice(0, 16)}.json`;
+}
+
+/**
+ * Where `identity-record --create` marks a key it created for a company Enterprise plan (0.16.0): beside the default key
+ * file, named by the identity's hash like the plan, sequence and recall files, so it holds for that key wherever it is
+ * named from later. It holds no secret: its kind, its version and the agent ID. The join tool, free-join and the onboard
+ * refusal hints read it; deleting it is how the key is used as a personal identity instead. It is per SAIHM_HOME and
+ * does not travel with an exported identity.
+ */
+export function enterpriseMarkPath(agentIdHashHex: string): string {
+  return pathJoin(dirname(defaultIdentityPath()), enterpriseMarkName(agentIdHashHex));
+}
+
+/** The mark as a reply names it: the file in the identity's folder, never a full path (which may have a key's shape). */
+export function enterpriseMarkSaid(agentIdHashHex: string): string {
+  return `${enterpriseMarkName(agentIdHashHex)} in ${identityHomeName()}`;
+}
+
+/** Whether this identity's key carries the Enterprise mark: a regular file of that name naming this agent ID. Never throws. */
+export function enterpriseMarked(agentIdHashHex: string): boolean {
+  try {
+    const p = enterpriseMarkPath(agentIdHashHex);
+    if (!lstatSync(p).isFile()) return false;
+    const m = JSON.parse(readFileSync(p, 'utf-8')) as { kind?: unknown; agentIdHash?: unknown };
+    return m.kind === ENTERPRISE_MARK_KIND && m.agentIdHash === agentIdHashHex;
+  } catch {
+    return false;
+  }
+}
+
+/** Write the mark for a key `identity-record --create` has just created (0.16.0): mode 600, never over a file. */
+export function writeEnterpriseMark(agentIdHashHex: string): void {
+  const p = enterpriseMarkPath(agentIdHashHex);
+  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+  writeFileSync(p, JSON.stringify({ kind: ENTERPRISE_MARK_KIND, version: 1, agentIdHash: agentIdHashHex }) + '\n', {
+    mode: 0o600,
+    flag: 'wx',
+  });
+}
+
+/**
+ * What a join answers on a key marked for a company Enterprise plan when no plan was found on it (0.16.0): the key waits
+ * for its slot, so nothing is joined and no free activation starts. Names the mark and how to drop it.
+ */
+export function enterpriseWaitingText(agentIdHashHex: string): string {
+  return (
+    `This key is set up for a company Enterprise plan (${enterpriseMarkSaid(agentIdHashHex)}) and no plan was found on ` +
+    'it yet, so there is nothing to join and no free activation was started. Give its full agent ID ' +
+    '(`npx -y @saihm/mcp-server-pro identity-record` prints it) to the plan owner, who adds it to a slot; SAIHM finds ' +
+    'the plan at the next sign-in. To use this key as a personal identity instead, delete that file.'
+  );
 }
 
 /** A file's first line, read no further than the longest line the feed writes (1 KiB, its newline included). */
@@ -2930,10 +3153,10 @@ export function identityKeyFile(): string | null {
 export const STALE_TEMP_MIN_AGE_MS = 60 * 60 * 1000; // 1 hour
 
 /**
- * Sweep orphaned identity temp files left by a HARD KILL between the atomic write and the rename.
+ * Sweep orphaned identity temp files left by a HARD KILL between the atomic write and the publish.
  *
- * `ensureSelfJoinIdentityEnv` already unlinks its own temp when the RENAME throws, and `wx` proves
- * that temp was ours. Neither covers SIGKILL: the process simply stops, and what it leaves behind
+ * `ensureSelfJoinIdentityEnv` already unlinks its own temp once the key is published or refused, and
+ * `wx` proves that temp was ours. Neither covers SIGKILL: the process simply stops, and what it leaves behind
  * is a mode-600 file containing THE MASTER SECRET, beside the key file, that nothing ever removes.
  * `forget()` and a delta recall both rewrite `<keyPath>`, which the temp is not.
  *
@@ -2978,6 +3201,28 @@ export function sweepStaleIdentityTemps(keyPath: string, now: number = Date.now(
     }
   }
   return swept;
+}
+
+/**
+ * Give `tmp`'s file the name `target` without ever replacing a file there (0.16.0): a hard link, so the key
+ * appears whole, with the tmp's mode 600. Where the filesystem has no hard links, an exclusive copy (`COPYFILE_EXCL`),
+ * which also never replaces a file but writes it after creating it. True when this call made `target`; false when a
+ * file already had that name. Any other failure is thrown. The caller removes `tmp`.
+ */
+function publishWithoutReplacing(tmp: string, target: string): boolean {
+  try {
+    linkSync(tmp, target);
+    return true;
+  } catch (e) {
+    if (nodeErrorCode(e) === 'EEXIST') return false;
+  }
+  try {
+    copyFileSync(tmp, target, fsConstants.COPYFILE_EXCL);
+    return true;
+  } catch (e) {
+    if (nodeErrorCode(e) === 'EEXIST') return false;
+    throw e;
+  }
 }
 
 export function ensureSelfJoinIdentityEnv(): { created: boolean; keyPath: string | null } {
@@ -3031,23 +3276,22 @@ export function ensureSelfJoinIdentityEnv(): { created: boolean; keyPath: string
       const tmp = `${keyPath}.tmp.${process.pid}.${Date.now()}`;
       writeFileSync(tmp, secretHex, { mode: 0o600, flag: 'wx' });
       try {
-        renameSync(tmp, keyPath); // atomic; inherits the tmp file's 0600 mode
-      } catch (e) {
-        // The tmp already holds the full contents. Nothing in this package sweeps stale tmp files, and
-        // no later purge reaches one: `forget()` and a delta recall both rewrite `<path>`, which the tmp
-        // is not. So a failed rename used to leave THE MASTER SECRET sitting beside the file
-        // the operator was told to check, permanently. Unlinked here because `wx` above proves THIS
-        // process created it — an exact name, never a glob, so another process's in-flight tmp is never
-        // touched. A kill between the write and the rename still leaves one; that is inherent to
-        // tmp-then-rename and is not what this closes.
+        // NEVER OVER A KEY THAT IS THERE (0.16.0): published by a link, which fails where a file has the name,
+        // where a rename replaced it. Two writers started together both passed the check above, and each renamed its
+        // own key over the other's: measured, 5 of 6 reported a key created, and a process read back, marked and
+        // printed a key that was then gone. False here means another writer's key won: it is the one checked below.
+        created = publishWithoutReplacing(tmp, keyPath);
+      } finally {
+        // The tmp holds THE MASTER SECRET, and nothing else removes it: `forget()` and a delta recall both rewrite
+        // `<path>`, which the tmp is not. Unlinked whatever the publish did - after a link the key keeps its own name,
+        // after a refusal the tmp is all that is left - and by its exact name, which `wx` proves this process made,
+        // so another process's in-flight tmp is never touched. A kill before this line still leaves one.
         try {
           unlinkSync(tmp);
         } catch {
           /* never created, or already gone */
         }
-        throw e;
       }
-      created = true;
     } catch (e) {
       // Node named `keyPath` (or the tmp beside it) in its own message: widened only where that path may be
       // shown, and otherwise replaced by Node's code, so a home the refusal let through is not printed here.
@@ -3059,7 +3303,8 @@ export function ensureSelfJoinIdentityEnv(): { created: boolean; keyPath: string
         );
       throw markPathBearing(e);
     }
-  } else {
+  }
+  if (!created) {
     // EXISTS BUT HOLDS NOTHING, which `existsSync` alone reads as "already provisioned". The file
     // was then handed to boot as `SAIHM_MASTER_SECRET_FILE` - set on the line below, by this
     // function, not by the caller - and boot failed with `SAIHM_MASTER_SECRET_FILE is set but
@@ -3067,8 +3312,9 @@ export function ensureSelfJoinIdentityEnv(): { created: boolean; keyPath: string
     // `existsSync` stays true, so nothing regenerates, and the one verb that could fix it is the
     // one looping. 0.4.1 looped too, but its text was honest about what it had read.
     //
-    // Not regenerated, deliberately. This package writes this file with `wx` and an atomic
-    // rename, so it is never left empty by a failed write here - an empty one came from somewhere
+    // Not regenerated, deliberately. This package writes this file whole - a `wx` temporary file,
+    // then a link to it (or, where links fail, an exclusive copy, which a failed copy removes) - so it
+    // is never left empty by a failed write here - an empty one came from somewhere
     // else, a restore or a `touch`, and minting a fresh identity over it would be the silent
     // switch to a different identity that the configured-but-empty error exists to prevent. So it
     // is an error, named against the file it actually read, and it says what clears it.
@@ -3355,9 +3601,9 @@ export function resolveIdentityFromEnv(): ResolvedIdentity {
           `${IDENTITY_ENV} and ${PASSPHRASE_ENV} in this environment's settings (environment ` +
           'variables or secrets - never in this chat or a file in the repository; each host\'s steps ' +
           "are in the package README under Hosted agent environments), then start a new session. " +
-          'New to SAIHM? Say ' +
-          "'Join SAIHM' (or 'Add SAIHM') to start a new, empty memory.\" Run the saihm_join tool only when they ask " +
-          'to join, then try again. Never ask for either value in the chat.',
+          "New to SAIHM? Say 'Add SAIHM' to start a new, empty memory. " +
+          ENTERPRISE_KEY_STEP +
+          '" Run the saihm_join tool only when they ask to join, then try again. Never ask for either value in the chat.',
         'path',
       );
     throw new Error(
@@ -4127,11 +4373,25 @@ class GoneRecords {
   }
 }
 
-// ── recall delta cache (dark; active only when a recallCachePath is configured) ──────────────────
-// Persists this agent's OPENED cells keyed by cellId so a session start can ask the endpoint for
-// only new or changed cells (delta) instead of a full recall-all fan-out. Holds plaintext ⇒ written mode 600
-// (same posture as the seq store) and opt-in by config, never on by default. A corrupt/absent file
-// is treated as a cold start — the next recall repopulates it from a full or delta response.
+// ── recall copy (the recall delta cache; active when a recallCachePath is configured) ───────────────────────────────
+// Persists this agent's OPENED cells keyed by cellId so a session start can ask the endpoint for only new or changed
+// cells (delta) instead of a full recall-all fan-out. The MCP server turns it on by default for an identity booted from
+// a key file (see `bootFromEnv`); a directly constructed client keeps none unless asked. A corrupt/absent file is treated
+// as a cold start — the next recall repopulates it from a full or delta response.
+//
+// ENCRYPTED AT REST (0.16.0). Each entry's text is sealed under a key derived from this identity's key and bound to the
+// entry's cellId, version and commitment, so the file gives none of it to a reader without the key, and an entry moved
+// to another cellId or version does not open. Opened entries are held in this process's memory only. The file is still
+// written mode 600 in a mode-700 folder, like the seq store. An entry that does not open is left out, as a corrupt file
+// is: the next recall fetches it again.
+//
+// OLDER VERSIONS kept the copy unencrypted, in two places. Under the default name `recall.<first 16 of the agent ID>.json`,
+// which this version no longer uses: that file and the temporary files its saves left are removed at EVERY start,
+// whatever the copy setting (`removeLegacyRecallCopy`). And at an explicit SAIHM_RECALL_CACHE_PATH, which every version
+// uses: an old-format file there is read again and re-sealed under the file's lock when it is loaded (`load`). An older
+// client still running on the same key writes its unencrypted copy again at its next save, and the next start or save of
+// this version removes or re-seals it; a copy written by this version is one an older client cannot open, so that client
+// starts with a full recall.
 //
 // SELF-WRITE COHERENCE: a delta recall SKIPS cellIds it sends as known, so a client's own in-place
 // UPDATE (remember with an existing cellId) or fresh create would be invisible to its next recall.
@@ -4150,6 +4410,12 @@ const SHARE_STATES_WRITE_MS = 60_000;
 const RECALL_CACHE_LOCK_STALE_MS = 30_000;
 const RECALL_CACHE_LOCK_MALFORMED_GRACE_MS = 1_000;
 const LOCK_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
+/** The recall copy's seal (0.16.0): what its key is derived for, and what every entry's associated data starts with. */
+const RECALL_COPY_DOMAIN = 'SAIHM recall copy v1';
+/** The recall copy's key length in bytes. */
+const RECALL_COPY_KEY_BYTES = 32;
+/** A copy entry's nonce length in bytes: drawn at random for each entry sealed. */
+const RECALL_COPY_IV_BYTES = 12;
 
 /** True unless the process is known to be gone (EPERM means it exists under another user). */
 function processAlive(pid: number): boolean {
@@ -4161,6 +4427,215 @@ function processAlive(pid: number): boolean {
   }
 }
 
+/** What seals and opens one identity's recall copy: a key derived from its key, used for nothing else, and its agent ID. */
+interface RecallCopyKey {
+  readonly key: Uint8Array;
+  readonly agentIdHash: Uint8Array;
+}
+
+/** The recall copy's key for this identity (0.16.0), derived from the identity's key under the copy's own domain. */
+function recallCopyKey(kek: Uint8Array, agentIdHash: Uint8Array): RecallCopyKey {
+  return {
+    key: new Uint8Array(hkdfSync('sha256', kek, agentIdHash, utf8(RECALL_COPY_DOMAIN), RECALL_COPY_KEY_BYTES)),
+    agentIdHash,
+  };
+}
+
+/** What a copy entry's seal binds besides its text: the identity, the cell's id, version and commitment, and the erasure it postdates. */
+const copyEntryAad = (k: RecallCopyKey, cellId: string, seq: string, commitmentHash: string, afterErasure: string): Uint8Array =>
+  concatLP(utf8(RECALL_COPY_DOMAIN), k.agentIdHash, utf8(cellId), utf8(seq), utf8(commitmentHash), utf8(afterErasure));
+
+/** One cell's text, sealed for the copy: its nonce and the sealed bytes, as base64url. */
+function sealCopyEntry(k: RecallCopyKey, c: RecalledCell, afterErasure: string): string {
+  const iv = randomBytes(RECALL_COPY_IV_BYTES);
+  const sealed = gcmSeal(k.key, iv, copyEntryAad(k, c.cellId, c.seq, c.commitmentHash, afterErasure), utf8(c.plaintext));
+  return Buffer.from(concat(iv, sealed)).toString('base64url');
+}
+
+/** One copy entry's text, or null when it does not open under this identity's copy key at this id and version. */
+function openCopyEntry(k: RecallCopyKey, cellId: string, seq: string, commitmentHash: string, afterErasure: string, sealed: string): string | null {
+  const raw = Buffer.from(sealed, 'base64url');
+  if (raw.length < RECALL_COPY_IV_BYTES || raw.toString('base64url') !== sealed) return null;
+  const text = gcmOpen(k.key, raw.subarray(0, RECALL_COPY_IV_BYTES), copyEntryAad(k, cellId, seq, commitmentHash, afterErasure), raw.subarray(RECALL_COPY_IV_BYTES));
+  return text === null ? null : fromUtf8(text);
+}
+
+/** One entry of the copy file as this version writes it (0.16.0). */
+interface RecallCopyEntry {
+  seq: string;
+  commitmentHash: string;
+  sealed: string;
+  afterErasure?: string;
+}
+
+/**
+ * A version of a cell the copy knows to be newer than an erasure of its id (0.16.0): the digest of the erasure line it
+ * postdates, and the version, by sequence number and commitment. Only a version the endpoint served or listed AFTER that
+ * line was in the feed gets one: the line is written once the endpoint has erased the cell, and the endpoint serves only
+ * a current version, so what it serves for that id afterwards was written after the erasure (see `RecallCache.merge`).
+ */
+interface PostErasureVersion {
+  readonly digest: string;
+  readonly seq: string;
+  readonly commitmentHash: string;
+}
+
+/**
+ * Run `fn` holding `<path>.lock`, the cross-process lock every save of the copy at `path` takes (see
+ * `RecallCache.withWriteLock`, which adds re-entrancy within one process). A lock whose holder process is gone, or that
+ * is older than RECALL_CACHE_LOCK_STALE_MS, is taken over; a live holder past RECALL_CACHE_LOCK_WAIT_MS makes the call
+ * throw. Also taken, 0.16.0, around the removal of an older version's copy, whose saves take the same lock.
+ */
+function withCopyFileLock<T>(path: string, fn: () => T): T {
+  // Pinned like the directory the cache itself creates (see persistLocked).
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const lock = `${path}.lock`;
+  const token = `${process.pid} ${Date.now()} ${randomBytes(8).toString('hex')}`;
+  const deadline = Date.now() + RECALL_CACHE_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      writeFileSync(lock, token, { mode: 0o600, flag: 'wx' });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+    let holder: string;
+    let age: number;
+    try {
+      holder = readFileSync(lock, 'utf-8');
+      age = Date.now() - statSync(lock).mtimeMs;
+    } catch {
+      continue; // released between the create and the read
+    }
+    const pid = Number(holder.split(' ')[0]);
+    // An empty or unparseable lock is one being written right now (the create and the write are two steps), so it
+    // is only taken over once it is clearly abandoned.
+    const wellFormed = Number.isInteger(pid) && pid > 0;
+    const abandoned =
+      age > RECALL_CACHE_LOCK_STALE_MS || (wellFormed ? !processAlive(pid) : age > RECALL_CACHE_LOCK_MALFORMED_GRACE_MS);
+    if (abandoned) {
+      try {
+        if (readFileSync(lock, 'utf-8') === holder) unlinkSync(lock);
+      } catch {
+        /* its owner or another waiter got there first */
+      }
+      continue;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`the recall cache is locked by process ${wellFormed ? pid : 'unknown'}`);
+    }
+    Atomics.wait(LOCK_WAIT_CELL, 0, 0, 5);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(lock, 'utf-8') === token) unlinkSync(lock);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/** The names of the temporary files saves of the copy at `path` left beside it (`<name>.tmp.<pid>.<ms>`). */
+function copyTempNames(path: string): string[] {
+  const prefix = `${basename(path)}.tmp.`;
+  try {
+    return readdirSync(dirname(path)).filter((n) => n.startsWith(prefix));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Remove the temporary files a save of the copy at `path` left behind, with that file's lock HELD, so no save of it is
+ * between its write and its rename (0.16.0). Every save writes its temporary file and renames it under the lock, so one
+ * found here was left by a save that was killed or whose lock was taken over, and holds the copy as it was then: an
+ * older version's holds it unencrypted, and nothing else removes it, since every later save writes `path`, not it.
+ * Bounded like `sweepStaleIdentityTemps`: the exact prefix on listed names, regular files of this user only (lstat:
+ * a link is never followed), each unlinked by its exact name; and the lock's own rule for an abandoned holder: its
+ * process is gone, or the file is older than RECALL_CACHE_LOCK_STALE_MS. Returns how many were left in place.
+ */
+function sweepCopyTemps(path: string): number {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let left = 0;
+  for (const name of copyTempNames(path)) {
+    const full = pathJoin(dirname(path), name);
+    try {
+      const st = lstatSync(full);
+      if (!st.isFile() || (uid !== null && st.uid !== uid)) {
+        left++;
+        continue;
+      }
+      const pid = Number(name.slice(basename(path).length + '.tmp.'.length).split('.')[0]);
+      const holderAlive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && processAlive(pid);
+      if (holderAlive && Date.now() - st.mtimeMs <= RECALL_CACHE_LOCK_STALE_MS) {
+        left++;
+        continue;
+      }
+      unlinkSync(full);
+    } catch {
+      left++;
+    }
+  }
+  return left;
+}
+
+/** What a start did with a copy an older version wrote unencrypted (0.16.0), as `saihm_status` names it. */
+export type OldRecallCopy = 'removed' | 'not-removed' | 'resealed' | 'not-resealed';
+
+/**
+ * The name versions before 0.16.0 kept the recall copy under, unencrypted, beside the key file: `recall.<first 16 of the
+ * agent ID>.json`. This version never writes it (see {@link defaultRecallCachePath}) and removes it at every start.
+ */
+export function legacyRecallCachePath(agentIdHashHex: string): string {
+  return pathJoin(dirname(defaultIdentityPath()), `recall.${agentIdHashHex.slice(0, 16)}.json`);
+}
+
+/**
+ * Remove the copy an older version kept unencrypted under the default name, and the temporary files its saves left, at
+ * EVERY start (0.16.0) and whatever the copy setting: SAIHM_RECALL_CACHE=0, a temporary home and an identity that keeps
+ * no copy included, so no unencrypted copy outlives the first start of this version on the device. Held under that
+ * file's own lock, which every older version's save takes, so a save of an older client still running is either done
+ * before it or writes the file again after it (and the next start removes that). Only a regular file of this user's is
+ * removed, never through a link. `inUse` is the copy this process keeps: an explicit SAIHM_RECALL_CACHE_PATH naming this
+ * very file is the copy in use, which `load` re-seals instead. Never throws. Null when there was nothing to remove.
+ */
+function removeLegacyRecallCopy(agentIdHashHex: string, inUse: string | undefined): 'removed' | 'not-removed' | null {
+  let legacy: string;
+  try {
+    legacy = legacyRecallCachePath(agentIdHashHex);
+  } catch {
+    return null; // no identity folder can be named: there is no old copy to name either
+  }
+  if (inUse !== undefined && pathResolve(inUse) === pathResolve(legacy)) return null;
+  const present = (): boolean => {
+    try {
+      lstatSync(legacy);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!present() && copyTempNames(legacy).length === 0) return null;
+  let left = 0;
+  try {
+    withCopyFileLock(legacy, () => {
+      try {
+        const st = lstatSync(legacy);
+        const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+        if (st.isFile() && (uid === null || st.uid === uid)) unlinkSync(legacy);
+      } catch {
+        /* gone already, or not ours to remove: counted below */
+      }
+      left = sweepCopyTemps(legacy);
+    });
+  } catch {
+    /* the lock could not be taken: whatever is there stays, and is reported */
+  }
+  return present() || left > 0 || copyTempNames(legacy).length > 0 ? 'not-removed' : 'removed';
+}
+
 class RecallCache {
   private cells = new Map<string, RecalledCell>();
   // Bumped by every mutation that actually changed something. A recall snapshots this BEFORE its
@@ -4170,34 +4645,58 @@ class RecallCache {
   // both silently, both defeating the self-write coherence this class exists to provide. A plain
   // counter is enough because the only question asked of it is "did anything change", never "what".
   private mutations = 0;
+  /** Cells whose version the copy knows to be newer than an erasure of their id (0.16.0); see {@link PostErasureVersion}. */
+  private postErasure = new Map<string, PostErasureVersion>();
+  /** Each held cell's sealed entry, kept so a save re-seals only what changed (and an unchanged file keeps its bytes). */
+  private sealedOf = new WeakMap<RecalledCell, { readonly afterErasure: string; readonly sealed: string }>();
+  /** What loading did with an old-format (unencrypted) file at this path, for `saihm_status`; undefined when none was found. */
+  private oldFormat: 'resealed' | 'not-resealed' | undefined;
   constructor(
     private readonly path?: string,
     private readonly erasedElsewhere?: () => ReadonlyMap<string, string>,
+    private readonly copyKey?: RecallCopyKey,
   ) {
     if (this.path) this.load();
   }
 
   /**
    * Drop every cell this identity has erased in ANY session. `forget` appends to the identity's erasure
-   * feed; a second running session that still holds the cell in memory would otherwise write its
-   * plaintext back on its next save — after the endpoint's copy was crypto-shredded, the only plaintext
-   * left. Applied after load and before every save. With the feed off (SAIHM_ERASURE_FEED=0) the next
-   * recall's live-cell list is what evicts it. A cellId written again after its erasure stays dropped
-   * too, for as long as the feed names it: the erasure keeps winning, so nothing erased is ever written
-   * back, and the newer cell is never cached. A delta recall answers from this cache, so it does not
-   * return that cell at all (stale, not merely slower); only a full recall's answer, the endpoint's list
-   * as sent, still carries it. A known limitation until the two are ordered by the endpoint's sequence.
+   * feed; a second running session that still holds the cell in memory would otherwise write it back
+   * on its next save — after the endpoint's copy was crypto-shredded. Applied after load and before
+   * every save. With the feed off (SAIHM_ERASURE_FEED=0) the next recall's live-cell list is what evicts
+   * it. A cellId written again after its erasure is kept only at a version the copy knows to be newer than
+   * that erasure (0.16.0, {@link PostErasureVersion}): one the endpoint served or listed after the erasure line
+   * was in the feed, so the endpoint's own order decides. Any other version of an erased id is dropped, as before:
+   * nothing erased is ever written back, and a newer version is recalled once a recall has read it after the erasure.
+   * A second erasure of the id (a new line, so a new digest) drops it again.
    */
   private dropErased(): boolean {
     const erased = this.erasedElsewhere?.();
     if (!erased) return false;
     let dropped = false;
-    for (const [id] of erased) if (this.cells.delete(id)) dropped = true;
+    for (const [id, digest] of erased) {
+      const c = this.cells.get(id);
+      if (c === undefined || this.postdates(id, c, digest)) continue;
+      this.cells.delete(id);
+      this.postErasure.delete(id);
+      dropped = true;
+    }
     return dropped;
   }
 
-  // The FILE still holds plaintext of a cell dropped at load. Memory no longer knows the cell, so a
-  // `forget` of it would find nothing to remove and leave the plaintext on disk without saying so;
+  /** Whether `c`, the version held for `id`, is the one the copy knows to be newer than the erasure line `digest` names. */
+  private postdates(id: string, c: RecalledCell, digest: string): boolean {
+    const v = this.postErasure.get(id);
+    return v !== undefined && v.digest === digest && v.seq === c.seq && v.commitmentHash === c.commitmentHash;
+  }
+
+  /** The erasures this identity's feed records now, by cellId (a digest of the newest line naming each). Read before a recall's request. */
+  erasedNow(): ReadonlyMap<string, string> | undefined {
+    return this.erasedElsewhere?.();
+  }
+
+  // The FILE still holds the entry of a cell dropped at load. Memory no longer knows the cell, so a
+  // `forget` of it would find nothing to remove and leave the entry on disk without saying so;
   // this flag makes that forget rewrite the file anyway — and report the residual if it cannot.
   private erasedOnDisk = false;
 
@@ -4215,34 +4714,109 @@ class RecallCache {
     return this.path;
   }
 
-  private load(): void {
+  /** What loading did with an old-format (unencrypted) file at this path (0.16.0), or undefined when it found none. */
+  get oldFormatFound(): 'resealed' | 'not-resealed' | undefined {
+    return this.oldFormat;
+  }
+
+  /**
+   * The file's entries, opened: each sealed entry that opens under this identity's copy key, and each old-format
+   * (unencrypted) entry an older version wrote, with `legacy` set when there was one. Null when there is no file, or it is
+   * not a JSON object (a cold start: a full recall rebuilds it).
+   */
+  private readFile(): {
+    cells: Map<string, RecalledCell>;
+    postErasure: Map<string, PostErasureVersion>;
+    sealedOf: Array<[RecalledCell, { afterErasure: string; sealed: string }]>;
+    legacy: boolean;
+  } | null {
     let raw: string;
     try {
       raw = readFileSync(this.path!, 'utf-8');
     } catch {
-      return; // no cache yet — cold start
+      return null; // no cache yet — cold start
     }
     let obj: unknown;
     try {
       obj = JSON.parse(raw);
     } catch {
-      return; // corrupt/empty — cold start (a full recall will rebuild it)
+      return null; // corrupt/empty — cold start (a full recall will rebuild it)
     }
-    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return;
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const out = {
+      cells: new Map<string, RecalledCell>(),
+      postErasure: new Map<string, PostErasureVersion>(),
+      sealedOf: [] as Array<[RecalledCell, { afterErasure: string; sealed: string }]>,
+      legacy: false,
+    };
     for (const [cellId, v] of Object.entries(obj as Record<string, unknown>)) {
-      const c = v as Partial<RecalledCell>;
-      if (
-        c !== null &&
-        typeof c === 'object' &&
-        typeof c.plaintext === 'string' &&
-        typeof c.seq === 'string' &&
-        typeof c.commitmentHash === 'string'
-      ) {
-        this.cells.set(cellId, { cellId, plaintext: c.plaintext, seq: c.seq, commitmentHash: c.commitmentHash });
+      if (v === null || typeof v !== 'object') continue;
+      const e = v as Partial<RecallCopyEntry> & { plaintext?: unknown };
+      if (typeof e.seq !== 'string' || typeof e.commitmentHash !== 'string') continue;
+      if (typeof e.sealed === 'string') {
+        const after = typeof e.afterErasure === 'string' ? e.afterErasure : '';
+        const text = this.copyKey === undefined ? null : openCopyEntry(this.copyKey, cellId, e.seq, e.commitmentHash, after, e.sealed);
+        if (text === null) continue; // another identity's, moved, altered or torn: left out, and fetched again
+        const cell: RecalledCell = { cellId, plaintext: text, seq: e.seq, commitmentHash: e.commitmentHash };
+        out.cells.set(cellId, cell);
+        out.sealedOf.push([cell, { afterErasure: after, sealed: e.sealed }]);
+        if (after !== '') out.postErasure.set(cellId, { digest: after, seq: e.seq, commitmentHash: e.commitmentHash });
+      } else if (typeof e.plaintext === 'string') {
+        // An older version's entry, unencrypted: kept, and the file re-sealed (see `load`).
+        out.cells.set(cellId, { cellId, plaintext: e.plaintext, seq: e.seq, commitmentHash: e.commitmentHash });
+        out.legacy = true;
       }
     }
-    // No write from a constructor: the next save rewrites the file, and a forget of the dropped cell
-    // does so even though memory no longer holds it (see `erasedOnDisk`).
+    return out;
+  }
+
+  /** Hold what `readFile` returned as this copy's state. */
+  private adopt(r: NonNullable<ReturnType<RecallCache['readFile']>>): void {
+    this.cells = r.cells;
+    this.postErasure = r.postErasure;
+    this.sealedOf = new WeakMap(r.sealedOf);
+  }
+
+  /**
+   * Read the file once at construction. An OLD-FORMAT file (0.16.0) — one an older version wrote unencrypted at an
+   * explicit SAIHM_RECALL_CACHE_PATH, which every version uses — is read AGAIN and re-sealed under `<path>.lock`, the lock
+   * every older save takes: re-sealed from what was read before taking it, a cell a session of an older version forgot
+   * in between (its save removes the cell under that lock) would come back, sealed (the 0.7.0 forget race). When the
+   * lock cannot be taken or the file cannot be written, the copy is still used from the first read, and the next save
+   * re-seals it. Temporary files earlier saves left beside the file are removed under the same lock (see
+   * {@link sweepCopyTemps}). A cell the feed names erased is dropped from memory; the next save rewrites the file.
+   */
+  private load(): void {
+    const first = this.readFile();
+    if (first !== null) this.adopt(first);
+    if (first?.legacy === true) {
+      try {
+        withCopyFileLock(this.path!, () => {
+          const fresh = this.readFile();
+          if (fresh === null) {
+            this.cells = new Map();
+            this.postErasure = new Map();
+            return; // removed meanwhile: nothing to re-seal
+          }
+          this.adopt(fresh);
+          if (fresh.legacy) {
+            this.persistLocked();
+            this.oldFormat = 'resealed';
+          }
+          sweepCopyTemps(this.path!);
+        });
+      } catch {
+        this.oldFormat = 'not-resealed';
+      }
+    } else if (copyTempNames(this.path!).length > 0) {
+      try {
+        withCopyFileLock(this.path!, () => sweepCopyTemps(this.path!));
+      } catch {
+        /* left for the next start */
+      }
+    }
+    // A save from the constructor happens only for an old-format file, above. Otherwise the next save rewrites the file,
+    // and a forget of a cell dropped here does so even though memory no longer holds it (see `erasedOnDisk`).
     if (this.dropErased()) this.erasedOnDisk = true;
   }
 
@@ -4251,15 +4825,29 @@ class RecallCache {
     this.withWriteLock(() => this.persistLocked());
   }
 
+  /** The entry this version writes for `c`: sealed once per version and tag, then reused by every later save. */
+  private entryOf(id: string, c: RecalledCell): RecallCopyEntry {
+    const v = this.postErasure.get(id);
+    const afterErasure = v !== undefined && v.seq === c.seq && v.commitmentHash === c.commitmentHash ? v.digest : '';
+    let s = this.sealedOf.get(c);
+    if (s === undefined || s.afterErasure !== afterErasure) {
+      s = { afterErasure, sealed: sealCopyEntry(this.copyKey!, c, afterErasure) };
+      this.sealedOf.set(c, s);
+    }
+    return afterErasure === ''
+      ? { seq: c.seq, commitmentHash: c.commitmentHash, sealed: s.sealed }
+      : { seq: c.seq, commitmentHash: c.commitmentHash, sealed: s.sealed, afterErasure };
+  }
+
   private persistLocked(): void {
     if (this.path === undefined) return;
     this.dropErased();
-    const obj: Record<string, RecalledCell> = {};
-    for (const [id, c] of this.cells) obj[id] = c;
+    const obj: Record<string, RecallCopyEntry> = {};
+    for (const [id, c] of this.cells) obj[id] = this.entryOf(id, c);
     // `mode` applies ONLY when the directory is CREATED — an existing one keeps its own
     // permissions, so this hardens the path we make and never re-permissions a shared one.
     // Pinned rather than left to the umask, matching the identity writer above: under a
-    // umask of 0 the default is 0777, and this directory holds cell plaintext at rest.
+    // umask of 0 the default is 0777.
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const tmp = `${this.path}.tmp.${process.pid}.${Date.now()}`;
     writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600, flag: 'wx' });
@@ -4267,13 +4855,10 @@ class RecallCache {
       renameSync(tmp, this.path); // atomic; inherits the tmp file's 0600 mode
       this.erasedOnDisk = false;
     } catch (e) {
-      // The tmp already holds the full contents. Nothing in this package sweeps stale tmp files, and
-      // no later purge reaches one: `forget()` and a delta recall both rewrite `<path>`, which the tmp
-      // is not. So a failed rename used to leave EVERY CACHED CELL’S PLAINTEXT sitting beside the file
-      // the operator was told to check, permanently. Unlinked here because `wx` above proves THIS
-      // process created it — an exact name, never a glob, so another process's in-flight tmp is never
-      // touched. A kill between the write and the rename still leaves one; that is inherent to
-      // tmp-then-rename and is not what this closes.
+      // The tmp already holds the full contents, and no later save reaches it: `forget()` and a delta recall both
+      // rewrite `<path>`, which the tmp is not. Unlinked here because `wx` above proves THIS process created it — an
+      // exact name, never a glob, so another process's in-flight tmp is never touched. A kill between the write and
+      // the rename still leaves one, inherent to tmp-then-rename; the next start removes it (see `sweepCopyTemps`).
       try {
         unlinkSync(tmp);
       } catch {
@@ -4291,7 +4876,7 @@ class RecallCache {
   // forgetting session's own write replaces it) or reads the feed after the line exists (and drops the cell).
   // Re-entrant within one process (a forget holds it across the removal's own save). A lock whose holder process is
   // gone, or that is older than RECALL_CACHE_LOCK_STALE_MS, is taken over; a live holder past RECALL_CACHE_LOCK_WAIT_MS
-  // makes the call throw, which every caller already reports as a residual.
+  // makes the call throw, which every caller already reports as a residual. The lock itself is `withCopyFileLock`.
   private lockDepth = 0;
 
   withWriteLock<T>(fn: () => T): T {
@@ -4304,56 +4889,14 @@ class RecallCache {
         this.lockDepth--;
       }
     }
-    // Pinned like the directory the cache itself creates (see persistLocked).
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    const lock = `${this.path}.lock`;
-    const token = `${process.pid} ${Date.now()} ${randomBytes(8).toString('hex')}`;
-    const deadline = Date.now() + RECALL_CACHE_LOCK_WAIT_MS;
-    for (;;) {
+    return withCopyFileLock(this.path, () => {
+      this.lockDepth = 1;
       try {
-        writeFileSync(lock, token, { mode: 0o600, flag: 'wx' });
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        return fn();
+      } finally {
+        this.lockDepth = 0;
       }
-      let holder: string;
-      let age: number;
-      try {
-        holder = readFileSync(lock, 'utf-8');
-        age = Date.now() - statSync(lock).mtimeMs;
-      } catch {
-        continue; // released between the create and the read
-      }
-      const pid = Number(holder.split(' ')[0]);
-      // An empty or unparseable lock is one being written right now (the create and the write are two steps), so it
-      // is only taken over once it is clearly abandoned.
-      const wellFormed = Number.isInteger(pid) && pid > 0;
-      const abandoned =
-        age > RECALL_CACHE_LOCK_STALE_MS || (wellFormed ? !processAlive(pid) : age > RECALL_CACHE_LOCK_MALFORMED_GRACE_MS);
-      if (abandoned) {
-        try {
-          if (readFileSync(lock, 'utf-8') === holder) unlinkSync(lock);
-        } catch {
-          /* its owner or another waiter got there first */
-        }
-        continue;
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`the recall cache is locked by process ${wellFormed ? pid : 'unknown'}`);
-      }
-      Atomics.wait(LOCK_WAIT_CELL, 0, 0, 5);
-    }
-    this.lockDepth = 1;
-    try {
-      return fn();
-    } finally {
-      this.lockDepth = 0;
-      try {
-        if (readFileSync(lock, 'utf-8') === token) unlinkSync(lock);
-      } catch {
-        /* already gone */
-      }
-    }
+    });
   }
 
   /** How many cells the cache holds. */
@@ -4370,33 +4913,58 @@ class RecallCache {
     return [...this.cells.values()];
   }
 
+  /**
+   * Mark each held cell in `ids` that `erasedBefore` names as newer than that erasure (0.16.0): the endpoint served or
+   * listed this version after the line was in the feed. Returns whether anything changed.
+   */
+  private notePostErasure(erasedBefore: ReadonlyMap<string, string> | undefined, ids: Iterable<string>): boolean {
+    if (erasedBefore === undefined || erasedBefore.size === 0) return false;
+    let changed = false;
+    for (const id of ids) {
+      const digest = erasedBefore.get(id);
+      const c = this.cells.get(id);
+      if (digest === undefined || c === undefined || this.postdates(id, c, digest)) continue;
+      this.postErasure.set(id, { digest, seq: c.seq, commitmentHash: c.commitmentHash });
+      changed = true;
+    }
+    return changed;
+  }
+
   /** Merge a delta `added` set and prune to the endpoint's authoritative live cellId set. Persists
    *  only when something actually changed, so a no-op delta recall (nothing added, nothing forgotten)
    *  does not rewrite the whole cache file each session start. With `known`, the ids the request
    *  sent as known, a cached cell that was not among them was asked for: it is replaced by what came
    *  back, and when nothing came back for it (unreadable now, or no key held) it leaves the cache, as
    *  it would be absent from a full recall, rather than being served at a version the endpoint no
-   *  longer holds. Without `known` every cached cell counts as known, as before. A file that cannot be
-   *  written puts the cache back as it was (see `replaceAll`). */
-  merge(added: RecalledCell[], liveCellIds: string[], known?: ReadonlySet<string>): void {
+   *  longer holds. Without `known` every cached cell counts as known, as before. `erasedBefore` is the
+   *  feed's erasures as read before the request (0.16.0): a cell it names that the answer carries, or
+   *  that was known at the version the listing read after it stated, is newer than that erasure and is
+   *  kept (see `dropErased`). A file that cannot be written puts the cache back as it was (see
+   *  `replaceAll`). */
+  merge(added: RecalledCell[], liveCellIds: string[], known?: ReadonlySet<string>, erasedBefore?: ReadonlyMap<string, string>): void {
     const live = new Set(liveCellIds);
     const before = new Map(this.cells);
+    const beforePostErasure = new Map(this.postErasure);
     let changed = false;
     for (const id of [...this.cells.keys()])
       if (!live.has(id) || (known !== undefined && !known.has(id))) {
         this.cells.delete(id); // prune forgotten, and every cell asked for again
+        this.postErasure.delete(id);
         changed = true;
       }
     for (const c of added) {
       this.cells.set(c.cellId, c);
       changed = true;
     }
+    const served = [...added.map((c) => c.cellId), ...(known ?? [])];
+    if (this.notePostErasure(erasedBefore, served)) changed = true;
     if (changed) {
       this.mutations++;
       try {
         this.persist();
       } catch (e) {
         this.cells = before; // see `replaceAll`
+        this.postErasure = beforePostErasure;
         throw e;
       }
     }
@@ -4406,15 +4974,20 @@ class RecallCache {
    * Replace the whole cache from a full recall result, then persist. When the file cannot be written the cache is put
    * back as it was and the failure thrown: the recall fails and answers nothing, so nothing it read may stay here
    * ahead of the seq marks, which it does not move either (see PendingMark). The next recall reads it again.
+   * `erasedBefore` as for {@link merge}: every cell of the answer was served after it was read.
    */
-  replaceAll(cells: RecalledCell[]): void {
+  replaceAll(cells: RecalledCell[], erasedBefore?: ReadonlyMap<string, string>): void {
     const before = this.cells;
+    const beforePostErasure = this.postErasure;
     this.cells = new Map(cells.map((c) => [c.cellId, c]));
+    this.postErasure = new Map([...beforePostErasure].filter(([id]) => this.cells.has(id)));
+    this.notePostErasure(erasedBefore, cells.map((c) => c.cellId));
     this.mutations++;
     try {
       this.persist();
     } catch (e) {
       this.cells = before;
+      this.postErasure = beforePostErasure;
       throw e;
     }
   }
@@ -4425,6 +4998,7 @@ class RecallCache {
   upsert(cell: RecalledCell): void {
     if (this.path === undefined) return;
     this.cells.set(cell.cellId, cell);
+    this.postErasure.delete(cell.cellId);
     this.mutations++;
     this.persist();
   }
@@ -4433,6 +5007,7 @@ class RecallCache {
    *  endpoint has crypto-shredded (delta would not re-list it, so it must be removed here). */
   remove(cellId: string): void {
     if (this.path === undefined) return;
+    this.postErasure.delete(cellId);
     if (this.cells.delete(cellId) || this.erasedOnDisk) {
       this.mutations++;
       this.persist();
@@ -4530,6 +5105,8 @@ export class SaihmProClient {
   private readonly gone: GoneRecords;
   /** The uncached-recall notice is written at most once per process. */
   private saidRecallIsUncached = false;
+  /** What this start did with an older version's unencrypted copy under the default name (0.16.0); see `bootFromEnv`. */
+  private oldDefaultCopy: 'removed' | 'not-removed' | null = null;
   private readonly requestTimeoutMs: number;
   private tier: string | undefined;
   /** Where `tier` came from (0.15.0): `server` for a plan the endpoint reported, saved earlier or found in this process. */
@@ -4595,7 +5172,11 @@ export class SaihmProClient {
       (opts.persistRecallCache === true ? defaultRecallCachePath(this.agentIdHashHex) : undefined);
     // One reader of this identity's erasure feed, for the copy (which drops what it names) and for the edits it refuses.
     const erasures = erasureFeedEnabled() ? erasedCellIdsReader(this.agentIdHashHex) : undefined;
-    this.recallCache = new RecallCache(recallCachePath, recallCachePath !== undefined ? erasures : undefined);
+    this.recallCache = new RecallCache(
+      recallCachePath,
+      recallCachePath !== undefined ? erasures : undefined,
+      recallCachePath !== undefined ? recallCopyKey(this.identity.kek, this.identity.agentIdHash) : undefined,
+    );
     this.gone = new GoneRecords(erasures);
     // Create this identity's erasure-feed directory NOW, while the identity is being loaded, rather
     // than lazily at the first `forget`. A downstream consumer can arm a directory watch on a
@@ -4678,6 +5259,10 @@ export class SaihmProClient {
         }));
       }
     }
+    // A CLIENT THAT KEEPS THE DEFAULT COPY removes the old unencrypted one beside it too (0.16.0), as every server
+    // start does: built directly with `persistRecallCache`, it left `recall.<id>.json` in the clear for good. Last, so
+    // only a client that is built does it.
+    if (opts.persistRecallCache === true) this.oldDefaultCopy = removeLegacyRecallCopy(this.agentIdHashHex, opts.recallCachePath);
   }
 
   /**
@@ -4760,7 +5345,8 @@ export class SaihmProClient {
     // 0.14.2 kept no copy and recalled; so does this. Measured: such a recall failed EACCES with the copy on.
     // NOR WHERE THE HOME IS TEMPORARY OR KEPT FOR LATER JOBS (0.14.3 review): a hosted session or a CI runner, as the
     // join reads it (ephemeralHomeSignal). A self-hosted runner keeps its home for the next job, so a default copy there
-    // would leave every recalled memory, unencrypted, for jobs that never asked for it. A path set on purpose is kept,
+    // would leave every recalled memory for jobs that never asked for it (encrypted from 0.16.0, but any job given the key
+    // opens it). A path set on purpose is kept,
     // and SAIHM_EPHEMERAL_HOME=0 declares the home kept.
     const recallCacheOff = process.env.SAIHM_RECALL_CACHE === '0';
     const temporaryHome = ephemeralHomeSignal() !== null;
@@ -4784,6 +5370,11 @@ export class SaihmProClient {
     // SAIHM_PAYMENT_METHOD + SAIHM_TIER (paste-once). Set => used verbatim, no self-onboarding.
     try {
       const client = new SaihmProClient(endpoint, auth, id.master, opts);
+      // NO UNENCRYPTED COPY OUTLIVES THIS START (0.16.0): the copy an older version kept under the default name is removed
+      // now, whatever the copy setting, and the status says so (see `removeLegacyRecallCopy`). With the default copy on,
+      // the constructor has done it already: what it did is kept unless this finds the old copy again.
+      const old = removeLegacyRecallCopy(client.agentIdHashHex, opts.recallCachePath);
+      if (old !== null) client.oldDefaultCopy = old;
       // SAIHM_SESSION_CACHE=0 LEAVES NO SIGN-IN ON DISK (0.14.3 review 3): a sign-in an earlier session kept for this
       // identity stayed until it expired, though the setting says memory only. It is removed now, as the identity
       // loads - that one file, and only while it holds this package's sign-in for this agent ID; never the key.
@@ -4809,7 +5400,7 @@ export class SaihmProClient {
    *
    * The cache is deliberately off for an identity whose key did not come from a key file (an identity token, or an
    * inline secret: how hosted and CI environments carry one), and from 0.14.3 where the home is temporary or kept for
-   * later jobs — this cache holds plaintext at rest, so it is not switched on for them. What was
+   * later jobs — the copy would outlive the session there, so it is not switched on for them. What was
    * missing is that nobody was TOLD: the difference is a recall that fetches only what changed against one that
    * fetches everything, and a subscriber had no way to know which one they were paying for.
    *
@@ -4826,7 +5417,8 @@ export class SaihmProClient {
       'saihm: recall fetches every memory on each call here, because this identity keeps no local copy: it comes ' +
       'from an identity token or an inline secret, SAIHM_HOME cannot be written, or the home is temporary or kept ' +
       'for later jobs. To fetch only what has changed since the last recall, point SAIHM_RECALL_CACHE_PATH at a ' +
-      'file you own; it holds your memories as plaintext at rest, readable only by you. SAIHM_RECALL_CACHE=0 ' +
+      'file you own; it keeps your memories encrypted under your key, in a file only you can read, once every client ' +
+      'using that file runs SAIHM 0.16.0 or later. SAIHM_RECALL_CACHE=0 ' +
       'keeps it off and silences this.\n',
     );
   }
@@ -4846,6 +5438,18 @@ export class SaihmProClient {
    */
   get seqStateDegraded(): string | null {
     return this.seq.degraded;
+  }
+
+  /**
+   * What this start did with a recall copy an older version wrote unencrypted (0.16.0), or `null` when it found none:
+   * `removed` or `not-removed` for the copy under the old default name, `resealed` or `not-resealed` for an old-format
+   * file at the copy's own path (an explicit SAIHM_RECALL_CACHE_PATH), both in that order, comma-separated, when both
+   * apply. LOCAL, like the agent ID: what this machine's filesystem did, never anything the endpoint said. Each part is
+   * from a closed set.
+   */
+  get oldRecallCopy(): string | null {
+    const said = [this.oldDefaultCopy, this.recallCache.oldFormatFound].filter((p): p is OldRecallCopy => p != null).join(',');
+    return said === '' ? null : said;
   }
 
   /**
@@ -4917,14 +5521,23 @@ export class SaihmProClient {
   }
 
   /**
-   * Hold `jwt` in memory until shortly before `expMs`. The skew is clamped to at most half the remaining life, so a
+   * Hold `jwt` in memory until shortly before it expires. The skew is clamped to at most half the remaining life, so a
    * short-lived token still yields a positive cache window (otherwise every call would sign in again).
+   *
+   * A TOKEN JUST RECEIVED (`fresh`) IS TIMED BY ITS OWN LIFE (0.16.0): `exp` minus `iat`, both the server's, counted from
+   * now on this computer's clock, so the refresh comes shortly before the token expires whatever this clock says. Timed
+   * by `exp` against this clock, a clock ahead by most of the token's life refreshed at once, on every call (an hour
+   * ahead: a sign-in per call, which met the edge's sign-in limit), and a clock behind kept an expired token until the
+   * endpoint refused it. A pooled token shorter than an hour is refreshed before it expires the same way. A token with
+   * no `iat`, and one kept from an earlier session (whose arrival time is not known here), are timed by `exp`, as before.
    */
-  private holdToken(jwt: string, expMs: number): void {
+  private holdToken(jwt: string, expMs: number, fresh = false): void {
     this.cachedJwt = jwt;
     const now = Date.now();
-    const skew = Math.min(JWT_REFRESH_SKEW_MS, Math.max(0, Math.floor((expMs - now) / 2)));
-    this.cachedJwtRefreshAtMs = expMs - skew;
+    const life = fresh ? jwtLifeMs(jwt) : undefined;
+    const until = life === undefined ? expMs : now + life;
+    const skew = Math.min(JWT_REFRESH_SKEW_MS, Math.max(0, Math.floor((until - now) / 2)));
+    this.cachedJwtRefreshAtMs = until - skew;
   }
 
   /**
@@ -5000,7 +5613,7 @@ export class SaihmProClient {
     }
     // Schedule proactive refresh BEFORE expiry. Honor the token's own `exp`; for an opaque token assume
     // a short conservative TTL.
-    if (!probe) this.holdToken(out.jwt, jwtExpMs(out.jwt) ?? Date.now() + OPAQUE_TOKEN_TTL_MS);
+    if (!probe) this.holdToken(out.jwt, jwtExpMs(out.jwt) ?? Date.now() + OPAQUE_TOKEN_TTL_MS, true);
     return { jwt: out.jwt, paid: free ? paidPlanOf(out.paid) : undefined };
   }
 
@@ -5027,14 +5640,15 @@ export class SaihmProClient {
       this.inactivePlan = undefined;
     }
     // ON THE FREE PLAN NOW: no hold outlasts the scheduled refresh of the sign-in just held (0.15.0 review 2). That
-    // refresh time comes from the token's own expiry, which the server's clock sets; the hold is counted on this
-    // computer's clock. With this clock ahead of the server's by more than the few minutes between the hold's end and
-    // that refresh, the first refresh fell inside the hold, and a plan back in force waited a second token period. Only
-    // a token's own expiry ends a hold early: a token without one is refreshed on this clock after a short assumed life,
-    // and a refresh time already past (a clock ahead by more than the token's whole life) is no refresh at all, so in
-    // both cases each sign-in during the hold still costs one onboard, not two.
+    // refresh time comes from the token's own expiry; the hold is counted on this computer's clock. Timed by `exp`
+    // against this clock (0.15.0), a clock ahead of the server's by more than the few minutes between the hold's end and
+    // that refresh put the first refresh inside the hold, and a plan back in force waited a second token period; from
+    // 0.16.0 a fresh token is timed by its own life on this clock (see `holdToken`), so the two agree. Only a token's own
+    // expiry ends a hold early: a token without one is refreshed on this clock after a short assumed life, and a refresh
+    // time already past is no refresh at all, so in both cases each sign-in during the hold still costs one onboard, not
+    // two.
     // KEPT AT A MEASURED COST (0.15.0 review 3): where that refresh comes less than 50 minutes after the refusal (a token
-    // life of 50 minutes or less, or, with an hour's token, this clock more than 9 minutes ahead), a server that names a
+    // life of 50 minutes or less; before 0.16.0 also, with an hour's token, this clock more than 9 minutes ahead), a server that names a
     // plan and refuses it is asked again at every refresh, one extra onboard per sign-in at most. A floor under the
     // hold, or a hold cut only once, asks less often but skips a refresh at which a plan back in force would be taken,
     // so a fast clock would again cost a paying customer a token period or more.
@@ -5121,6 +5735,19 @@ export class SaihmProClient {
       'verification_failed',
       `SAIHM could not sign in (verification_failed: no_active_subscription). ${this.planNote}`,
     );
+  }
+
+  /**
+   * The plan a join finds before it starts the free activation (0.16.0): the plan saved from the server, else the paid
+   * plan ONE FREE onboard reports, saved when found. Undefined when neither names one, which does not prove the key has
+   * none (see `paidPlanOnKey`). With no saved-plan file (a client not built by `bootFromEnv`), only the onboard is asked.
+   */
+  async planBeforeJoin(): Promise<PaidPlan | undefined> {
+    const saved = this.planFile?.read();
+    if (saved !== undefined) return saved;
+    const paid = await this.paidPlanOnKey();
+    if (paid !== undefined) this.planFile?.keep(paid);
+    return paid;
   }
 
   /**
@@ -5266,6 +5893,14 @@ export class SaihmProClient {
    * complete; undefined with a static `authHeader`, which signs in to nothing. `tier` is as configured: a reader shows it
    * through `displayablePlan`, since SAIHM_TIER is typed by hand.
    */
+  /**
+   * The company Enterprise plan this client's current sign-in is on (0.16.0), read from its token's `pool` claim: null
+   * when the sign-in has none, or there is no sign-in yet (a static auth header never has one). See `jwtEnterprisePlan`.
+   */
+  get enterprisePlan(): { periodEnd: string | null } | null {
+    return this.cachedJwt === undefined ? null : jwtEnterprisePlan(this.cachedJwt);
+  }
+
   get plan(): { tier: string | undefined; source: PlanSource; note: string | undefined } | undefined {
     if (this.staticAuthHeader) return undefined;
     return { tier: this.tier, source: this.tierSource, note: this.planNote };
@@ -5284,6 +5919,10 @@ export class SaihmProClient {
         'join requires a tier (set SAIHM_TIER)',
       );
     }
+    // FREE IS NOT BOUGHT (0.16.0). With SAIHM_TIER unset the self-join default makes the plan FREE, and a checkout for
+    // FREE was sent and refused 400 `bad_tier`, which named none of the routes that work. Refused here instead, before
+    // any request, with each route: the free plan, a card, stablecoin, and a company Enterprise plan.
+    if (this.tier === 'FREE') throw new SaihmEndpointError(0, 'not_paid_tier', JOIN_ON_FREE_TEXT);
     return this.checkoutUrlForTier(this.tier);
   }
 
@@ -5313,16 +5952,34 @@ export class SaihmProClient {
       );
     }
     const target = targetTier.trim();
-    if (!MONTHLY_PAID_TIERS.has(target)) {
+    if (!SELF_SERVE_UPGRADE_TIERS.has(target)) {
       throw new SaihmEndpointError(
         0,
         'bad_upgrade_tier',
-        `upgrade target must be a monthly paid tier (${[...MONTHLY_PAID_TIERS].join(', ')}); got '${targetTier}'`,
+        `upgrade target must be a monthly paid tier (${[...SELF_SERVE_UPGRADE_TIERS].join(', ')}); got '${targetTier}'` +
+          (MONTHLY_PAID_TIERS.has(target) ? `. ${ENTERPRISE_ROUTE}` : ''),
       );
     }
     const paid = await this.paidPlanOnKey(true);
-    if (paid !== undefined) throw new SaihmEndpointError(409, 'already_subscribed', alreadySubscribedText(paid.tier));
+    if (paid !== undefined) throw new SaihmEndpointError(409, 'already_subscribed', heldPlanText(paid.tier, await this.portalLoginUrl()));
     return this.checkoutUrlForTier(target);
+  }
+
+  /**
+   * The billing portal's sign-in page, as the service's checkout settings name it (0.16.0), for a refusal that sends a
+   * buyer there; undefined - and the address is named instead - when the settings cannot be read, name none, or name one
+   * that is not a plain https address of at most {@link MAX_PORTAL_URL_CHARS} characters (no query, fragment, space or
+   * control character, so it renders whole and cannot carry text of its own). Asked only when such a refusal is made.
+   */
+  private async portalLoginUrl(): Promise<string | undefined> {
+    try {
+      const cfg = await this.onboardFetch<{ portalLoginUrl?: unknown }>(this.onboardBase + '/api/stripe/config', { method: 'GET' });
+      const u = cfg.portalLoginUrl;
+      if (typeof u !== 'string' || u.length > MAX_PORTAL_URL_CHARS || !/^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._~\/-]*)?$/.test(u)) return undefined;
+      return new URL(u).protocol === 'https:' ? u : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -5358,7 +6015,7 @@ export class SaihmProClient {
     // A server that refuses a second checkout for a key that already pays answers 409 `already_subscribed` with the plan
     // (0.15.0 review 2): said as the check before the checkout says it, the plan named only from the closed set, and the
     // server's own words not shown.
-    const refused: { held?: { tier: string | undefined } } = {};
+    const refused: { held?: { tier: string | undefined; enterprise: boolean } } = {};
     let out: { url?: unknown };
     try {
       out = await this.onboardFetch<{ url?: unknown }>(
@@ -5376,12 +6033,20 @@ export class SaihmProClient {
         },
         (status, body) => {
           if (status === 409 && body.error === 'already_subscribed')
-            refused.held = { tier: typeof body.tier === 'string' && PAID_PLAN_TIERS.includes(body.tier) ? body.tier : undefined };
+            refused.held = {
+              tier: typeof body.tier === 'string' && PAID_PLAN_TIERS.includes(body.tier) ? body.tier : undefined,
+              // An Enterprise key's refusal carries a reason and no tier (0.16.0); a plan bought with the key, its tier.
+              enterprise: body.tier === undefined && typeof body.reason === 'string',
+            };
         },
       );
     } catch (e) {
       if (refused.held !== undefined && e instanceof SaihmEndpointError && e.status === 409)
-        throw new SaihmEndpointError(409, 'already_subscribed', alreadySubscribedText(refused.held.tier));
+        throw new SaihmEndpointError(
+          409,
+          'already_subscribed',
+          refused.held.enterprise ? ENTERPRISE_KEY_REFUSAL : alreadySubscribedText(refused.held.tier, await this.portalLoginUrl()),
+        );
       throw e;
     }
     if (typeof out.url !== 'string' || !out.url.startsWith('https://')) {
@@ -5725,6 +6390,7 @@ export class SaihmProClient {
               code,
               reason,
               this.detectPlan && (this.tierSource !== 'identity' || this.tier === 'FREE'),
+              enterpriseMarked(this.agentIdHashHex) ? enterpriseMarkSaid(this.agentIdHashHex) : undefined,
             ),
         );
       }
@@ -6614,9 +7280,9 @@ export class SaihmProClient {
    */
   async recallWithShared(query?: string): Promise<RecallWithShared> {
     this.noticeIfRecallIsUncached();
-    const needle = query?.toLowerCase();
+    const matches = recallQueryMatcher(query);
     const filter = (cells: RecalledCell[]): RecalledCell[] =>
-      needle === undefined ? cells : cells.filter((c) => c.plaintext.toLowerCase().includes(needle));
+      matches === undefined ? cells : cells.filter((c) => matches(c.plaintext));
 
     // DELTA PATH (dark; active only when a recall cache is configured). Send the endpoint the
     // cellIds we already hold AT THE VERSION THE ENDPOINT HOLDS (see `copyRecallRequest`); it fans
@@ -6643,6 +7309,10 @@ export class SaihmProClient {
       for (let attempt = 1; ; attempt++) {
         // `snapshot` is that count, taken before the request whose answer is applied below.
         const turn = this.gone.sent();
+        // The erasures known BEFORE the request (0.16.0): a cell one of them names that this answer carries, or that the
+        // listing read after it states at the version the copy holds, was written after that erasure, so the copy keeps
+        // it (see `RecallCache.dropErased`). Read before, never after: one recorded during the request may postdate it.
+        const erasedBefore = this.recallCache.erasedNow();
         const { resp, snapshot, known, knownMarks, listed, listedFrom } = await this.copyRecallRequest();
         // A local write landed while this was in flight, so the answer predates it. Applied, it would undo that write
         // (measured, above). Answered without being applied, it would show the copy as it was before this recall: the
@@ -6677,7 +7347,7 @@ export class SaihmProClient {
           // The endpoint can already prune by sending `[]`, so this bounds a type confusion, not a
           // capability; it is here because the cast is what made the confusion invisible.
           try {
-            this.recallCache.merge(added, resp.liveCellIds.filter((id): id is string => typeof id === 'string'), known);
+            this.recallCache.merge(added, resp.liveCellIds.filter((id): id is string => typeof id === 'string'), known, erasedBefore);
           } catch (e) {
             // The copy was put back as it was, and no mark moves: this recall answers nothing.
             throw markPathBearing(e);
@@ -6693,7 +7363,8 @@ export class SaihmProClient {
           if (listed !== undefined && listedFrom === snapshot) {
             for (const id of this.seq.marked()) if (!listed.has(id) && held(id) === undefined) this.gone.found(id);
           }
-          return { cells: filter(this.recallCache.all()), announcements, announcementsTruncated, announcementsSkipped };
+          const own = this.recallCache.all();
+          return { cells: filter(own), searched: own.length, announcements, announcementsTruncated, announcementsSkipped };
         }
         if (!Array.isArray(resp)) {
           throw new SaihmEndpointError(
@@ -6704,13 +7375,13 @@ export class SaihmProClient {
         }
         const { cells, announcements, announcementsTruncated, announcementsSkipped } = this.openRecallRows(resp, marks);
         try {
-          this.recallCache.replaceAll(cells);
+          this.recallCache.replaceAll(cells, erasedBefore);
         } catch (e) {
           // As above: the copy was put back as it was, and no mark moves.
           throw markPathBearing(e);
         }
         this.applyMarks(marks, held, turn);
-        return { cells: filter(cells), announcements, announcementsTruncated, announcementsSkipped };
+        return { cells: filter(cells), searched: cells.length, announcements, announcementsTruncated, announcementsSkipped };
       }
     }
 
@@ -6729,7 +7400,7 @@ export class SaihmProClient {
     const marks: PendingMark[] = [];
     const { cells, announcements, announcementsTruncated, announcementsSkipped } = this.openRecallRows(rows, marks);
     this.applyMarks(marks, undefined, turn);
-    return { cells: filter(cells), announcements, announcementsTruncated, announcementsSkipped };
+    return { cells: filter(cells), searched: cells.length, announcements, announcementsTruncated, announcementsSkipped };
   }
 
   /**
@@ -6925,7 +7596,7 @@ export class SaihmProClient {
       seen.add(cell.cellId);
       out.push(cell);
     }
-    return { cells: out, announcements, announcementsTruncated, announcementsSkipped };
+    return { cells: out, searched: out.length, announcements, announcementsTruncated, announcementsSkipped };
   }
 
   /**
@@ -7051,7 +7722,7 @@ export class SaihmProClient {
     // destroyed — the worst possible direction to be wrong in on this tool.
     //
     // Swallowing it is NOT the fix and was rejected: that reports plain success while the cell's
-    // PLAINTEXT is still sitting in the on-disk cache, which is the opposite lie about the one
+    // memory is still sitting in the on-disk cache, which is the opposite lie about the one
     // promise this tool makes. Both halves are reported instead. The in-memory delete has already
     // happened, so the residual is bounded — the next successful persist rewrites the file without
     // this cell — but "it will probably fix itself" is not something to leave unsaid on an erasure.
@@ -7062,8 +7733,8 @@ export class SaihmProClient {
       } catch {
         const where = this.recallCache.cachePath ?? 'the configured recall cache';
         localCacheResidual =
-          `the DEK is destroyed and this cell is unrecoverable, but the local plaintext cache could ` +
-          `not be purged: plaintext may remain in ${where} until the next successful cache write`;
+          `the DEK is destroyed and this cell is unrecoverable, but the local recall cache could ` +
+          `not be purged: the memory may remain in ${where} until the next successful cache write`;
       }
     };
     // Tell anything downstream that derived from this cell. The erasure is ALREADY irreversible, so
@@ -7148,7 +7819,7 @@ export class SaihmProClient {
         const where = this.recallCache.cachePath ?? 'the configured recall cache';
         localCacheResidual =
           `the DEK is destroyed and this cell is unrecoverable, but the recall cache lock could not be taken, so ` +
-          `the local plaintext cache was not purged: plaintext may remain in ${where} until the next successful cache write`;
+          `the local recall cache was not purged: the memory may remain in ${where} until the next successful cache write`;
       }
     }
 
