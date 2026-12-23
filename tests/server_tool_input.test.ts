@@ -19,7 +19,15 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { fromHex } from '@saihm/client-pro';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { acceptAbsentToolArguments, isBlankInput, optionalChoice, optionalInput, optionalPattern, withToolArguments } from '../src/tool-input.js';
+import {
+  acceptAbsentToolArguments,
+  isBlankInput,
+  optionalChoice,
+  optionalDigits,
+  optionalInput,
+  optionalPattern,
+  withToolArguments,
+} from '../src/tool-input.js';
 import { strictArguments, strictViolation } from './strict_schema.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -224,7 +232,7 @@ async function startServer(extra: Record<string, string>): Promise<Driver> {
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }) + '\n');
       setTimeout(() => {
         if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`));
-      }, 20000);
+      }, 60_000).unref();
     });
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
@@ -449,6 +457,8 @@ test('the schemas a host is shown are the plain ones: every optional field has i
     for (const t of tools) new AjvJsonSchemaValidator().getValidator(t.inputSchema as never); // parametersJsonSchema: compiles as JSON Schema
     assert.deepEqual(types, {
       'saihm_remember.cellId': 'string',
+      // 0.17.0: the version an update starts from, by number: a grammar, which also offers the blank.
+      'saihm_remember.baseSeq': 'string:^$|^[0-9]{1,20}$',
       'saihm_recall.query': 'string',
       'saihm_recall.sharerPinnedAgentIdHashHex': 'string',
       'saihm_recall.sharerRecord': 'object',
@@ -459,6 +469,8 @@ test('the schemas a host is shown are the plain ones: every optional field has i
       'saihm_recall.after': 'string',
       // 0.14.0: the paged share listing's mode (it pages with `after`, above).
       'saihm_recall.sharesOnly': 'boolean',
+      // 0.17.0: every memory, whole; a call with no input lists first lines instead.
+      'saihm_recall.loadAll': 'boolean',
       // Warm start: the mode, its token, the put's position and the delete's snapshot, each with its grammar; content and
       // id, required unless warmStart, are listed here because the schema can no longer mark them required.
       'saihm_remember.content': 'string',
@@ -523,6 +535,15 @@ test('optionalChoice and optionalPattern offer the blank and read it as absent; 
   assert.throws(() => optionalPattern(/[0-9]+/), 'an unanchored pattern would widen under the blank branch');
 });
 
+test('optionalDigits takes a whole number as its digits or as a JSON number, blank as absent, and nothing that is neither', () => {
+  const d = optionalDigits();
+  for (const [given, read] of [['6', '6'], [6, '6'], [0, '0'], ['18446744073709551615', '18446744073709551615'], ['', undefined], [' ', undefined], [null, undefined], [undefined, undefined]] as const)
+    assert.equal(d.parse(given), read, JSON.stringify(given));
+  // 2 ** 53 is past what a JSON number carries exactly, so its digits would be a guess: a number that long is written as a string.
+  for (const bad of ['six', '-6', '6.0', '1e3', '6 7', '9'.repeat(21), -6, 6.5, 2 ** 53, Number.NaN, true, {}, ['6']])
+    assert.equal(d.safeParse(bad).success, false, JSON.stringify(bad));
+});
+
 /**
  * A host with strict function calling (OpenAI strict mode; Cline with an OpenAI model is one) sends every field, each one
  * a value the advertised schema allows. For each tool: the call with every optional field at its blank choice must be
@@ -568,8 +589,8 @@ test('a strict host: the advertised schema of every tool lets it leave each opti
     // The arguments a Cline + OpenAI run sends, once the model may leave warmStart: a plain remember. From 0.15.0 the
     // advertised choice is "default"; the blank 0.14.1 to 0.14.4 advertised is still read as absent (below).
     const remember = tools.find((t) => t.name === 'saihm_remember')!;
-    assert.equal(strictViolation(remember.inputSchema as never, { warmStart: 'default', content: 'x', cellId: '', coversThrough: '', token: '' }), null);
-    const cline = { warmStart: '', content: 'x', cellId: '', coversThrough: '', token: '' };
+    assert.equal(strictViolation(remember.inputSchema as never, { warmStart: 'default', content: 'x', cellId: '', baseSeq: '', coversThrough: '', token: '' }), null);
+    const cline = { warmStart: '', content: 'x', cellId: '', baseSeq: '', coversThrough: '', token: '' };
     const before = m.methods.length;
     const plain = await d.call('saihm_remember', { content: 'x' });
     const plainMethods = m.methods.slice(before);

@@ -34,18 +34,27 @@ async function refusal(state: RigState, how: 'upgrade' | 'checkout', portal: str
 
 test('P19 + P18: the check before a checkout names both routes, the portal by the address the service gives', async () => {
   const m = await refusal('slot', 'upgrade', PORTAL);
-  assert.equal(m, `This key already has ENTERPRISE, so no checkout was created. Bought with this key: change it at ${PORTAL}. A company Enterprise plan: ask its plan owner.`);
+  assert.equal(m, `This key already has ENTERPRISE, so no checkout was created. Bought with this key: change it at ${PORTAL}, or email ops@saihm.net. Company plan: ask its owner.`);
 });
 
 test('P18: no usable portal address (none, unreachable, not https, malformed, too long) falls back to the email address', async () => {
   for (const portal of [undefined, 'fail', '', 'http://billing.stripe.com/p/login/x', 'https://billing.stripe.com/p/login/x?next=evil', 'https://bad host/x', `https://billing.stripe.com/${'a'.repeat(120)}`] as const) {
     const m = await refusal('slot', 'upgrade', portal);
-    assert.match(m, /Bought with this key: change it by email to ops@saihm\.net\. A company Enterprise plan: ask its plan owner\.$/, String(portal));
+    assert.match(m, /Bought with this key: change it by email to ops@saihm\.net\. Company plan: ask its owner\.$/, String(portal));
   }
 });
 
+test('both refusals fit whole at the longest portal address that is used', async () => {
+  const longest = `https://billing.stripe.com/${'a'.repeat(73)}`;
+  assert.equal(longest.length, 100, 'setup');
+  assert.match(await refusal('slot', 'upgrade', longest), /a{73}, or email ops@saihm\.net\. Company plan: ask its owner\.$/);
+  assert.match(await refusal('retail', 'checkout', longest, 'retail'), /a{73}, or email ops@saihm\.net\.$/);
+  const [tier, limit] = ['ENTERPRISE_FAST', MAX_ERROR_MESSAGE_CHARS];
+  assert.ok((await refusal('slot', 'upgrade', longest)).replace('ENTERPRISE', tier).length <= limit, 'also for the longest plan name');
+});
+
 test('P19: a checkout refused with a tier names the portal; with a reason and no tier, the Enterprise route for an agent and for the key that manages a plan', async () => {
-  assert.equal(await refusal('retail', 'checkout', PORTAL, 'retail'), `This key already has PRO, so no checkout was created. To change or cancel it, sign in at ${PORTAL}.`);
+  assert.equal(await refusal('retail', 'checkout', PORTAL, 'retail'), `This key already has PRO, so no checkout was created. To change or cancel it, sign in at ${PORTAL}, or email ops@saihm.net.`);
   assert.equal(await refusal('retail', 'checkout', undefined, 'retail'), 'This key already has PRO, so no checkout was created. To change or cancel it, email ops@saihm.net.');
   for (const who of ['assigned', 'owner'] as const) {
     const m = await refusal('retail', 'checkout', PORTAL, who);

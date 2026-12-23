@@ -570,6 +570,7 @@ async function queueRig(dir: string, o: { holdFirst: number; holdMs: number; clo
   let seen = 0;
   const endpoint = createHttpsServer({ key: readFileSync(pem.key), cert: readFileSync(pem.cert) }, (req, res) => {
     const n = ++seen;
+    if (n === o.holdFirst) writeFileSync(join(dir, 'held'), '');
     req.resume();
     const answer = (): void => {
       if (res.destroyed || res.writableEnded) return;
@@ -636,11 +637,18 @@ async function queueRig(dir: string, o: { holdFirst: number; holdMs: number; clo
   };
 }
 
-const QUEUE_CALLS = (budgetMs: number, waitMs: number): string =>
+/**
+ * For the child: wait until the endpoint holds the first calls. A fixed 200 ms was a race on a busy machine (0.17.0): Node counts a
+ * socket only once its tunnel is open, so a ninth call made earlier got a ninth socket, was answered, and never queued.
+ */
+const UNTIL_HELD = (dir: string): string =>
+  `const { existsSync } = await import('node:fs');\nwhile (!existsSync(${JSON.stringify(join(dir, 'held'))})) await new Promise((r) => setTimeout(r, 20));\n`;
+
+const QUEUE_CALLS = (budgetMs: number, wait: string): string =>
   `const c = new SaihmProClient('https://saihm.test/mcp', 'Bearer test-token', new Uint8Array(32).fill(7), { tier: 'PRO', requestTimeoutMs: ${budgetMs} });\n` +
   `const one = (i) => c.status().then(() => console.log('R' + i + ' OK'), (e) => console.log('R' + i + ' ERR ' + e.message));\n` +
   `const first = Array.from({ length: 8 }, (_, i) => one(i + 1));\n` +
-  `await new Promise((r) => setTimeout(r, ${waitMs}));\n` +
+  wait +
   `await Promise.all([...first, one(9)]);\n` +
   `console.log('SETTLED ' + Date.now());\n`;
 
@@ -650,7 +658,7 @@ test('a call queued behind busy tunnels is not failed by another call\'s abort',
   const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-q-'));
   const q = await queueRig(dir, { holdFirst: 8, holdMs: 4000 });
   try {
-    const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, QUEUE_CALLS(2000, 1000) + 'process.exit(0);');
+    const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, QUEUE_CALLS(2000, 'await new Promise((r) => setTimeout(r, 1000));\n') + 'process.exit(0);');
     assert.match(out, /R9 OK/, out);
     for (let i = 1; i <= 8; i++) assert.match(out, new RegExp(`R${i} ERR .*timed out after 2000ms`), out);
   } finally {
@@ -666,7 +674,7 @@ test('a queued call\'s own abort ends its CONNECT, rather than the deadline', { 
   const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-q2-'));
   const q = await queueRig(dir, { holdFirst: 8, holdMs: 1000, close: true, silentFrom: 9 });
   try {
-    const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, QUEUE_CALLS(2500, 400) + 'await new Promise((r) => setTimeout(r, 4000));\nprocess.exit(0);');
+    const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, QUEUE_CALLS(2500, UNTIL_HELD(dir)) + 'await new Promise((r) => setTimeout(r, 4000));\nprocess.exit(0);');
     assert.match(out, /R9 ERR .*timed out after 2500ms/, out);
     const settled = Number(/SETTLED (\d+)/.exec(out)?.[1]);
     assert.ok(q.silentClosedAt.length >= 1, `no CONNECT was opened for the queued call: ${out}`);
@@ -763,7 +771,7 @@ test('a queued call that gave up does not strand the calls queued behind it', { 
         `const t0 = Date.now();\n` +
         `const one = (c, i) => c.status().then(() => console.log('R' + i + ' OK ' + (Date.now() - t0)), (e) => console.log('R' + i + ' ERR ' + e.message));\n` +
         `const first = Array.from({ length: 8 }, (_, i) => one(long, i + 1));\n` +
-        `await new Promise((r) => setTimeout(r, 200));\n` +
+        UNTIL_HELD(dir) +
         `const gaveUp = one(short, 9);\n` +
         `await new Promise((r) => setTimeout(r, 100));\n` +
         `await Promise.all([...first, gaveUp, one(long, 10)]);\n` +
@@ -792,7 +800,7 @@ test('a queued call that gives up while its tunnel is opening leaves that tunnel
         `const t0 = Date.now();\n` +
         `const one = (c, i) => c.status().then(() => console.log('R' + i + ' OK ' + (Date.now() - t0)), (e) => console.log('R' + i + ' ERR ' + e.message));\n` +
         `const first = Array.from({ length: 8 }, (_, i) => one(long, i + 1));\n` +
-        `await new Promise((r) => setTimeout(r, 200));\n` +
+        UNTIL_HELD(dir) +
         `const gaveUp = one(short, 9);\n` +
         `await new Promise((r) => setTimeout(r, 100));\n` +
         `await Promise.all([...first, gaveUp, one(long, 10)]);\n` +
@@ -857,7 +865,7 @@ test('a CONNECT opened for a queue follows it: it ends only when every call wait
         `const r10 = new SaihmProClient('https://saihm.test/mcp', 'Bearer test-token', new Uint8Array(32).fill(7), { tier: 'PRO', requestTimeoutMs: 2500 });\n` +
         `const one = (c, i) => c.status().then(() => console.log('R' + i + ' OK'), (e) => console.log('R' + i + ' ERR ' + e.message));\n` +
         `const first = Array.from({ length: 8 }, (_, i) => one(long, i + 1));\n` +
-        `await new Promise((r) => setTimeout(r, 200));\n` +
+        UNTIL_HELD(dir) +
         `const a = one(r9, 9);\n` +
         `await new Promise((r) => setTimeout(r, 100));\n` +
         `await Promise.all([...first, a, one(r10, 10)]);\n` +
@@ -893,7 +901,7 @@ test('a CONNECT opened after its call gave up follows the call queued behind it'
         `const t0 = Date.now();\n` +
         `const one = (c, i) => c.status().then(() => console.log('R' + i + ' OK ' + (Date.now() - t0)), (e) => console.log('R' + i + ' ERR ' + (Date.now() - t0) + ' ' + e.message));\n` +
         `const first = Array.from({ length: 8 }, (_, i) => one(long, i + 1));\n` +
-        `await new Promise((r) => setTimeout(r, 200));\n` +
+        UNTIL_HELD(dir) +
         `const a = one(r9, 9);\n` +
         `await new Promise((r) => setTimeout(r, 100));\n` +
         `await Promise.all([...first, a, one(r10, 10)]);\n` +
@@ -1025,7 +1033,7 @@ test('0.14.3: a long SAIHM_ENDPOINT_URL never cuts the remedy, with the recall c
         (e: unknown) => e,
       );
     const onText = failText(on);
-    assert.match(onText, /^SAIHM error \[network\] \(status 0\): Recall stopped: this device's copy of your memories could not be checked/, onText);
+    assert.match(onText, /^SAIHM error \[network\] \(status 0\): Recall stopped: the copy of your memories kept here could not be checked/, onText);
     assert.ok(onText.endsWith(`\u2026 (ECONNREFUSED). ${remedy}`), onText);
     // Positive control: a short endpoint renders whole, with no cut marker, as before.
     const short = await new SaihmProClient('https://127.0.0.1:9/mcp', 'Bearer t', new Uint8Array(32).fill(7), { tier: 'PRO' }).status().then(
@@ -1088,7 +1096,7 @@ test('a CONNECT opened for a queued call that already FAILED follows the queue: 
         `const t0 = Date.now();\n` +
         `const one = (c, i) => c.status().then(() => console.log(i + ' OK ' + (Date.now() - t0)), (e) => console.log(i + ' ERR ' + (Date.now() - t0) + ' ' + e.message));\n` +
         `for (let i = 1; i <= 8; i++) void one(long, 'R' + i);\n` +
-        `await new Promise((r) => setTimeout(r, 200));\n` +
+        UNTIL_HELD(dir) +
         `const hDone = one(h, 'H');\n` +
         `await new Promise((r) => setTimeout(r, 100));\n` +
         `await Promise.all([hDone, one(b, 'B')]);\n` +

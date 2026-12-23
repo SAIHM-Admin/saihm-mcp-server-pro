@@ -538,11 +538,13 @@ test('a status that offers the own-cell kinds the read offer lacks: the map stop
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a status offer holds ten minutes: after that the offer read here decides who writes the share map again', () => {
+test('a status offer holds ten minutes: after that the offer read here decides who writes the share map again', async () => {
   const root = tmpRoot();
   try {
-    const o: Opts = { root, clock: { t: Date.UTC(2026, 9, 3, 10) }, caps: caps(SHARE_KINDS), script: [] };
+    const o: Opts = { root, clock: { t: Date.UTC(2026, 9, 3, 10) }, caps: caps(SHARE_KINDS), script: [ok([])] };
     const f = makeFeed(o);
+    assert.equal(f.feed.mayWriteMap(), false, 'nothing before the offer is read');
+    await runToEnd(f);
     assert.equal(f.feed.mayWriteMap(), true);
     f.feed.noteStatusOffer(['cell-written', 'cell-erased']);
     assert.equal(f.feed.mayWriteMap(), false, 'while the status word is fresh');

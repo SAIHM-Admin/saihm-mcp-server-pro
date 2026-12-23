@@ -1,8 +1,8 @@
 /**
  * `add-client` (0.16.0, P64): another AI client on this computer gets SAIHM with the running identity's own settings.
  * Per client: two runs leave one entry, the other entries kept, and a backup. The settings: nothing for the default key
- * with self-join on; a key file by its full path (the new client then has the same agent ID); SAIHM_TIER and
- * SAIHM_PAYMENT_METHOD for a stablecoin plan only; SAIHM_SELF_JOIN=0 with a tier and the key path; SAIHM_ENDPOINT_URL
+ * with self-join on; a key file by its full path (the new client then has the same agent ID); no plan setting unless
+ * self-join is off; SAIHM_SELF_JOIN=0 with a tier and the key path; SAIHM_ENDPOINT_URL
  * always; the opt-outs SAIHM_RECALL_CACHE, SAIHM_SESSION_CACHE and SAIHM_ERASURE_FEED when set to 0, and nothing else.
  * Never key material: a token or an inline secret is refused and nothing is written, and so is a path setting with the
  * shape of a key, named and never shown, or a key file that cannot be read. An endpoint with a user name or password is
@@ -94,7 +94,7 @@ const facts = (env: Record<string, string>, selfJoin = true, defaultKeyExists = 
 test('the settings, as the running identity has them', () => {
   assert.deepEqual(facts({}), { env: { SAIHM_ENDPOINT_URL: EP } }, '(1) default key, self-join on: no key setting');
   assert.deepEqual(facts({ SAIHM_MASTER_SECRET_FILE: KEY_FILE }), { env: { SAIHM_ENDPOINT_URL: EP, SAIHM_MASTER_SECRET_FILE: KEY_FILE } }, '(2) the key file by its full path');
-  assert.deepEqual(facts({ SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stablecoin' }), { env: { SAIHM_ENDPOINT_URL: EP, SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stablecoin' } }, '(3) stablecoin');
+  assert.deepEqual(facts({ SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stablecoin' }), { env: { SAIHM_ENDPOINT_URL: EP } }, '(3) no plan setting for stablecoin either: no client signs in with it');
   assert.deepEqual(facts({ SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' }), { env: { SAIHM_ENDPOINT_URL: EP } }, 'a card plan is found at sign-in');
   assert.deepEqual(facts({}, false), { env: { SAIHM_ENDPOINT_URL: EP, SAIHM_MASTER_SECRET_FILE: '/h/.saihm/free-identity.key', SAIHM_SELF_JOIN: '0', SAIHM_TIER: 'FREE' } }, '(4) self-join off');
   assert.deepEqual(facts({ SAIHM_HOME: '/h/elsewhere' }), { env: { SAIHM_ENDPOINT_URL: EP, SAIHM_HOME: '/h/elsewhere' } });

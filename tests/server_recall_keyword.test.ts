@@ -126,7 +126,7 @@ test('saihm_recall: a query that matches nothing says so with the count searched
     assert.equal(await full.call('saihm_recall', { query: 'zulu' }), 'No memory matched the query; it was matched against 2 memories.');
     assert.match(await full.call('saihm_recall', { query: 'echo charlie' }), /^RECALL 1 memories/);
     assert.equal(await empty.call('saihm_recall', { query: 'zulu' }), 'No memories stored.');
-    assert.equal(await empty.call('saihm_recall', {}), 'No memories stored.');
+    assert.equal(await empty.call('saihm_recall', { loadAll: true }), 'No memories stored.');
   } finally {
     full.stop();
     empty.stop();

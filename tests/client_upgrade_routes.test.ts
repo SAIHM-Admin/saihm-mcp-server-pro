@@ -135,9 +135,10 @@ test('join on the FREE plan: answered before any request, with the command for e
     assert.ok(e instanceof SaihmEndpointError && e.code === 'not_paid_tier', String(e));
     assert.deepEqual(s.requests, [], 'zero requests: no checkout for FREE');
     const msg = (e as SaihmEndpointError).message;
-    for (const route of ['free-join', 'upgrade PRO', 'SAIHM_TIER', 'SAIHM_PAYMENT_METHOD=stablecoin', 'Enterprise plan']) {
+    for (const route of ['free-join', 'upgrade PRO', 'Stablecoin: email ops@saihm.net', 'Enterprise plan']) {
       assert.ok(msg.includes(route), `names ${route}`);
     }
+    assert.ok(!msg.includes('SAIHM_PAYMENT_METHOD'), 'no setting signs this client in on a stablecoin plan (0.17.0)');
     assert.ok(msg.length <= MAX_ERROR_MESSAGE_CHARS, `${msg.length} characters`);
     assert.ok(failText(e).endsWith(msg), 'rendered whole, never cut');
   } finally {

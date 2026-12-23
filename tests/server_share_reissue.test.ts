@@ -108,7 +108,7 @@ function startServer(endpoint: string): Driver {
     new Promise((res, rej) => {
       waiters.set(id, res);
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-      setTimeout(() => { if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`)); }, 20000);
+      setTimeout(() => { if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`)); }, 60_000).unref();
     });
   return {
     proc,

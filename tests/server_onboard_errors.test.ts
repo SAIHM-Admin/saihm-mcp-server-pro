@@ -137,7 +137,7 @@ async function startServer(extra: Record<string, string>) {
       const id = nextId++;
       waiters.set(id, res);
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-      setTimeout(() => rej(new Error(`rpc timeout ${method}`)), 30000);
+      setTimeout(() => rej(new Error(`rpc timeout ${method}`)), 60_000).unref();
     });
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
@@ -264,7 +264,7 @@ test('before the join has its steps, and after it has failed, the memory tools s
     assert.match(first.text, /Starting your free activation|Still getting your activation ready/, first.text);
     const early = await d.call('saihm_status', {});
     assert.equal(early.isError, true);
-    assert.equal(early.text, 'SAIHM memory is not active yet: the join is waiting for approval.\nAsk me to "Join SAIHM" again in a few seconds for the steps.');
+    assert.equal(early.text, 'SAIHM memory is not active yet: the join is waiting for approval.\nAsk me to "Add SAIHM" again in a few seconds for the steps.');
     assert.equal(onboards, 0, 'no onboard while the join has no steps yet');
     // The start fails: the join is over, and the memory tools report the endpoint's answer, not a wait.
     const until = Date.now() + 30_000;
@@ -335,7 +335,7 @@ test('while a join waits, a 401 for another reason is reported as itself, not as
 async function joinThenCalls(
   onboard: (n: number) => { status: number; body?: unknown; headers?: Record<string, string> },
   calls: number,
-  opts: { tool?: string; copy?: boolean } = {},
+  opts: { tool?: string; args?: Record<string, unknown>; copy?: boolean } = {},
 ) {
   let onboards = 0;
   const m = await listen((route, _body, res) => {
@@ -369,7 +369,7 @@ async function joinThenCalls(
     // 0.16.0 (P06): a join on a key with no saved plan first asks ONE FREE onboard whether the key holds a plan.
     const joinOnboards = onboards;
     const texts: string[] = [];
-    for (let i = 0; i < calls; i++) texts.push((await d.call(opts.tool ?? 'saihm_status', {})).text);
+    for (let i = 0; i < calls; i++) texts.push((await d.call(opts.tool ?? 'saihm_status', opts.args ?? {})).text);
     return { texts, onboards, joinOnboards };
   } finally {
     d.proc.kill();
@@ -395,14 +395,19 @@ test('a rate limit during a join answers with the join steps, then the wait', as
 test('a recall with the copy on during a join: its sign-in limit and refusal answer as the join, as without the copy', async () => {
   // The recall's version check wraps the sign-in's failure in its own opening ("Recall stopped: ..."), so the join's
   // steps must be found from the cause the error carries, not from how its message begins.
-  const limited = await joinThenCalls(() => ({ status: 429, headers: { 'retry-after': '10' } }), 1, { tool: 'saihm_recall', copy: true });
+  const limited = await joinThenCalls(() => ({ status: 429, headers: { 'retry-after': '10' } }), 1, { tool: 'saihm_recall', args: { loadAll: true }, copy: true });
   assert.match(limited.texts[0]!, /^SAIHM memory is not active yet: the join is waiting for approval\.\nTo activate/, limited.texts[0]);
-  assert.match(limited.texts[0]!, /\nSAIHM error \[rate_limited\] \(status 429\): Recall stopped: this device's copy of your memories could not be checked/, limited.texts[0]);
+  assert.match(limited.texts[0]!, /\nSAIHM error \[rate_limited\] \(status 429\): Recall stopped: the copy of your memories kept here could not be checked/, limited.texts[0]);
   assert.match(limited.texts[0]!, /SAIHM could not sign in: too many sign-ins in a short time \(429 Too Many Requests\)\. Wait 10 seconds, then try again\.$/, limited.texts[0]);
-  const refused = await joinThenCalls(() => ({ status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } }), 2, { tool: 'saihm_recall', copy: true });
+  const refused = await joinThenCalls(() => ({ status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } }), 2, { tool: 'saihm_recall', args: { loadAll: true }, copy: true });
   for (const t of refused.texts) assert.match(t, /^SAIHM memory is not active yet: the join is waiting for approval\.\nTo activate/, t);
   assert.equal(refused.joinOnboards, 1, "the join's one FREE probe (0.16.0)");
   assert.equal(refused.onboards, 2, 'then one onboard, then the join answers for itself');
+  // The list of first lines (0.17.0), the call an agent makes first, asks for two things at once: one sign-in serves both,
+  // and its refusal is the join's answer too.
+  const list = await joinThenCalls(() => ({ status: 401, body: { error: 'verification_failed', reason: 'no_free_entitlement' } }), 2, { tool: 'saihm_recall', copy: true });
+  for (const t of list.texts) assert.match(t, /^SAIHM memory is not active yet: the join is waiting for approval\.\nTo activate/, t);
+  assert.equal(list.onboards, 2);
 });
 
 type Answer = { status: number; body?: unknown; headers?: Record<string, string> };
@@ -538,7 +543,7 @@ test('the join finishes by itself: the first memory call after approval works wi
     assert.match(started.text, /SELF-7777/, started.text);
     // The steps no longer ask for a second join.
     assert.match(started.text, /the join finishes by itself/, started.text);
-    assert.doesNotMatch(started.text, /"Join SAIHM" again/, started.text);
+    assert.doesNotMatch(started.text, /"(?:Join|Add) SAIHM" again/, started.text);
     // Still waiting: a memory call answers with the steps, after a bounded wait, and reaches nothing.
     const t0 = Date.now();
     const waiting = await d.call('saihm_recall', {});

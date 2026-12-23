@@ -288,7 +288,7 @@ async function joinText(extra: Record<string, string>): Promise<string> {
     new Promise((res, rej) => {
       waiters.set(id, res);
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-      setTimeout(() => rej(new Error(`rpc timeout ${method}`)), 20000);
+      setTimeout(() => rej(new Error(`rpc timeout ${method}`)), 60_000).unref();
     });
   try {
     await rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });

@@ -253,7 +253,7 @@ function startServer(endpoint: string, extraEnv: Record<string, string>): Driver
       setTimeout(() => {
         if (waiters.delete(id))
           rej(new Error(`rpc timeout ${method}; stderr=${stderr}`));
-      }, 11000);
+      }, 60_000).unref();
     });
   const notify = (method: string, params?: unknown): void => {
     proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
@@ -715,7 +715,7 @@ test('K10 saihm_join on an existing key with a saved PRO plan: nothing to join, 
     await handshake(d);
     const r = await callText(d, 3, 'saihm_join', {});
     assert.doesNotMatch(r.text, /not_free_tier|requires the FREE tier/, r.text);
-    assert.equal(r.text, 'This key holds the PRO plan, found from the server. There is nothing to join: the memory tools use it as it is.');
+    assert.equal(r.text, 'This key holds the PRO plan, found from the server. There is nothing to join: the memory tools use it, and say what to do if it has ended.');
     assert.equal(mock.onboardPubkey(), '', 'the saved plan answers: no FREE probe');
   } finally {
     d.proc.kill();

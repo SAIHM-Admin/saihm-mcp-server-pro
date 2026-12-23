@@ -31,7 +31,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WireEnvelope } from '@saihm/client-pro';
-import { deriveIdentity, encodeIdentityRecord, toHex } from '@saihm/client-pro';
+import { deriveIdentity, encodeEnvelope, encodeIdentityRecord, sealCell, toHex, utf8 } from '@saihm/client-pro';
 import { SaihmProClient, SaihmEndpointError } from '../src/client.js';
 
 interface Rig {
@@ -281,10 +281,18 @@ describe('PC-SEQ-COMMITMENT: two envelopes at one seq are distinguishable', () =
     // whole sequence state to zero, which is worse than an unpinned first read.
     writeFileSync(path, JSON.stringify({ X: '7' }), { mode: 0o600 });
     const r = await rig(path);
+    const me = deriveIdentity(new Uint8Array(32).fill(3));
+    const at = (seq: bigint): WireEnvelope => encodeEnvelope(sealCell({ ...me, plaintext: utf8(`version ${seq}`), cellId: 'X', seq, tier: 'PRO' }));
     try {
+      // The legacy mark is honoured: a version below it is a rollback, and one at it is taken and edited.
+      r.versions.push(at(6n), at(7n));
+      r.serve(0);
+      await assert.rejects(r.client.recallOne('X'), (e: unknown) => e instanceof SaihmEndpointError && e.code === 'stale_cell');
+      r.serve(1);
+      assert.equal((await r.client.recallOne('X'))?.plaintext, 'version 7');
       await r.client.remember('after a legacy load', { cellId: 'X' });
       const seqs = r.versions.map((w) => String((w as unknown as { seq: unknown }).seq));
-      assert.deepEqual(seqs, ['8'], 'the legacy high-water mark must still be honoured');
+      assert.deepEqual(seqs, ['6', '7', '8'], 'the legacy high-water mark must still be honoured');
     } finally {
       await r.done();
       rmSync(dir, { recursive: true, force: true });

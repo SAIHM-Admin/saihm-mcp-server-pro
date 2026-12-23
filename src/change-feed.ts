@@ -4,7 +4,8 @@
  * - `changes.ndjson`: a `cell-written` line for each new version of an own cell, written by any process or device of
  *   this identity (this one included), and `position` and `gap` markers;
  * - `erasures.ndjson`: a `server-event` line for each erasure the feed reports, except one this process recorded itself
- *   under the same destruction anchor, carrying the event's `reason` beside `complete: false` as a forget's line does;
+ *   under the same destruction anchor, carrying the event's `reason` beside `complete: false` as a forget's line does.
+ *   Where the report comes before the forget's own answer, its line is the one that stays and the forget writes none;
  * - their predecessors, `changes.ndjson.1` and `erasures.ndjson.1`, after a rotation;
  * - `feed.lock`, the lease that makes ONE process the writer of the directory.
  *
@@ -35,7 +36,7 @@ export type GapReason = 'rotation' | 'unwritable-event' | 'fresh-start' | 'serve
 export const ROTATE_BYTES = 4 * 1024 * 1024;
 /** How often the holder touches its lease; a lease untouched for 30 s is taken over. */
 export const LEASE_REFRESH_MS = 10_000;
-/** Erasures this process recorded itself, remembered so the feed's report of them is not written twice. */
+/** Erasures this process recorded itself, and reports it wrote, remembered so that neither is written twice. */
 const MAX_OWN_ERASURES = 4_096;
 const DEFAULT_OWN_ERASURE_MS = 604_800_000;
 
@@ -95,7 +96,10 @@ export class ChangeFeedWriter implements OwnCellWriter {
   private owedRotations = 0;
   /** A `rotation` marker for `erasures.ndjson` is in, but its move failed: the next try moves under that marker. */
   private erasuresMarked = false;
+  /** This process's own erasures whose line is in and whose report has not come yet, by cell id. */
   private readonly ownErasures = new Map<string, { anchor: string; until: number }>();
+  /** The other way round: erasures whose report is in as a line, and which no forget here has claimed, by cell id. */
+  private readonly reported = new Map<string, { anchor: string; until: number }>();
   private refreshTimer: ReturnType<typeof setInterval> | undefined;
 
   /** Throws when the feed root cannot be resolved or the id is not one: the caller then runs without these files. */
@@ -173,12 +177,31 @@ export class ChangeFeedWriter implements OwnCellWriter {
    */
   noteOwnErasure(cellId: string, anchor: string | null): void {
     this.ownErasures.delete(cellId);
-    if (anchor === null) return;
-    this.ownErasures.set(cellId, { anchor, until: this.now() + this.ownErasureMs });
-    while (this.ownErasures.size > MAX_OWN_ERASURES) {
-      const oldest = this.ownErasures.keys().next();
+    if (anchor !== null) this.keep(this.ownErasures, cellId, anchor);
+  }
+
+  /**
+   * Whether the feed's report of an erasure this process made is in as a line already, and then the forget writes none.
+   * The endpoint can report an erasure before its answer to the forget arrives. Recognised as above, by the destruction
+   * anchor alone, and once: one report stands in for one forget, so an endpoint that names two erasures of an id alike
+   * never costs the second its line. False, so the forget writes its own, for an erasure without an anchor, for a report
+   * whose line did not go in, and in a process that does not write the feed's lines.
+   */
+  takeReported(cellId: string, anchor: string | null): boolean {
+    const r = this.reported.get(cellId);
+    if (anchor === null || r === undefined || r.anchor !== anchor || r.until < this.now()) return false;
+    this.reported.delete(cellId);
+    return true;
+  }
+
+  /** Remember the newest erasure of an id for the event window, the oldest ids dropped past the bound. */
+  private keep(map: Map<string, { anchor: string; until: number }>, cellId: string, anchor: string): void {
+    map.delete(cellId);
+    map.set(cellId, { anchor, until: this.now() + this.ownErasureMs });
+    while (map.size > MAX_OWN_ERASURES) {
+      const oldest = map.keys().next();
       if (oldest.done) break;
-      this.ownErasures.delete(oldest.value);
+      map.delete(oldest.value);
     }
   }
 
@@ -202,6 +225,7 @@ export class ChangeFeedWriter implements OwnCellWriter {
     const changes: string[] = [];
     const erasures: string[] = [];
     const echoes: string[] = [];
+    const reports: Array<readonly [cellId: string, anchor: string]> = [];
     const ids = new Set<string>();
     for (const raw of a.events) {
       // An entry that is not even an event may have been one of this identity's: covered by a gap, never dropped.
@@ -225,7 +249,7 @@ export class ChangeFeedWriter implements OwnCellWriter {
         else changes.push(line);
         continue;
       }
-      const line = this.erasedLine(ev, a.receivedAt, nowMs, echoes);
+      const line = this.erasedLine(ev, a.receivedAt, nowMs, echoes, reports);
       if (line === null) reason ??= 'unwritable-event';
       else if (line !== undefined) erasures.push(line);
     }
@@ -256,7 +280,7 @@ export class ChangeFeedWriter implements OwnCellWriter {
       covered = true;
       return true;
     };
-    try { this.append(this.erasuresPath, erasures); } catch { if (!cover()) return 'refused'; }
+    try { this.append(this.erasuresPath, erasures); } catch { if (!cover()) return 'refused'; reports.length = 0; }
     try {
       this.append(this.changesPath, position ? [...changes, position] : changes);
     } catch {
@@ -266,6 +290,8 @@ export class ChangeFeedWriter implements OwnCellWriter {
       }
     }
     for (const c of echoes) this.ownErasures.delete(c);
+    // Only reports whose lines are in, in an answer that will not be asked for again: a forget may rely on nothing less.
+    for (const [c, anchor] of reports) this.keep(this.reported, c, anchor);
     return 'written';
   }
 
@@ -282,7 +308,9 @@ export class ChangeFeedWriter implements OwnCellWriter {
   }
 
   /** The erasure's line; undefined for this process's own erasure, already recorded; null when it cannot be a line. */
-  private erasedLine(ev: Record<string, unknown>, receivedAt: string, nowMs: number, echoes: string[]): string | null | undefined {
+  private erasedLine(
+    ev: Record<string, unknown>, receivedAt: string, nowMs: number, echoes: string[], reports: Array<readonly [string, string]>,
+  ): string | null | undefined {
     const cellId = lineCellId(ev.cellId);
     if (cellId === null) return null;
     // `complete: true` without an anchor of the agreed shape is stated as false: the consumer refuses true without one.
@@ -299,11 +327,13 @@ export class ChangeFeedWriter implements OwnCellWriter {
     // the two it may be. An event that names none, or anything else, gets none; never the nearest plausible one.
     const reason = ev.complete === false && (ev.reason === 'not-found' || ev.reason === 'not-attested') ? ev.reason : undefined;
     try {
-      return buildFeedLine({
+      const line = buildFeedLine({
         cellId, agentIdHash: this.agentIdHash, at, receivedAt, complete: anchor !== null,
         ...(reason !== undefined ? { reason } : {}),
         ...(anchor !== null ? { destructionAnchor: anchor } : {}), source: 'server-event',
       });
+      if (anchor !== null) reports.push([cellId, anchor]);
+      return line;
     } catch {
       return null;
     }

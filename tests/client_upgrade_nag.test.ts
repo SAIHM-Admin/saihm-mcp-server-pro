@@ -95,7 +95,7 @@ interface QuotaTelem {
 
 interface MockOpts {
   /** GET /api/onboard/challenge malformation: 'no_nonce' (empty) or 'bad_hex' (non-hex nonce). */
-  challengeMode?: 'no_nonce' | 'bad_hex';
+  challengeMode?: 'no_nonce' | 'bad_hex' | { nonce: string };
   /** The checkout URL to return; default a valid https link. Set to a non-https value to test the guard. */
   checkoutUrl?: string;
   /** Omit the `url` field from the checkout response entirely (exercises the no-url guard). */
@@ -192,6 +192,7 @@ async function withMock(
       challenges += 1;
       if (opts.challengeMode === 'no_nonce') return send(200, {});
       if (opts.challengeMode === 'bad_hex') return send(200, { nonce: 'zzzz' });
+      if (opts.challengeMode) return send(200, opts.challengeMode);
       const nonce = randomBytes(32).toString('hex');
       issuedNonces.add(nonce);
       return send(200, { nonce });
@@ -349,8 +350,10 @@ describe('UN2: requestUpgradeUrl defaults the target to monthly PRO', () => {
   });
 });
 
-describe('UN3: a paid identity cannot use the FREE->paid door', () => {
-  it('tier!=FREE => not_free_tier, ZERO network', async () => {
+describe('UN3: an identity whose paid plan is active cannot buy a second one here', () => {
+  // Until 0.17.0 a client on a paid plan was refused before any request, whatever the plan's state: the customer whose
+  // plan had ended could not renew with the command. One sign-in on the plan now decides (client_renewal.test.ts).
+  it('its own sign-in succeeds => already_subscribed, no checkout', async () => {
     await withMock(async (m) => {
       const c = new SaihmProClient(m.base + '/mcp', undefined, masterOf(22), {
         tier: 'PRO',
@@ -359,9 +362,9 @@ describe('UN3: a paid identity cannot use the FREE->paid door', () => {
       await assert.rejects(
         () => c.requestUpgradeUrl('PRO_FAST'),
         (e: unknown) =>
-          e instanceof SaihmEndpointError && e.code === 'not_free_tier',
+          e instanceof SaihmEndpointError && e.code === 'already_subscribed' && e.message.startsWith('This key already has PRO, so no checkout was created.'),
       );
-      assert.equal(m.challengeCount(), 0, 'refused before any network');
+      assert.deepEqual(m.onboardTiers(), ['PRO'], 'one sign-in, on the plan it has');
       assert.equal(m.checkoutCount(), 0);
     });
   });
@@ -371,7 +374,7 @@ describe('UN26: purchase safety: a key that already pays is not sent to checkout
   // 0.16.0 (P18/P19): the check before a checkout cannot tell a plan bought with this key from a company Enterprise
   // plan's slot, so it names both routes; the checkout's own 409 can, and names only the route that applies.
   const refusal = (tier: string): string =>
-    `This key already has ${tier}, so no checkout was created. Bought with this key: change it by email to ops@saihm.net. A company Enterprise plan: ask its plan owner.`;
+    `This key already has ${tier}, so no checkout was created. Bought with this key: change it by email to ops@saihm.net. Company plan: ask its owner.`;
   const checkoutRefusal = (tier: string): string =>
     `This key already has ${tier}, so no checkout was created. To change or cancel it, email ops@saihm.net.`;
   const refused = (tier: string) => (e: unknown): boolean =>
@@ -647,6 +650,22 @@ describe('UN7: shared checkout helper surfaces the same typed errors on both pat
       { challengeMode: 'bad_hex' },
     );
   });
+  for (const bytes of [16, 31, 33, 1184]) {
+    it(`a challenge of ${bytes} bytes => checkout_bad_nonce, and no checkout is asked for`, async () => {
+      await withMock(
+        async (m) => {
+          const c = freeClient(m.base, 31);
+          await assert.rejects(
+            () => c.requestUpgradeUrl('PRO'),
+            (e: unknown) =>
+              e instanceof SaihmEndpointError && e.code === 'checkout_bad_nonce',
+          );
+          assert.equal(m.checkoutCount(), 0);
+        },
+        { challengeMode: { nonce: 'ab'.repeat(bytes) } },
+      );
+    });
+  }
 });
 
 // ─────────────────────────── NAG (onQuotaNag) ───────────────────────────
@@ -673,8 +692,8 @@ describe('UN8: FREE lifetime-usage nag fires at the 80% threshold', () => {
         assert.match(n.upgradeHint, /monthly PRO/, 'CTA must state the monthly PRO subscription');
         assert.match(
           n.upgradeHint,
-          /npx -y @saihm\/mcp-server-pro upgrade/,
-          'CTA must carry the exact upgrade command',
+          /npx -y @saihm\/mcp-server-pro upgrade PRO [0-9a-f]{16}`/,
+          'CTA must carry the exact upgrade command, naming the key it is for',
         );
       },
       { rememberQuota: [{ callType: 'remember', used: '200', limit: '250' }] },

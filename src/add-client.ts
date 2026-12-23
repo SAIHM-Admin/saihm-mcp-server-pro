@@ -14,10 +14,10 @@
  * THE SETTINGS are the running identity's own, resolved as export-identity and identity-record resolve it (so it is run
  * with the SAIHM_* values the first client sets): SAIHM_ENDPOINT_URL, always, as every README block writes it;
  * SAIHM_MASTER_SECRET_FILE (as a full path, of a file this user can read) and SAIHM_HOME when they are set, and nothing
- * for the default key while self-join is on; SAIHM_TIER and SAIHM_PAYMENT_METHOD only for a plan the sign-in does not
- * find (stablecoin); with SAIHM_SELF_JOIN=0, that setting, SAIHM_TIER (FREE unless one is set: a card or Enterprise plan
- * is then found at sign-in) and the key's path; and each opt-out in {@link CARRIED_OPT_OUTS} that is set to `0`, as the
- * docs ask for it in every client. Nothing else. NEVER KEY MATERIAL: an identity given inline (SAIHM_MASTER_SECRET_HEX)
+ * for the default key while self-join is on; with SAIHM_SELF_JOIN=0, that setting, SAIHM_TIER (FREE unless one is set: a
+ * card or Enterprise plan is then found at sign-in), SAIHM_PAYMENT_METHOD when it is set, and the key's path; and each
+ * opt-out in {@link CARRIED_OPT_OUTS} that is set to `0`, as the docs ask for it in every client. Nothing else (0.17.0: no
+ * plan settings for stablecoin, which no client signs in with). NEVER KEY MATERIAL: an identity given inline (SAIHM_MASTER_SECRET_HEX)
  * or as a token (SAIHM_IDENTITY and its passphrase) is refused, with the names of what the new client needs, and so is
  * a path setting with the shape of a key, passphrase or token (the test that withholds it from every message), unnamed.
  *
@@ -208,10 +208,6 @@ export function addClientSettings(facts: AddClientFacts): AddClientSettings {
         'there is no SAIHM identity on this computer yet. Join in one client first (say "Add SAIHM"), then add the ' +
         'others: they use the same key, with no second join.',
     };
-  if (v('SAIHM_PAYMENT_METHOD').toLowerCase() === 'stablecoin' && v('SAIHM_TIER')) {
-    out.SAIHM_TIER = v('SAIHM_TIER');
-    out.SAIHM_PAYMENT_METHOD = v('SAIHM_PAYMENT_METHOD');
-  }
   return optOuts();
 }
 

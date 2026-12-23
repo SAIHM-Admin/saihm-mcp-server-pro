@@ -62,7 +62,7 @@ interface FreeMockOpts {
   /** return this NON-401 HTTP status on every claim (e.g. 404 flow-not-found) — must be TERMINAL. */
   claimHttpError?: number;
   /** malform the challenge response: 'no_nonce' (empty body) or 'bad_hex' (non-hex nonce). */
-  challengeMode?: 'no_nonce' | 'bad_hex';
+  challengeMode?: 'no_nonce' | 'bad_hex' | { nonce: string };
   /** the `interval` (seconds) the bridge advertises in the start response (default 5). */
   advertisedInterval?: number;
   /** `expiresIn` the bridge advertises on /start, before the client's [60s,1800s] clamp. */
@@ -158,6 +158,7 @@ async function withFreeMock(
       challenges += 1;
       if (opts.challengeMode === 'no_nonce') return send(200, {});
       if (opts.challengeMode === 'bad_hex') return send(200, { nonce: 'zzzz' });
+      if (opts.challengeMode) return send(200, opts.challengeMode);
       const nonce = randomBytes(32).toString('hex');
       issuedNonces.add(nonce);
       return send(200, { nonce });
@@ -759,6 +760,24 @@ describe('FF17: a non-hex challenge nonce is a typed onboard_bad_nonce (fails be
       { challengeMode: 'bad_hex' },
     );
   });
+});
+
+describe('FF18: a challenge nonce of any length but 32 bytes is refused, and nothing is signed for it', () => {
+  for (const bytes of [0.5, 16, 31, 33, 64, 1184]) {
+    it(`${bytes} bytes: a free join and a sign-in both stop`, async () => {
+      await withFreeMock(
+        async (m) => {
+          const c = new SaihmProClient(m.base + '/mcp', undefined, masterOf(28), { tier: 'FREE' });
+          const refused = (e: unknown): boolean => e instanceof SaihmEndpointError && e.code === 'onboard_bad_nonce';
+          await assert.rejects(() => c.acquireFreeEntitlement({ pollIntervalMs: 5, onPrompt: () => {} }), refused);
+          await assert.rejects(() => c.recall(), refused);
+          assert.equal(m.claimBodies().length, 0, 'never polled claim');
+          assert.equal(m.onboardBodies().length, 0, 'never sent a signature to sign in');
+        },
+        { challengeMode: { nonce: 'ab'.repeat(bytes * 2).slice(0, bytes * 2) } },
+      );
+    });
+  }
 });
 
 describe('FF10: the bridge-advertised expiry is CLAMPED to [60s, 1800s] before it becomes a deadline', () => {

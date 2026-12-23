@@ -476,7 +476,7 @@ const RENDER_SITES_PIN: Record<string, number> = {
   // `safePathField`), a Codex CLI file that is there already (`stderr`, its path so fenced, and Codex CLI's command and
   // table with each line through `safePathField` and shown only when that leaves it exactly as it is, or else the
   // settings by NAME), and a JSON file it cannot keep (`stderr`, fixed text and the client's title).
-  'server.ts': 74, // +1 0.16.0: --create refuses a FILE that exists before any key is made
+  'server.ts': 75, // +1 0.17.0: the list of first lines (`ok` in `saihm_recall`), ids, numbers and cursor fenced in label position;// +1 0.16.0: --create refuses a FILE that exists before any key is made
 };
 // Values rendered WITHOUT a fence, each with the reason it cannot carry the grammar. The bar for an
 // entry is a sentence explaining why a delimiter, a label or a newline cannot reach it - no count is
@@ -518,11 +518,19 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
     'labelSafe(safeField) in label position, shown only when the fence left it whole. The `+` appends the timing ' +
     'marker: fixed text and the MALFORMED constant, chosen by a boolean. Reported only because the predicate does not ' +
     'follow an array built above the join',
-  "server.ts:[...lines, ...sharedLines].join('\\n') + (timingMalformed ? '":
+  "server.ts:[...lines, ...noteLines, ...sharedLines].join('\\n') + (timin":
     'the full recall (0.13.0 appended the timing marker): own-memory lines fenced as `ownMemoryText(c.plaintext)` above records, ' +
     'pointer lines prefixed `  ! ` with every endpoint value labelSafe-d or a closed-set checker, and a banner of ' +
-    'counts and fixed text (the kept end is one of two fixed phrases). The `+` adds fixed text and the MALFORMED ' +
-    'constant, chosen by a boolean. Reported only because the predicate does not follow arrays built above the join',
+    'counts and fixed text (the kept end is one of two fixed phrases). 0.17.0 added, between them, one of two fixed ' +
+    'sentences and rows of the list of first lines, as `firstLinesText` below records. The `+` adds fixed text and the ' +
+    'MALFORMED constant, chosen by a boolean. Reported only because the predicate does not follow arrays built above the join',
+  "server.ts:firstLinesText.join('\\n') + (timingMalformed ? '\\n timing=' ":
+    'the list of first lines (0.17.0). Its banner and its note interpolate counts of this client and, in label position, ' +
+    'the number of shares the endpoint stated; every row holds an id and a number, labelSafe(safeScalar), and either fixed ' +
+    'text behind `  ! ` or the first line of a memory of this identity, opened and authenticated here: the PAYLOAD, at most ' +
+    '120 characters, cut at every line terminator a host may honor (`memoryFirstLine`), so it cannot start a line; the ' +
+    "cursor is shown as a share listing page's is, and pointer lines as the full recall's are. The `+` appends the timing " +
+    'marker. Reported only because the predicate does not follow an array built above the join',
   "server.ts:`RECALL 1 memories\\n [${labelSafe(safeScalar(own.cellId))}] ":
     'the own-cell read by id (0.13.0) with the timing marker appended: cellId and seq labelSafe(safeScalar), the ' +
     'plaintext the PAYLOAD as `ownMemoryText(own.plaintext)` records, and the `+` adding fixed text and the MALFORMED constant ' +
@@ -611,7 +619,7 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
     'if a fourth occurrence appeared unfenced. Reported only because the predicate cannot see ' +
     'through a call boundary to the fence on the other side',
 };
-const SAFESCALAR_SITES_PIN = 44; // +1 (0.16.0): the --create record-write failure that keeps the key and mark, the Node error code;// +1 (0.16.0): `identity-record --create`'s refusal of a FILE it could not create, the Node error code; +1 (0.16.0): `saihm_status`'s Enterprise plan period end, an ISO time this client wrote; +1 (0.16.0): a join's answer naming the plan found on the key, from the closed set; +1 (0.16.0): `saihm_status`'s old-recall-copy, words from a closed set; +1 (0.15.0): `saihm_status`'s local plan name, from a closed set; +1 (0.14.3): `identity-record`'s file error, the Node error code; +1 (warm start): a listed snapshot's `created=` time; +1 (0.13.0 review): the version listing tests whether the next page's `after` renders EXACTLY, and says so instead when it would not; +1: `saihm_status`'s local seq-state degradation token; +2: `saihm_remember`'s two local share re-issue counts; +1: `export-identity`'s tier in its summary; +1: `saihm_join`'s paid-plan answer; +2: the plan name meant, in the join's tier answer and in `export-identity`'s refusal of a tier slip; +2 (0.13.0): the own-cell read by id, its cellId and seq in label position as on every own-memory line; +3 (0.13.0): the version listing, each entry's cellId and seq and the next page's `after`, all endpoint claims
+const SAFESCALAR_SITES_PIN = 50; // +5 (0.17.0): the list of first lines - a row's id and number, those of a memory not loaded here, and how many memories are shared with this identity;// +1 (0.17.0): `saihm_status`'s longest memory, this client's own number;// +1 (0.16.0): the --create record-write failure that keeps the key and mark, the Node error code;// +1 (0.16.0): `identity-record --create`'s refusal of a FILE it could not create, the Node error code; +1 (0.16.0): `saihm_status`'s Enterprise plan period end, an ISO time this client wrote; +1 (0.16.0): a join's answer naming the plan found on the key, from the closed set; +1 (0.16.0): `saihm_status`'s old-recall-copy, words from a closed set; +1 (0.15.0): `saihm_status`'s local plan name, from a closed set; +1 (0.14.3): `identity-record`'s file error, the Node error code; +1 (warm start): a listed snapshot's `created=` time; +1 (0.13.0 review): the version listing tests whether the next page's `after` renders EXACTLY, and says so instead when it would not; +1: `saihm_status`'s local seq-state degradation token; +2: `saihm_remember`'s two local share re-issue counts; +1: `export-identity`'s tier in its summary; +1: `saihm_join`'s paid-plan answer; +2: the plan name meant, in the join's tier answer and in `export-identity`'s refusal of a tier slip; +2 (0.13.0): the own-cell read by id, its cellId and seq in label position as on every own-memory line; +3 (0.13.0): the version listing, each entry's cellId and seq and the next page's `after`, all endpoint claims
 const RENDER_HELPER_EXPORTS: string[] = [
   'ABBREV_CHARS', 'BLANK_SYMBOLS', 'MALFORMED', 'MAX_ERROR_MESSAGE_CHARS',
   'MAX_JOIN_FIELD_CHARS', 'MAX_PATH_FIELD_CHARS', 'MAX_PATH_MESSAGE_CHARS', 'MAX_SCALAR_CHARS',
@@ -1091,7 +1099,7 @@ test("failText: a recall's failed copy check shows its opening, then the cause a
   // certificate checks" and the NODE_EXTRA_CA_CERTS remedy. The opening is fenced apart now, and the cause gets the
   // budget it has alone - no more, so an endpoint gains nothing.
   const OPENING =
-    "Recall stopped: this device's copy of your memories could not be checked for changes made elsewhere, so it was " +
+    'Recall stopped: the copy of your memories kept here could not be checked for changes made elsewhere, so it was ' +
     'not used. Nothing was lost.';
   const shown = (e: unknown): string => failText(e).replace(/^SAIHM error \[[^\]]*\] \(status -?\d+\): /, '');
   const hosted = 'https://saihm.net/mcp';
@@ -1150,8 +1158,8 @@ test('failText: a write refused as stale says what happened and what to do, whol
   // A refusal as stale read "409 Conflict (BLIND_STALE_SEQ)" with no way forward. Its remedy now opens the message and
   // is fenced apart from the cause, so the longest reason phrase an endpoint may send cannot cut it.
   const CHANGED =
-    'This memory has changed since this device last read or saved it, so your edit was not saved. Recall it to see ' +
-    'the newer version, then make your edit again.';
+    'This memory has changed since this device last read or saved it, so your edit was not saved. Read it by its cellId, ' +
+    'then make your edit again, with baseSeq set to the seq you read.';
   const ERASED =
     'This memory was erased, so your edit was not saved. Ask the user before saving this text again as a new memory ' +
     'without a cellId.';
@@ -1420,6 +1428,9 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
       // what keeps a nested object from passing here and failing where the result is serialised.
       MAX_SERVER_TIMING_CHARS: 4096,
       MAX_FEATURES_DEPTH: 16,
+      // The longest text one memory holds on the hosted service, in bytes (0.17.0). Not a render budget: it bounds what is
+      // sent, and `tests/memory_size.test.ts` measures the requests it leads to against the service's own limit.
+      MAX_MEMORY_TEXT_BYTES: 518000,
       MAX_FEATURES_CHARS: 16384,
       // Minimum age before an orphaned identity temp is swept. Not a render budget: it is the
       // margin that keeps the sweep from deleting a CONCURRENT mint that is between its write and
@@ -1461,8 +1472,13 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
       // 0.14.2, the version check of a recall with the copy on: the most listing pages it reads; a longer listing fails
       // the recall. A bound on requests, not a render budget.
       MAX_COPY_LISTING_PAGES: 1024,
-      // ...and how many times such a recall runs when a write on this computer overtakes it, before it fails plainly.
-      COPY_RECALL_ATTEMPTS: 3,
+      // 0.17.0: how long a search waits for another session on this device that is loading what both lack, and how often it
+      // looks. Bounds on a wait, not render budgets.
+      LOAD_WAIT_MS: 35000,
+      LOAD_POLL_MS: 100,
+      // 0.17.0: the most sealed text a copy kept in memory alone holds, and how many lists of first lines keep their order.
+      SESSION_COPY_MAX_CHARS: 67108864,
+      WALKS_KEPT: 8,
       // Warm start: the most an answer other than a part or the listing may hold, the most a listing may hold, the room
       // a part read leaves for a refusal's body, and how many times a part or a commit is sent before its refusal is the
       // answer.
@@ -1487,6 +1503,16 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
       SHARES_PASS_DEADLINE_MS: 600000,
       // And how long a status's word that the paged listing is not offered is kept.
       SHARES_PAGED_ABSENT_MS: 600000,
+      // 0.17.0, the list of first lines: the most characters of a memory's first line, the most rows and bytes of one page,
+      // set under the smallest cut measured in a host, and how many memories this device has not loaded come before the
+      // lines of those it has. Not fence budgets: a row's id and number are fenced as on every own-memory line.
+      FIRST_LINE_MAX_CHARS: 120,
+      FIRST_LINES_PAGE_MAX: 50,
+      FIRST_LINES_PAGE_BYTES: 8000,
+      NOT_LOADED_FIRST: 10,
+      // ...and the longest id it shows of a memory this device does not hold: the endpoint words that id, and a longer one
+      // is counted instead.
+      FIRST_LINES_ID_MAX_CHARS: 128,
     },
     // The erasure feed's two declared numbers. `MAX_FEED_LINE_BYTES` bounds what ONE line may
     // carry, and it is enforced by REFUSAL rather than truncation - a truncated NDJSON line is not a
@@ -1584,8 +1610,13 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
       SNAPSHOT_RENDER_LIMIT: 16,
       // 0.14.0: a share listing page's pointer lines rendered as text; the page stays whole in structuredContent.
       SHARES_RENDER_LIMIT: 16,
+      // 0.17.0: the most shares the list of first lines names; where there are more it says how many and how to list them.
+      LIST_SHARES_MAX: 8,
       // 0.14.1: the longest a memory tool waits on a join that is waiting for approval.
       JOIN_SETTLE_MAX_MS: 15_000,
+      // 0.17.0: the longest answer, in bytes of JSON, that counts as shown to the agent. Not a render budget: nothing is
+      // cut to it. `tests/server_edit_shown.test.ts` measures it at the edge.
+      SHOWN_ANSWER_MAX_BYTES: 12_000,
     },
   };
   // The module set is DERIVED from `src/`, not listed here, and that is this test's THIRD correction
@@ -2380,13 +2411,20 @@ test('EVERY safeField call site carries a PINNED budget - the defect class, mech
   // that is what lets this sweep see which fence a value class actually gets.
   const SITES: Record<string, Record<string, number>> = {
     'server.ts': {
-      // an announcement cellId, on the default recall and on a page of the share listing (0.14.0)
-      'safeField:MAX_ANNOUNCEMENT_FIELD_CHARS': 2,
+      // an announcement cellId, in the one pointer line (0.17.0) that the default recall, a page of the share listing
+      // (0.14.0) and the list of first lines share
+      'safeField:MAX_ANNOUNCEMENT_FIELD_CHARS': 1,
       // 0.14.0: a share listing page's cursor on the NEXT line, compared and then rendered: shown only when the fence
       // leaves it whole, at the longest cursor the tool carries (a longer one fails the page before it gets here).
-      'safeField:MAX_TOOL_SHARES_CURSOR_CHARS': 2,
-      'safeField:MAX_JOIN_FIELD_CHARS': 4, // the device-flow verificationUri, twice; +1 (0.15.0): saihm_status's plan note
+      // FOUR since 0.17.0: the list of first lines shows its cursor the same way.
+      'safeField:MAX_TOOL_SHARES_CURSOR_CHARS': 4,
+      // the device-flow verificationUri, twice; +1 (0.15.0): saihm_status's plan note; +1 (0.17.0): the upgrade command a
+      // refused free join prints, whose key is this client's own agent ID.
+      'safeField:MAX_JOIN_FIELD_CHARS': 5,
       'safeField:MAX_URL_FIELD_CHARS': 2, // the hosted checkout URL, twice
+      // 0.17.0: the destruction record's id in saihm_forget's text, whole: it is compared for equality, and the client
+      // admits it only in the agreed shape (at most this many characters of A-Z a-z 0-9 . _ : -), which this fence keeps.
+      'safeField:MAX_STRUCTURED_SCALAR_CHARS': 1,
       // "Also written to", "Back up <keyPath>", and the two join-result keyPaths
       // FIVE since `join` stopped telling a file-key caller to keep an env var: it now names the
       // key file through the same `identityKeyFile()` resolution `free-join` uses.
@@ -2409,11 +2447,12 @@ test('EVERY safeField call site carries a PINNED budget - the defect class, mech
       'safePathField:MAX_PATH_FIELD_CHARS': 16, // -1 (0.16.0): the printed codex mcp add command is gone (the table is the one route)
       // TWO erasure residuals, not one. The first embeds the local cache path; the second embeds the
       // erasure-feed path, and it is a SEPARATE rendered line because the two say different things to
-      // the operator - plaintext may remain HERE, versus the erasure happened and nothing downstream
+      // the operator - plaintext may remain HERE, versus nothing downstream
       // was told. Both take the MESSAGE budget rather than the field budget for the same measured
       // reason: the surrounding sentence is long enough that the narrow budget cuts the filename off
       // the end, naming a file the operator cannot then find.
-      'safePathField:MAX_PATH_MESSAGE_CHARS': 2,
+      // THREE (0.17.0): what saihm_recall says when the copy could not be saved, the same sentence family as the first.
+      'safePathField:MAX_PATH_MESSAGE_CHARS': 3,
     },
     // {} - this module calls no fence, deliberately. It is a LEAF: it throws `ErasureFeedError` and
     // its caller renders, the same shape `client.ts` uses for `SaihmConfigError`. Declared rather
@@ -2552,6 +2591,8 @@ test('EVERY safeField call site carries a PINNED budget - the defect class, mech
       // back exactly as `after`, so the line shows it only where the fence left it whole, and points at the structured
       // `next` otherwise: the round trip is kept by refusing to render, never by a wider fence.
       MAX_TOOL_SHARES_CURSOR_CHARS: 'prose',
+      // 0.17.0: the destruction record's id, ENDPOINT-chosen, so on the ASCII fence; its agreed shape is inside that fence.
+      MAX_STRUCTURED_SCALAR_CHARS: 'prose',
       MAX_URL_MESSAGE_CHARS: 'roundtrip', // the operator's own SAIHM_ENDPOINT_URL, handed back
       MAX_ERROR_CODE_CHARS: 'prose',
       MAX_ERROR_MESSAGE_CHARS: 'prose',
@@ -2627,6 +2668,9 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // unencrypted under the old default name. Its failure never reaches the renderer: it is caught at the site, and what
     // the status says of it is a word from a closed set (`removed`, `not-removed`), never an error or a path.
     'client.ts:removeLegacyRecallCopy': 1,
+    // ONE (0.17.0), a folder, not a write to the cache: `loadingAlone` makes the copy's folder before it takes its turn to
+    // load. It is attempted inside its own try/catch and a failure is passed over, so nothing of it is rendered.
+    'client.ts:loadingAlone': 1,
     // ONE (0.16.0), an UNLINK: `sweepCopyTemps` removes the temporary files a killed save left beside the copy, as
     // `sweepStaleIdentityTemps` does for the key. Each entry is attempted inside its own try/catch and a failure is
     // counted, never thrown, so no path-bearing error leaves it.
@@ -2665,6 +2709,9 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // recreated on a reused inode with the same size and time is still read again. Counted because the census counts
     // every open whatever its flags; keyed by its binding, which names what it does.
     'client.ts:firstLineReader': 1,
+    // ONE MORE OPEN THAT WRITES NOTHING (0.17.0): `stampOf` opens the copy READ-ONLY for its identity, size, time and last
+    // bytes, which tell a file another session put there from the one last read or written here.
+    'client.ts:stampReader': 1,
     // THREE, and not one of them touches the seq/cell cache. They write the GDPR Art.17 erasure
     // feed - `<root>/tenants/<agentIdHash>/erasures.ndjson` - which is append-only, never read back
     // by this package, and never rewritten, truncated or rotated in place. `ensureTenantDir` creates
@@ -2689,6 +2736,8 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // 0.13.0, the batch append (`appendFeedLines`) that writes an answer's lines: the same tenant directory re-created
     // first (mkdirSync), and its own open, bound as `out` so that it does not sum under `fd` above. Event-feed lines,
     // never the seq/cell cache.
+    // `openSync(path, 'r')` - reads the feed's last byte before an append; every failure is caught there and says no.
+    'erasure-feed.ts:tailReader': 1,
     'erasure-feed.ts:appendFeedLines': 1,
     'erasure-feed.ts:out': 1,
     // 0.13.0, the own-cell event writer, none touching the seq/cell cache: the tenant directory before it takes the
@@ -2755,7 +2804,7 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
   //
   // These are the routes from a tool handler into a `persist()` whose failure REACHES the renderer,
   // naming a caller-chosen env path -- SAIHM_SEQ_STATE_PATH or SAIHM_RECALL_CACHE_PATH -- in a
-  // message Node wrote. `upsert` and `remove` also reach `persist()`, but their failures are
+  // message Node wrote. `upsert`, `remove` and, since 0.17.0, `save` also reach `persist()`, but their failures are
   // swallowed locally and never arrive at `failText`, so they are correctly outside this set. The
   // earlier wording called these "every route into a persist()", which was the wrong sentence for
   // the right set.
@@ -2766,8 +2815,6 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
   // This sweep is what found that; no behavioural test in the suite did.
   const CALLS = [
     'this.seq.observe',
-    'this.recallCache.merge',
-    'this.recallCache.replaceAll',
     'this.flushPending',
   ];
   // DERIVED, not remembered. The file set around this sweep is derived and the ROUTE set was a
@@ -2775,7 +2822,7 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
   // `RecallCache` that calls `this.persist()`, then calling it UNWRAPPED, left the suite green and
   // `total` still 4. So every method that reaches `persist()` is enumerated from source and must be
   // classified as swept or deliberately excluded; a sixth one fails here until someone decides.
-  const EXCLUDED = ['upsert', 'remove']; // failures swallowed locally, never reach failText
+  const EXCLUDED = ['upsert', 'remove', 'save']; // failures swallowed locally, never reach failText
   // DERIVED FROM THE AST, because deriving it from a regex derived the wrong thing. The pattern was
   // `\n  name(` at two-space indent, so `async prune()` -- and equally `private`, `static`, `get`,
   // or one space before the paren -- was not a method as far as this sweep was concerned. Measured:
@@ -3210,9 +3257,9 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
   }
   assert.deepEqual(
     perFile,
-    // FIVE. The batch's own flush is the fifth: `withBatch` writes the deferred marks at the end of a
+    // THREE. The batch's own flush is one: `withBatch` writes the deferred marks at the end of a
     // batched scope, which is a persist-reaching call on a path a recall reaches, so it is wrapped
-    // and counted like the four before it.
+    // and counted like the others. The copy has none since 0.17.0: a search answers although its copy cannot be saved.
     // `erasure-feed.ts: 0` - it reaches no `persist()`. It writes a DIFFERENT artifact through its
     // own `node:fs` calls, censused in `FS_WRITES` above; there is nothing here for a wrapper to
     // contain. Declared so that a cache-reaching call added to it cannot arrive unnoticed.
@@ -3220,21 +3267,20 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // `persist()`.
     // `record-file.ts: 0` - it reads one file and reaches no `persist()`. `session-token-file.ts: 0` - it writes its own
     // file (censused in `FS_WRITES`) and reaches no `persist()`.
-    { 'add-client.ts': 0, 'change-feed.ts': 0, 'client.ts': 5, 'erasure-feed.ts': 0, 'feed-state-file.ts': 0, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'plan-file.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 0, 'session-token-file.ts': 0, 'share-events.ts': 0, 'share-states-file.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 0 },
+    { 'add-client.ts': 0, 'change-feed.ts': 0, 'client.ts': 3, 'erasure-feed.ts': 0, 'feed-state-file.ts': 0, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'plan-file.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 0, 'session-token-file.ts': 0, 'share-events.ts': 0, 'share-states-file.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 0 },
     'a persist-reaching call site was added, removed, or moved between modules',
   );
-  assert.equal(total, 5, 'the number of persist-reaching call sites changed');
+  assert.equal(total, 3, 'the number of persist-reaching call sites changed');
   // POSITIVE CONTROL on the exclusion check above. If `EXCLUDED` names methods that are never
   // called, the swallow assertion runs zero times and reports a clean pass on nothing - the
   // vacuous-guard failure this file records at four other sites. A zero here means either the
   // exclusion is dead and should be deleted, or the call-site resolution is broken; both need a
   // person, so neither may pass in silence. PINNED like `total`, so a new excluded call site has to
   // be looked at rather than absorbed.
-  // FIVE (0.14.2), up from three: `keepInCopy` puts the version a single read of an own cell just authenticated into
-  // the copy (its `upsert`) and, when the copy cannot be written, drops the entry instead (its `remove`), swallowing
-  // both as `remember` does, so a read or a share never fails because of the copy. SIX: `dropGoneFromCopy` takes a
-  // memory a read found gone out of the copy (its `remove`), swallowed the same way: a read, a share or a refused
-  // write never fails, nor changes its answer, because the copy could not be written.
+  // SIX, each swallowed because a save, a read, a search, a share, a list or an erasure that has happened never fails, nor
+  // changes its answer, because the copy could not be written: `remember` and `keepInCopy` put a version into the copy
+  // (their `upsert`), `dropGoneFromCopy`, `settledList` (0.17.0) and `forget` take a memory out of it (their `remove`),
+  // and a search saves what it read (`save`, 0.17.0). The answer after it says so, in a sentence of this client's own.
   assert.equal(
     excluded,
     6,
@@ -3849,7 +3895,8 @@ test('EVERY structured field on EVERY tool is DECLARED — the map in `render_fe
       error:
         "CLIENT-COMPUTED from the caught error, in `fail()` for every tool that calls it: {code, status} with the " +
         "code resolved once with the 'SAIHM error [code]' text's (failCode: fenced, at most 64 characters), or " +
-        "{code:'unknown', status:0} for anything that is not a SaihmEndpointError",
+        "{code:'no_identity', status:0} where this machine has no SAIHM identity (0.17.0), and {code:'unknown', status:0} " +
+        'for anything else that is not a SaihmEndpointError',
     },
     saihm_recall: {
       count: 'client-computed from the opened cells',
@@ -3862,10 +3909,23 @@ test('EVERY structured field on EVERY tool is DECLARED — the map in `render_fe
       cells: 'BOUNDED IN THE CLIENT: at most 4,096 entries, cell ids of at most 4,096 characters, digit strings or null, 64-hex commitments; a page with anything else is refused whole',
       next:
         'BOUNDED IN THE CLIENT: null, or a cell id of at most 4,096 characters; on a share listing page, null or a cursor ' +
-        'of at most 4,096 characters of [A-Za-z0-9._-]',
+        'of at most 4,096 characters of [A-Za-z0-9._-]; on the list of first lines, null or `lines:` and a cell id',
       // 0.14.0, a share listing page (`sharesOnly`) only.
       sharedSkipped: 'CLIENT-COMPUTED: the rows of the page this client left out for a field over 64 characters',
-      total: 'BOUNDED IN THE CLIENT: a whole number the endpoint stated, from 0 to 2^53 - 1, or absent',
+      total:
+        'BOUNDED IN THE CLIENT: a whole number the endpoint stated, from 0 to 2^53 - 1, or absent; on the list of first ' +
+        "lines, this client's count of the memories listed",
+      // 0.17.0, the list of first lines (a call with no input), and what a search says of its own.
+      mode: 'CLIENT-COMPUTED: the fixed word `first-lines` on that list, absent on every other branch',
+      note:
+        "CLIENT-COMPUTED: this client's own sentences, closed but for its counts and the number of shares the endpoint " +
+        'stated (a safe scalar)',
+      firstLines:
+        'BOUNDED IN THE CLIENT: at most 50 rows and about 8,000 bytes: listed ids and numbers, and the first line, at most ' +
+        "120 characters, of this device's own authenticated copy; on a search, such a row for each SAIHM-PROFILE it opened " +
+        'that the list before it could name by its id alone',
+      notLoaded: 'CLIENT-COMPUTED: how many listed memories this device does not hold in their current version',
+      searched: 'CLIENT-COMPUTED: how many memories a query was matched against, on a search only',
       asOf: 'BOUNDED IN THE CLIENT: a zoned ISO-8601 time re-serialised by this client, or absent',
       servedBy: 'BOUNDED IN THE CLIENT: 1 to 64 of [A-Za-z0-9._:-], the marker, or absent',
       sharedKept: 'CLIENT-COMPUTED: a closed set, from the cut and a closed-set order the answer declared, or absent',
@@ -3879,6 +3939,8 @@ test('EVERY structured field on EVERY tool is DECLARED — the map in `render_fe
         'BOUNDED IN THE CLIENT: null, or a listed snapshot whose parts all opened: a 64-hex id, a re-serialised time, a ' +
         'positive whole number of bytes and a position of 1 to 64 printable characters',
       snapshots: 'BOUNDED IN THE CLIENT: the listing within 1 MiB, each entry as `snapshot`, refused whole on one it cannot read',
+      // 0.17.0: a copy of the memories on this device that could not be saved, once until a save succeeds.
+      localCopyWarning: 'CLIENT-ORIGIN: as on saihm_forget, or absent',
       error: 'CLIENT-COMPUTED from the caught error: as on saihm_remember',
     },
     saihm_status: {
@@ -3902,6 +3964,8 @@ test('EVERY structured field on EVERY tool is DECLARED — the map in `render_fe
       // LOCAL too (0.16.0): what this start did with a recall copy an older version wrote unencrypted, as words from a
       // closed set (`removed`, `not-removed`, `resealed`, `not-resealed`, comma-joined in a fixed order), or null.
       oldRecallCopy: 'CLIENT-ORIGIN: closed-set words for what this start did with an old unencrypted copy',
+      // LOCAL too (0.17.0): this client's own constant for the hosted service, or null for any other endpoint.
+      maxMemoryBytes: "CLIENT-ORIGIN: this client's constant for the hosted service, or null",
       // From the sign-in's own token (0.16.0), present only on a company Enterprise plan: its period end as an ISO time
       // this client re-serialised from the claim (or null), and nothing else of the claim, never the slot id.
       enterprise: "BOUNDED IN THE CLIENT: the token's pool claim reduced to an ISO period end or null",
@@ -3923,6 +3987,10 @@ test('EVERY structured field on EVERY tool is DECLARED — the map in `render_fe
       at: 'BOUNDED IN THE CLIENT: a zoned ISO-8601 time re-serialised by this client (at most 27 characters), or null',
       destructionAnchor:
         "BOUNDED IN THE CLIENT: THE ENDPOINT'S anchor, 1 to 256 of [A-Za-z0-9._:-], only beside complete:true - the anchor the erasure line carries - or absent",
+      // 0.17.0: the text's local-copy warning as a field. The client deletes an endpoint's field of the name it is read from.
+      localCopyWarning: "CLIENT-ORIGIN: this client's own sentence naming its copy's path (safePathField, MAX_PATH_MESSAGE_CHARS), or absent",
+      feedWarning: "CLIENT-ORIGIN: this client's own sentence on its erasure feed (safePathField, MAX_PATH_MESSAGE_CHARS), or absent",
+      outcome: "CLIENT-ORIGIN: one of four fixed texts, the words the answer opens with, chosen by `complete` and `reason` once resolved",
       deleted: 'CLIENT-COMPUTED: true once the endpoint answered a warm-start delete with 204',
       timing: 'BOUNDED IN THE CLIENT: as on saihm_remember',
       error: 'CLIENT-COMPUTED from the caught error: as on saihm_remember',
@@ -4367,16 +4435,13 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
       // NINETEEN: where creating the key fails, `displayableKeyPath(keyPath) === null` decides whether Node's
       // path-bearing error is relayed or replaced by its code - an argument to a predicate again.
       keyPath: 19,
-      // EIGHT OCCURRENCES, not eight lines: the delete/rewrite carries three on one line (the
-      // condition, the property write and the value read). A count of occurrences described as a
-      // list of lines reads as an off-by-two to anyone who checks it. The eighth is the recall cache
-      // lock residual in `forget`, built from the same `where` as the purge residual and rendered the same way.
-      localCacheResidual: 8,
-      // SEVEN, the same count and the same shape as its sibling above, which is the point: the field
+      // FIVE (0.17.0; eight before, when `forget` kept the sentence in a variable of this name): the declarations on an
+      // erasure's result and on the other answers that can carry it, the `delete out.localCacheResidual` that strips any
+      // endpoint-supplied value of this name before ours is set, the guarded assignment, and what `copyNotice` returns.
+      localCacheResidual: 5,
+      // SEVEN, with the guards of its sibling above, because it gets the same hostile-endpoint treatment: the field
       // declaration, the `delete out.feedResidual` that strips any endpoint-supplied value of this
-      // name before ours is set, and the guarded assignment. It tracks `localCacheResidual` exactly
-      // because it gets exactly the same hostile-endpoint treatment; if the two ever diverge, one of
-      // them has lost a guard, and that divergence is what this pair of numbers is for.
+      // name before ours is set, and the guarded assignment. A number here that falls has lost a guard.
       // EIGHT since 0.13.0: one more than its sibling, and the one that is not a guard: `forget` tests that the own
       // erasure line was written (`feedResidual === undefined`) before it tells the change-feed writer that this
       // process recorded the erasure itself. A comparison; it renders nothing.
@@ -4449,7 +4514,7 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
       saihmHomeSetting: 3,
       // ONE (0.13.0): export-identity names SAIHM_HOME to the relative-directory test - a NAME, never its value.
       SAIHM_HOME: 1,
-      localCacheResidual: 1, // truthiness selecting whether the residual line renders at all
+      localCacheResidual: 2, // TWO (0.17.0), in `copyWarning`: the test for a sentence at all, and the fenced sentence itself
       feedResidual: 1, // the same, for the second residual line
       savedTo: 2, // parameter declaration, and the truthiness guarding its (fenced) render
       // TWO calls to `identityKeyFile()`, the key-file resolver this release's own fix routes the
@@ -4573,6 +4638,7 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
   // client.ts: 8 (0.13.0) - a status answer's `features` is walked whole to bound its DEPTH before it may pass to
   // structured output. The walk reads no value into anything: it pushes children and compares a counter, and the object
   // then passes unread or becomes null. Nothing it reads reaches a renderer.
+  // client.ts: 6 (0.17.0) - the recall copy is applied to memory by memory, so two reads of its ids are gone.
   // client.ts: 7 (0.14.2) - one fewer: the recall copy no longer sends every id it holds (`keys()` of its own map). It
   // sends the cells whose listed version it holds, found by iterating its own map with each value named.
   // record-file.ts: 1 (0.14.3) - the record file reader counts a parsed document's own keys to refuse one with a field
@@ -4589,7 +4655,7 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
   // whole lines through the path fence in server.ts, and only when that fence leaves each exactly as it is.
   // server.ts: 1 (0.16.0) - `add-client` names the settings it wrote by their NAMES (the keys of the map it built from a
   // closed list of SAIHM_* names), never a value.
-  const ANON: Record<string, number> = { 'add-client.ts': 2, 'server.ts': 1, 'change-feed.ts': 1, 'client.ts': 7, 'plan-file.ts': 1, 'record-file.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 4, 'tool-input.ts': 1 };
+  const ANON: Record<string, number> = { 'add-client.ts': 2, 'server.ts': 1, 'change-feed.ts': 1, 'client.ts': 6, 'plan-file.ts': 1, 'record-file.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 4, 'tool-input.ts': 1 };
   // ...and resolved to the BINDING, not the spelling at the call site. Matching the call site's
   // text closed `const { entries } = Object;` and left `const { entries: pairs } = Object;` open -
   // measured green, which is this round's whole lesson landing on the fix for this round's finding.
@@ -5700,7 +5766,15 @@ test('a fenced value is never rendered INSIDE a delimiter it could close', () =>
   // +2 (0.14.3), measured: with these two replaced by literal text in a scratch copy and nothing else changed, the sweep
   // examined 124 again. `identity-record`'s summary naming the file written (`safePathField`, a pure template) and its
   // refusal naming the Node error code (`safeScalar`, after a colon). Neither inside a delimiter.
-  const EXAMINED_SPANS_PIN = 145; // -1 (0.16.0): the printed codex mcp add command is gone;// +1 (0.16.0): the --create record-write failure's agent ID;// +5 (0.16.0): add-client's Codex CLI file that is there already, its path in a `+` chain, and the command and env line, one template each; its link to nothing, the path in a template; identity-record --create's FILE it could not create, the error code; +1 (0.16.0): identity-record --create's line for a key it could not mark, its path through safePathField; +2 (0.16.0): saihm_status's Enterprise plan period end, a template in a `+` chain; +2 (0.16.0): add-client's file and backup lines, one template each; +2 (0.16.0): a join's plan answer and identity-record --create's key line, one template each; +2 (0.16.0): saihm_status's old-recall-copy line, a template in a `+` chain; +5 (0.15.0): the fenced spans of saihm_status's local plan line and plan note
+  // -1 net (0.17.0), measured by listing the spans on both trees: saihm_forget's answer is now a list of lines, so its two
+  // residual lines are no longer in a `+` chain and are examined once each, by the template arm, where both arms examined
+  // them (-2); and its new line, the destruction record's id, is examined there too (+1). No value stopped being examined.
+  // +4 (0.17.0), measured by listing the spans before and after: the upgrade command a refused free join prints (+3: its
+  // template, the `+` chain it sits in, and the conditional that leaves it out where there is no key), and the join's
+  // answer on a plan paid in stablecoin (+1).
+  // +3 (0.17.0), measured by listing the spans in both trees: the line of saihm_recall that says a copy could not be saved,
+  // in its read by id, its list of first lines and its search, each after `! `, none inside a delimiter.
+  const EXAMINED_SPANS_PIN = 160; // +7 (0.17.0), listed in both trees: the list of first lines' row, id and number, its row not loaded here, the same two seen by both arms, its share count, its cursor and its joined lines, none inside a delimiter; minus one pointer line, seen by both arms, since three places now share one;// +2 (0.17.0), one new value seen by both arms: saihm_status's longest-memory line, a template in a `+` chain, inside no delimiter;// -1 (0.16.0): the printed codex mcp add command is gone;// +1 (0.16.0): the --create record-write failure's agent ID;// +5 (0.16.0): add-client's Codex CLI file that is there already, its path in a `+` chain, and the command and env line, one template each; its link to nothing, the path in a template; identity-record --create's FILE it could not create, the error code; +1 (0.16.0): identity-record --create's line for a key it could not mark, its path through safePathField; +2 (0.16.0): saihm_status's Enterprise plan period end, a template in a `+` chain; +2 (0.16.0): add-client's file and backup lines, one template each; +2 (0.16.0): a join's plan answer and identity-record --create's key line, one template each; +2 (0.16.0): saihm_status's old-recall-copy line, a template in a `+` chain; +5 (0.15.0): the fenced spans of saihm_status's local plan line and plan note
   let examinedSpans = 0;
   // The fence guarantees what a value cannot CONTAIN. It guarantees nothing about what a sentence
   // wraps it in, and those are different questions: `Using your existing memory key (<path>).`
@@ -5974,7 +6048,8 @@ test('EVERY fenced value rendered after a LABEL is wrapped in labelSafe', () => 
   // +4 (warm start): the snapshot id in the bracket slot of the put's and the restore's receipt lines (each beside
   // `bytes=`), and a listed snapshot's id and `created=` time. The delete's line carries no `label=` pair.
   // +2 (0.14.0): a share listing page's pointer `cell=` and its `after=` on the NEXT line.
-  const LABELLED_SLOTS = 37;
+  // +1 (0.17.0): `destructionAnchor=` in saihm_forget's text.
+  const LABELLED_SLOTS = 42; // +4 (0.17.0): two rows of the list of first lines, id and number each, and its cursor; minus one pointer line, now shared
   let checkedSlots = 0;
   const scan = (sf: ts.SourceFile, file: string, out: string[], requireApplied = true): void => {
     const staticText = (xs: ts.Expression[]): string =>

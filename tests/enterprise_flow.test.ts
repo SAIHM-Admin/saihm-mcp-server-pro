@@ -400,12 +400,12 @@ test('P20: on a marked key a refused free sign-in says only the slot route, nami
   assert.doesNotMatch(m, /free join|Free join/i);
 });
 
-test('P20: unmarked, the 0.15.0 hint gains the Enterprise route and names "Add SAIHM"; under SAIHM_SELF_JOIN=0 no activation phrase at all', async () => {
+test('P20: unmarked, the hint names "Add SAIHM", the renewal of a plan that ended (0.17.0) and the Enterprise route; under SAIHM_SELF_JOIN=0 no activation phrase at all', async () => {
   const on = await refusedFreeSignIn(false, true);
-  assert.match(on, /Free join waiting\? Open its link and enter its code, or say "Add SAIHM"\. Enterprise plan\? Ask its owner for a slot\. Stablecoin\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/);
+  assert.match(on, /Free join waiting\? Use its link and code, or say "Add SAIHM"\. Plan ended\? Run npx -y @saihm\/mcp-server-pro upgrade PRO [0-9a-f]{16}\. Enterprise plan\? Ask its owner\.$/);
   assert.doesNotMatch(on, /Join SAIHM/);
   const off = await refusedFreeSignIn(false, false);
-  assert.match(off, /Enterprise plan\? Ask its owner for a slot\./);
+  assert.match(off, /link and code\. Plan ended\? Run npx -y @saihm\/mcp-server-pro upgrade PRO [0-9a-f]{16}\. Enterprise plan\? Ask its owner\.$/);
   assert.doesNotMatch(off, /Add SAIHM|Join SAIHM|saihm_join/);
 });
 

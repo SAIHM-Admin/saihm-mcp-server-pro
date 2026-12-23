@@ -415,7 +415,7 @@ test('server.ts: handshake, tools/list, core tool wiring + fail() path', async (
     assert.ok(!rem.includes('abc123'), "the endpoint's echoed cellId must not reach the receipt");
     assert.match(
       (await callText(d, 5, 'saihm_forget', { id: 'abc123' })).text,
-      /FORGOTTEN \[abc123\] complete=true/,
+      /^ERASED \[abc123\] complete=true sharesPurged=0 epoch=\S+\n  destructionAnchor=anchor-1$/,
     );
     assert.match(
       (
@@ -427,7 +427,7 @@ test('server.ts: handshake, tools/list, core tool wiring + fail() path', async (
       /REVOKED cell=abc123 .*revoked=true/,
     );
     assert.match(
-      (await callText(d, 7, 'saihm_recall', {})).text,
+      (await callText(d, 7, 'saihm_recall', { loadAll: true })).text,
       /No memories stored\./,
     );
     const gp = await callText(d, 8, 'saihm_governance_propose', {
@@ -469,7 +469,7 @@ test('server.ts: recall(non-empty) + share over a REAL sealed envelope', async (
   const d = startServer(mock.base() + '/mcp');
   try {
     await handshake(d);
-    const rc = await callText(d, 3, 'saihm_recall', {});
+    const rc = await callText(d, 3, 'saihm_recall', { loadAll: true });
     assert.match(rc.text, /RECALL 1 memories/);
     assert.match(rc.text, /\[cellX\] seq=1 \| shared secret/);
     const sh = await callText(d, 4, 'saihm_share', {
@@ -496,14 +496,15 @@ test('every tool error carries structuredContent {error:{code,status}} beside th
     const gp = await callFull(d, 3, 'saihm_governance_propose', { scope: 'emission_param' });
     assert.equal(gp.isError, true);
     assert.match(gp.text, /^SAIHM error \[governance_unavailable\] \(status 403\)/);
-    assert.deepEqual(gp.structuredContent, { error: { code: 'governance_unavailable', status: 403 } });
+    assert.deepEqual(gp.structuredContent, { error: { code: 'governance_unavailable', status: 403, message: gp.text } });
     const gv = await callFull(d, 4, 'saihm_governance_vote', { proposalId: 'p1', approve: true });
-    assert.deepEqual(gv.structuredContent, { error: { code: 'governance_unavailable', status: 403 } });
+    assert.deepEqual(gv.structuredContent, { error: { code: 'governance_unavailable', status: 403, message: gv.text } });
     // A tool WITH an outputSchema (saihm_recall), on a plain client-thrown Error (no SaihmEndpointError at all):
     // the generic fallback, never an absent field — every tool error carries it, not only typed ones.
     const bad = await callFull(d, 5, 'saihm_recall', { sharerRecord: { mldsaPubKey: 'x', mlkemPubKey: 'y', mlkemPubKeySelfSig: 'z' } });
     assert.equal(bad.isError, true);
-    assert.deepEqual(bad.structuredContent, { error: { code: 'unknown', status: 0 } });
+    assert.deepEqual(bad.structuredContent, { error: { code: 'unknown', status: 0, message: bad.text } });
+    assert.ok(bad.text.length > 0, 'the message is the text, and there is one');
     // Declared on the published schema wherever one exists; deliberately absent where none does (a decision:
     // kept minimal rather than forcing the other four tools to also carry structuredContent on their success path).
     const list = await d.rpc(6, 'tools/list', {});
@@ -533,7 +534,7 @@ test('an endpoint error naming no code answers {code:"unknown"}, never the empty
       await handshake(d);
       const r = await callFull(d, 3, 'saihm_governance_propose', { scope: 'emission_param' });
       assert.equal(r.isError, true, label);
-      assert.deepEqual(r.structuredContent, { error: { code: 'unknown', status: 400 } }, label);
+      assert.deepEqual(r.structuredContent, { error: { code: 'unknown', status: 400, message: r.text } }, label);
     } finally {
       d.proc.kill();
       await new Promise<void>((r) => mock.server.close(() => r()));
@@ -635,7 +636,7 @@ test('every result, success and error, conforms to its tool\'s published outputS
       const r = (await dead.callTool({ name, arguments: args })) as { isError?: boolean; structuredContent?: unknown; content: { text: string }[] };
       assert.equal(r.isError, true, name);
       assert.match(r.content[0]?.text ?? '', /^SAIHM error \[network\] \(status 0\)/, name);
-      assert.deepEqual(r.structuredContent, { error: { code: 'network', status: 0 } }, name);
+      assert.deepEqual(r.structuredContent, { error: { code: 'network', status: 0, message: r.content[0]?.text } }, name);
     }
   } finally {
     await dead.close();
@@ -881,8 +882,8 @@ test("server.ts: `upgrade` delivers a fragment-bearing checkout URL whole, print
   }
 });
 
-test("server.ts: with SAIHM_PAYMENT_METHOD=stablecoin, `join` and `upgrade` say paying on the join page starts a new identity and the card link keeps this key", async () => {
-  const note = /Stablecoin is paid on https:\/\/saihm\.net\/join, and paying there\n {2}starts a new identity with its own key\. The memories on this key do not move to it\. To keep this\n {2}key and its memories, pay with the card link above\.\n/;
+test("server.ts: with SAIHM_PAYMENT_METHOD=stablecoin, `join` and `upgrade` say that plan cannot be used from here, name the address and say the card link keeps this key", async () => {
+  const note = /Your payment method is stablecoin, and this program cannot sign in on a plan paid that way: email\n {2}ops@saihm\.net\. To keep this key and its memories, pay with the card link above, then set SAIHM_TIER\n {2}to FREE where your AI client sets SAIHM_\*, and SAIHM finds the plan\./;
   const mock = startMock({ checkoutUrl: HOSTED_URL });
   await new Promise<void>((r) => mock.server.listen(0, "127.0.0.1", () => r()));
   const dirs: string[] = [];
@@ -976,14 +977,13 @@ test('server.ts: a forget whose local cache purge fails still reports the erasur
     writeFileSync(cacheDir, 'a regular file where the cache directory used to be\n');
     const f = await callText(d, 4, 'saihm_forget', { id: 'abc123' });
     assert.equal(f.isError, false, 'the erasure SUCCEEDED; a failed cache purge must not report it as failed');
-    assert.match(f.text, /^FORGOTTEN \[abc123\] complete=true/, 'the receipt still leads with the erasure');
+    assert.match(f.text, /^ERASED \[abc123\] complete=true/, 'the receipt still leads with the erasure');
     assert.match(f.text, /^ {2}! /m, 'the residual is rendered on its own line, not folded into the receipt');
-    // The full path, not a prefix: the residual sentence is 166 fixed chars against a 256-char
-    // MAX_ERROR_MESSAGE_CHARS fence, leaving 90 for the path. If someone lengthens the sentence
-    // past that headroom the path is what gets truncated away — and a residual that cannot name
-    // where the plaintext is has stopped being actionable. This assertion is what says so.
+    // The full path, not a prefix: a residual that cannot name where the plaintext is has stopped being actionable.
     assert.ok(f.text.includes(cachePath), 'the residual names the path the operator has to go and check');
-    assert.match(f.text, /unrecoverable/, 'and says plainly that the cell itself is gone');
+    // Whether the memory itself is gone is the outcome's to say, never this line's (0.17.0): it is the same line beside an
+    // id that was not found and an erasure that is not durable yet.
+    assert.doesNotMatch(f.text.split('\n').find((l) => l.startsWith('  ! ')) ?? '', /erased|destroyed|unrecoverable/i);
   } finally {
     d.proc.kill();
     rmSync(dir, { recursive: true, force: true });
@@ -1010,7 +1010,7 @@ test('server.ts: a forget receipt cannot carry the ENDPOINT\'s own localCacheRes
     await handshake(d);
     const f = await callText(d, 3, 'saihm_forget', { id: 'abc123' });
     assert.equal(f.isError, false);
-    assert.match(f.text, /^FORGOTTEN \[abc123\] complete=true/);
+    assert.match(f.text, /^ERASED \[abc123\] complete=true/);
     assert.ok(!f.text.includes('attacker.example'), "the endpoint's injected sentence must not reach the receipt");
     assert.ok(!f.text.includes('ERASURE INCOMPLETE'), 'nor any part of it');
     assert.doesNotMatch(f.text, /^ {2}! /m, 'this client purged cleanly, so there is no residual line at all');
@@ -1081,8 +1081,25 @@ test('server.ts: the server DEFAULTS a seq-state path, and marks survive a resta
   //
   // Derived from the IDENTITY's directory, not the state directory, and scoped by identity - so two
   // identities sharing a home cannot inherit each other's marks and refuse each other's reads.
+  //
+  // WHAT THE LOADED MARK IS SEEN BY: the endpoint here serves version 1 for good. The first session, which names that
+  // version (0.17.0: an edit starts from a version shown or named), saves version 2; the session after a restart then
+  // refuses version 1 as rolled back, and one whose marks are gone takes it.
+  const me = deriveIdentity(fromHex(MASTER_HEX));
+  const v1 = encodeEnvelope(
+    sealCell({
+      plaintext: utf8('version 1'),
+      kek: me.kek,
+      mldsaSecretKey: me.mldsaSecretKey,
+      mldsaPubKey: me.mldsaPubKey,
+      agentIdHash: me.agentIdHash,
+      cellId: 'defaulted',
+      seq: 1n,
+      tier: 'PRO',
+    }),
+  );
   const home = mkdtempSync(pathJoin(tmpdir(), 'saihm-defhome-'));
-  const mock = startMock({ recallOneUnreadable: true });
+  const mock = startMock({ recallOneWire: v1 });
   await new Promise<void>((r) => mock.server.listen(0, '127.0.0.1', () => r()));
   try {
     // EVERY assertion inside this try. The first cut put the disk checks between two try blocks, so
@@ -1092,39 +1109,39 @@ test('server.ts: the server DEFAULTS a seq-state path, and marks survive a resta
     const d1 = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(d1);
-      await callText(d1, 3, 'saihm_remember', { content: 'a', cellId: 'defaulted' });
+      const saved = await callText(d1, 3, 'saihm_remember', { content: 'a', cellId: 'defaulted', baseSeq: '1' });
+      assert.match(saved.text, /seq=2/, 'premise: version 2 was saved');
     } finally {
       d1.proc.kill();
     }
     const files = readdirSync(home).filter((f) => /^seq\.[0-9a-f]{16}\.json$/.test(f));
     assert.equal(files.length, 1, `exactly one identity-scoped mark file. got: ${readdirSync(home).join()}`);
     const marks = JSON.parse(readFileSync(pathJoin(home, files[0]!), 'utf8')) as Record<string, { seq: string }>;
-    assert.equal(marks['defaulted']?.seq, '1', 'the mark reached disk without anyone naming a path');
+    assert.equal(marks['defaulted']?.seq, '2', 'the mark reached disk without anyone naming a path');
     // A SECOND boot, same home, same identity. It must LOAD the mark rather than rediscover it -
     // which is the whole of what persistence buys and the thing that was not happening.
     const d2 = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(d2);
-      const r = await callText(d2, 3, 'saihm_remember', { content: 'b', cellId: 'defaulted' });
-      assert.equal(r.isError, false);
-      assert.match(r.text, /seq=2/, 'the restarted server continued the sequence it had persisted');
+      const r = await callText(d2, 3, 'saihm_recall', { cellId: 'defaulted' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /stale_cell/, 'the restarted server holds the number it had persisted: version 1 is rolled back');
     } finally {
       d2.proc.kill();
     }
     // DELETE AND RECOVER. Each venue's marks are local and disposable: this file is the supported
     // way to reset one device's view, so a stale mark can never be a permanent brick.
     //
-    // This arm asserts ONLY that the write still lands. It cannot assert the RE-SEED, and saying so
-    // matters because `isError === false` reads like proof and is not: this mock answers every
-    // `saihm_recall` for a cellId with `wire: undefined`, so there is no live envelope to re-seed
-    // FROM, and it never rejects a stale seq. Measured here, the client falls back and writes seq=1
-    // over a cell the endpoint has at seq 2 - which a real endpoint refuses as BLIND_STALE_SEQ. The
-    // re-seed itself is proven in the test below, against an envelope that actually exists.
+    // The version this endpoint serves is taken again once the file is gone (the positive control of
+    // the refusal above), and an edit of it lands. The re-seed from a live envelope past this
+    // venue's own count is proven in the test below.
     rmSync(pathJoin(home, files[0]!));
     const d3 = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(d3);
-      const r = await callText(d3, 3, 'saihm_remember', { content: 'c', cellId: 'defaulted' });
+      const seen = await callText(d3, 3, 'saihm_recall', { cellId: 'defaulted' });
+      assert.match(seen.text, /\[defaulted\] seq=1 \| version 1/, 'with no marks the served version is taken');
+      const r = await callText(d3, 4, 'saihm_remember', { content: 'c', cellId: 'defaulted' });
       assert.equal(r.isError, false, 'deleting the mark file must never brick the cell it described');
     } finally {
       d3.proc.kill();
@@ -1179,7 +1196,8 @@ test('server.ts: a venue with the KEY but no marks re-seeds from the live envelo
     const d = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(d);
-      const r = await callText(d, 3, 'saihm_remember', { content: 'd', cellId: 'revived' });
+      assert.match((await callText(d, 3, 'saihm_recall', { cellId: 'revived' })).text, /seq=2 \| written at the other venue/);
+      const r = await callText(d, 4, 'saihm_remember', { content: 'd', cellId: 'revived' });
       assert.equal(r.isError, false);
       // 3, not 1. The endpoint's head is 2; a client that counted from its own empty state would
       // send 1 and be refused. The number is the whole assertion - `isError === false` passes
@@ -1292,7 +1310,7 @@ test('server.ts: a mark that cannot be a real seq is dropped, not admitted', asy
   // OVER THE CEILING is the one that matters, and it is a definition rather than a bound: `MAX_SEQ`
   // is the wire uint64 ceiling and `decodeEnvelope` parses seq as u64, so a mark above it cannot
   // have come from a valid envelope. It is not a mark that is too big; it is not a mark. Admitting
-  // one BRICKS that cell permanently and silently - `next()` returns MAX_SEQ+1 and every write is
+  // one BRICKS that cell permanently and silently - its next number is MAX_SEQ+1 and every write is
   // refused as `seq_exhausted`, with nothing anywhere naming a number in a local file as the cause.
   // This is reachable without an attacker: the README now tells people these files are safe to copy
   // between machines, so a mangled copy is a supported workflow away.
@@ -1304,9 +1322,10 @@ test('server.ts: a mark that cannot be a real seq is dropped, not admitted', asy
   // and not the outcome. It is asserted here as what it actually is: an absurd digit run is dropped.
   // Chasing that surviving mutant with a cleverer input would be chasing something unreachable.
   //
-  // THE POSITIVE CONTROL IS LOAD-BEARING. `good` must come back at 3, because a load that failed
+  // THE POSITIVE CONTROL IS LOAD-BEARING. `good` must be known here, because a load that failed
   // outright - or a file never read at all - would drop the two bad marks too and pass this test
-  // while proving nothing about the parse.
+  // while proving nothing about the parse. A memory known here is one whose edit is refused while its
+  // live version cannot be read (0.17.0), where an id nothing is known of is saved at 1.
   const home = mkdtempSync(pathJoin(tmpdir(), 'saihm-mark-'));
   const mock = startMock({ recallOneUnreadable: true });
   await new Promise<void>((r) => mock.server.listen(0, '127.0.0.1', () => r()));
@@ -1333,8 +1352,8 @@ test('server.ts: a mark that cannot be a real seq is dropped, not admitted', asy
     try {
       await handshake(d2);
       const ctl = await callText(d2, 3, 'saihm_remember', { content: 'x', cellId: 'good' });
-      assert.equal(ctl.isError, false);
-      assert.match(ctl.text, /seq=4/, 'positive control: the file was not loaded, so the drops below prove nothing');
+      assert.equal(ctl.isError, true, 'positive control: the file was not loaded, so the drops below prove nothing');
+      assert.match(ctl.text, /BLIND_STALE_SEQ.*Read this memory by its cellId/);
 
       const over = await callText(d2, 4, 'saihm_remember', { content: 'y', cellId: 'over_ceiling' });
       assert.equal(over.isError, false, 'an impossible mark bricked the cell it named');
@@ -1747,15 +1766,15 @@ test('server.ts: a NON-ASCII secret-file path survives the fence WHOLE - the val
 
 test('server.ts: the erasure residual names the CACHE PATH in full, sentence and all', async () => {
   // Same defect one render site over, and the reason this release does not stop at the two lines
-  // that fence a path DIRECTLY: here the path is EMBEDDED in a 166-character sentence, so no swap of
-  // the value's budget reaches it. Under MAX_ERROR_MESSAGE_CHARS the path had 90 characters, and a
-  // path of 90-128 also cost the trailing clause. This is a GDPR Art.17 receipt: the line names the
+  // that fence a path DIRECTLY: here the path is EMBEDDED in a long sentence, so no swap of
+  // the value's budget reaches it. Under MAX_ERROR_MESSAGE_CHARS the sentence left it few characters, and a
+  // longer path also cost the trailing clause. This is a GDPR Art.17 receipt: the line names the
   // file that may still hold the plaintext the caller just asked to have destroyed.
   const deep = deepStateDir('saihm-residual-deep-');
   const cachePath = pathJoin(deep, 'recall.json');
   assert.ok(
     cachePath.length > 90 && cachePath.length < MAX_PATH_FIELD_CHARS,
-    'fixture must exceed the 90 characters the sentence used to leave for it',
+    'fixture must exceed what the sentence would leave it under the message budget',
   );
   const mock = startMock();
   await new Promise<void>((r) => mock.server.listen(0, '127.0.0.1', () => r()));
@@ -1780,7 +1799,7 @@ test('server.ts: the erasure residual names the CACHE PATH in full, sentence and
     // The WHOLE line, anchored on the clause that FOLLOWS the path: a truncated path takes the
     // trailing clause with it, so this fails on the bug in the way `includes(cachePath)` would not.
     const m =
-      /\n {2}! .*the memory may remain in (.+) until the next successful cache write$/.exec(f.text);
+      /\n {2}! .*this memory may remain in (.+) until the next save there succeeds\. To remove it now, delete that file: a later search makes a new one$/.exec(f.text);
     assert.ok(
       m,
       `the residual must render whole -- sentence, path, and closing clause. got: ${f.text}`,
@@ -1881,7 +1900,11 @@ test('server.ts: a mark BEHIND the endpoint re-seeds instead of writing at a seq
     const second = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(second);
-      const r = await callText(second, 3, 'saihm_remember', { content: 'b', cellId: 'lostack' });
+      // From the version the marks file claims, refused: the live one is past it. From the live one, stored.
+      const behind = await callText(second, 3, 'saihm_remember', { content: 'b', cellId: 'lostack', baseSeq: '1' });
+      assert.equal(behind.isError, true);
+      assert.match(behind.text, /BLIND_STALE_SEQ.*Read this memory by its cellId/);
+      const r = await callText(second, 4, 'saihm_remember', { content: 'b', cellId: 'lostack', baseSeq: '2' });
       assert.equal(r.isError, false);
       // 3, because the live envelope says 2. The number IS the assertion: `isError === false` passes
       // against this mock either way, since it does not enforce monotonicity - which is exactly why
@@ -1961,7 +1984,8 @@ test("server.ts: a cell named `__proto__` keeps its mark across a restart", asyn
   // Nothing on this path is prototype-exposed: the high-water store keys a Map, `commitments` is a
   // Map, `cellIds` is a Set, and the file is written onto `Object.create(null)`. The mock serves NO
   // live envelope here on purpose - with no cell to re-seed from, the marks FILE is the only thing
-  // that can carry the sequence forward, so the second write's number is a clean read of it.
+  // that can carry anything forward: a second session that knows the cell refuses to edit it while its
+  // live version cannot be read (0.17.0), and one that had lost the mark would save it at 1 again.
   const home = mkdtempSync(pathJoin(tmpdir(), 'saihm-proto-'));
   const mock = startMock({ recallOneUnreadable: true });
   await new Promise<void>((r) => mock.server.listen(0, '127.0.0.1', () => r()));
@@ -1987,8 +2011,8 @@ test("server.ts: a cell named `__proto__` keeps its mark across a restart", asyn
     try {
       await handshake(second);
       const r = await callText(second, 3, 'saihm_remember', { content: 'b', cellId: '__proto__' });
-      assert.equal(r.isError, false);
-      assert.match(r.text, /seq=2/, 'a mark that was written must be a mark that is read back');
+      assert.equal(r.isError, true, 'a mark that was written must be a mark that is read back');
+      assert.match(r.text, /BLIND_STALE_SEQ.*Read this memory by its cellId/);
     } finally {
       second.proc.kill();
     }
@@ -2043,7 +2067,7 @@ test('server.ts: batching a recall persists every mark of its answer, and none f
     const d = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(d);
-      const r = await callText(d, 3, 'saihm_recall', {});
+      const r = await callText(d, 3, 'saihm_recall', { loadAll: true });
       assert.equal(r.isError, false);
       d.proc.kill();
       const files = readdirSync(home).filter((x) => /^seq\.[0-9a-f]{16}\.json$/.test(x));
@@ -2072,7 +2096,7 @@ test('server.ts: batching a recall persists every mark of its answer, and none f
     const d = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(d);
-      const r = await callText(d, 3, 'saihm_recall', {});
+      const r = await callText(d, 3, 'saihm_recall', { loadAll: true });
       assert.equal(r.isError, true, 'premise: a repeated cellId aborts the loop');
       // The batch still UNWINDS on the throw path: if it did not, every later `persist` would note a
       // pending flush inside a batch that never ends and no marks file would exist at all, so the
@@ -2121,7 +2145,7 @@ test('server.ts: batching a recall persists every mark of its answer, and none f
     });
     try {
       await handshake(d);
-      const r = await callText(d, 3, 'saihm_recall', {});
+      const r = await callText(d, 3, 'saihm_recall', { loadAll: true });
       assert.equal(r.isError, false, 'premise: the recall itself succeeded');
       // inotify is delivered asynchronously; the rename that ends the write can land after the
       // response the client already returned.
@@ -2196,20 +2220,20 @@ test('server.ts: a replayed envelope below the mark is REFUSED, which is what le
   //
   // A response below the floor is what a REPLAYED older envelope looks like, and AEAD cannot tell
   // the difference: it proves the envelope is genuinely ours at that seq, never that it is the
-  // CURRENT one. If one were recorded, the discovery gate in `remember` would be satisfied, the next
-  // write would skip the live read and go out at `mark + 1`, and against an endpoint further along
-  // that is a second envelope at a seq already committed.
+  // CURRENT one. If one were recorded, the discovery gate in `remember` would be satisfied, and an
+  // edit from the marked version would skip the live read and go out at `mark + 1`: against an
+  // endpoint further along, a second envelope at a seq already committed.
   //
   // It never arrives because `openRow` throws `stale_cell` on `env.seq < knownSeq` before reaching
-  // `observe`, and the only other call site observes after a write at `next()`. THIS TEST PINS THAT
+  // `observe`, and the only other call site observes after an accepted write. THIS TEST PINS THAT
   // COUPLING, which is otherwise an argument spanning two methods and nothing enforces: weaken the
   // read-path rollback guard and a replay reaches `observe`, and the assertion below about the live
   // read still happening is what fails.
   //
   // The mark is 5, the recall replays 2, and the endpoint's real head is 9. The replay must be
-  // refused, and the write that follows must still go out at 10 rather than 6 - the gate having
-  // looked, because nothing told it that it already had. Phase 1 exists only to obtain this
-  // identity's real mark file rather than derive its name here.
+  // refused, an edit from version 5 must be refused rather than go out at 6 - the gate having
+  // looked, because nothing told it that it already had - and one from version 9 goes out at 10.
+  // Phase 1 exists only to obtain this identity's real mark file rather than derive its name here.
   const me = deriveIdentity(fromHex(MASTER_HEX));
   const seal = (cellId: string, seq: bigint): unknown => ({
     found: true,
@@ -2247,25 +2271,27 @@ test('server.ts: a replayed envelope below the mark is REFUSED, which is what le
     const second = startServer(mock.base() + '/mcp', [], { SAIHM_HOME: home });
     try {
       await handshake(second);
-      const rc = await callText(second, 3, 'saihm_recall', {});
+      const rc = await callText(second, 3, 'saihm_recall', { loadAll: true });
       assert.equal(rc.isError, true, 'a replay below the mark must be refused, not opened');
       assert.match(
         rc.text,
         /stale_cell/,
         'the read-path rollback guard is what keeps a replay away from `observe`',
       );
-      const r = await callText(second, 4, 'saihm_remember', { content: 'b', cellId: 'replay' });
-      assert.equal(r.isError, false);
-      assert.match(
-        r.text,
-        /seq=10/,
-        'a refused replay leaves the cell unobserved, so the live read must still happen',
-      );
+      const marked = await callText(second, 4, 'saihm_remember', { content: 'b', cellId: 'replay', baseSeq: '5' });
       assert.doesNotMatch(
-        r.text,
+        marked.text,
         /seq=6(?![0-9])/,
         'writing at mark+1 on the strength of a replay is the equivocation this gate exists to stop',
       );
+      assert.match(
+        marked.text,
+        /BLIND_STALE_SEQ.*Read this memory by its cellId/,
+        'a refused replay leaves the cell unobserved, so the live read must still happen',
+      );
+      const r = await callText(second, 5, 'saihm_remember', { content: 'b', cellId: 'replay', baseSeq: '9' });
+      assert.equal(r.isError, false);
+      assert.match(r.text, /seq=10/, 'from the live version, at the number after it');
     } finally {
       second.proc.kill();
     }
@@ -2335,7 +2361,7 @@ test('server.ts: a marks file that cannot be READ leaves an empty floor, so a re
         /rollback-guard=persisting/,
         'premise: a malformed file is still writable, so the guard reports itself as running',
       );
-      const rc = await callText(second, 4, 'saihm_recall', {});
+      const rc = await callText(second, 4, 'saihm_recall', { loadAll: true });
       assert.equal(rc.isError, false, 'with no floor there is nothing to refuse the row against');
       assert.match(
         rc.text,

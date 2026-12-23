@@ -199,7 +199,7 @@ test('rows with a field over 64 characters are skipped and counted; a cursor ove
     assert.ok(r.text.includes('sharer=(malformed)'), 'an off-contract sharer within the cap is kept, rendered as malformed');
     m.hook = (params) => (params.paged === true ? { status: 200, body: { mode: 'shares', added: [row(S1, 'a')], next: 'n'.repeat(4_097) } } : undefined);
     const long = await d.call('saihm_recall', { sharesOnly: true });
-    assert.deepEqual(long.structured, { error: { code: 'malformed_response', status: 502 } }, long.text);
+    assert.deepEqual(long.structured, { error: { code: 'malformed_response', status: 502, message: long.text } }, long.text);
     m.hook = (params) => (params.paged === true ? { status: 200, body: { mode: 'shares', added: [row(S1, 'a')], next: 'n'.repeat(4_096) } } : undefined);
     const whole = await d.call('saihm_recall', { sharesOnly: true });
     assert.equal(whole.isError, false, whole.text);
@@ -210,19 +210,19 @@ test('rows with a field over 64 characters are skipped and counted; a cursor ove
 test('where the endpoint does not page: shares_paging_unsupported, and no page request without an offer', async () => {
   await withRig(async (d, m) => {
     m.rows = [row(S1, 'a')];
-    const unsupported = { error: { code: 'shares_paging_unsupported', status: 501 } };
+    const unsupported = (r: { text: string }): object => ({ error: { code: 'shares_paging_unsupported', status: 501, message: r.text } });
     // Offered, then switched off: the page request is answered with something that is not a page.
     m.paging = false;
     const off = await d.call('saihm_recall', { sharesOnly: true });
-    assert.deepEqual(off.structured, unsupported, off.text);
+    assert.deepEqual(off.structured, unsupported(off), off.text);
     assert.deepEqual([m.recalls.length, m.statuses], [1, 1]);
     // No longer offered: the offer is read again, nothing is asked of the listing, and the word that there is no offer
     // is kept, so the next call reads no status either.
     m.offer = undefined;
     const r = await d.call('saihm_recall', { sharesOnly: true });
-    assert.deepEqual(r.structured, unsupported, r.text);
+    assert.deepEqual(r.structured, unsupported(r), r.text);
     const again = await d.call('saihm_recall', { sharesOnly: true });
-    assert.deepEqual(again.structured, unsupported, again.text);
+    assert.deepEqual(again.structured, unsupported(again), again.text);
     assert.deepEqual([m.recalls.length, m.statuses], [1, 2], 'nothing more asked of the listing, and the status read once for both');
   });
 });
@@ -256,13 +256,13 @@ test('the rules: after only with listOnly or sharesOnly; sharesOnly travels alon
 test('the default recall: a cut list carries one fixed hint pointing at the paged mode; an uncut one does not', async () => {
   await withRig(async (d, m) => {
     m.recallAll = Array.from({ length: 300 }, (_, i) => row(S1, `c${i}`));
-    const cut = await d.call('saihm_recall', {});
+    const cut = await d.call('saihm_recall', { loadAll: true });
     assert.equal(cut.isError, false, cut.text);
     assert.equal(cut.structured.sharedTruncated, true);
     const banner = cut.text.split('\n').find((l) => l.startsWith('SHARED WITH YOU:'))!;
     assert.ok(banner.endsWith('(LIST TRUNCATED: the endpoint announced more) Where the endpoint offers it, saihm_recall with sharesOnly lists them all, a page at a time.'), banner);
     m.recallAll = [row(S1, 'a')];
-    const whole = await d.call('saihm_recall', {});
+    const whole = await d.call('saihm_recall', { loadAll: true });
     assert.equal(whole.structured.sharedTruncated, false);
     assert.equal(whole.text.includes('sharesOnly'), false);
   });

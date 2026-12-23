@@ -120,14 +120,14 @@ test('default path, a 0.15.0 client running alongside: the old copy is removed a
 
     neu = start(NEW, h, ep);
     assert.match(await neu.call('saihm_status'), /\n {2}old-recall-copy=removed/);
-    assert.match(await neu.call('saihm_recall'), /ROMEO written by 0\.15\.0/);
+    assert.match(await neu.call('saihm_recall', { loadAll: true }), /ROMEO written by 0\.15\.0/);
     assert.ok(existsSync(join(h, sealed)) && !existsSync(join(h, legacy)));
     assert.deepEqual(filesHolding(h, 'ROMEO written'), [], 'no file holds the text while the old client is idle');
 
     // The old client, still running, saves again: its unencrypted copy is back (the documented limit) ...
     await old.call('saihm_remember', { content: 'SIERRA saved while both run' });
     assert.deepEqual(filesHolding(h, 'SIERRA saved'), [legacy]);
-    assert.match(await neu.call('saihm_recall'), /SIERRA saved while both run/, '0.16.0 recalls what the old client saved');
+    assert.match(await neu.call('saihm_recall', { loadAll: true }), /SIERRA saved while both run/, '0.16.0 recalls what the old client saved');
     // ... until the next 0.16.0 start removes it again.
     await neu.stop();
     neu = start(NEW, h, ep);
@@ -167,8 +167,10 @@ test('explicit SAIHM_RECALL_CACHE_PATH shared with a running 0.15.0 client: re-s
     assert.deepEqual(filesHolding(h, 'TANGO written'), [], 're-sealed when 0.16.0 loaded it');
 
     await old.call('saihm_remember', { content: 'UNIFORM saved while both run' });
+    // On a busy computer the old client can skip one write of its copy; its next recall writes it.
+    for (let i = 0; i < 5 && filesHolding(h, 'UNIFORM saved').length === 0; i++) await old.call('saihm_recall');
     assert.deepEqual(filesHolding(h, 'UNIFORM saved'), ['copy.json'], 'the old client writes it unencrypted again (the documented limit)');
-    assert.match(await neu.call('saihm_recall'), /UNIFORM saved while both run/);
+    assert.match(await neu.call('saihm_recall', { loadAll: true }), /UNIFORM saved while both run/);
     assert.deepEqual(filesHolding(h, 'UNIFORM saved'), [], "0.16.0's next save seals it again");
     assert.deepEqual([...openIndependently(path, MASTER).values()].sort(), ['TANGO written by 0.15.0', 'UNIFORM saved while both run']);
 

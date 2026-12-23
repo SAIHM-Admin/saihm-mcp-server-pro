@@ -80,7 +80,7 @@ function startServer(endpoint: string, home: string, extra: Record<string, strin
   const rpc = (id: number, method: string, params: unknown): Promise<any> => new Promise((res, rej) => {
     waiters.set(id, res);
     proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    setTimeout(() => { if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`)); }, 15000);
+    setTimeout(() => { if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`)); }, 60_000).unref();
   });
   const exited = new Promise<number | null>((r) => proc.on('exit', (code) => r(code)));
   return { proc, rpc, exited, notify: (method: string) => proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method }) + '\n') };

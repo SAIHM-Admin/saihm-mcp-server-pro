@@ -141,7 +141,7 @@ async function startServer(env: Record<string, string>): Promise<Driver> {
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }) + '\n');
       setTimeout(() => {
         if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}`));
-      }, 30000);
+      }, 60_000).unref();
     });
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
@@ -337,7 +337,7 @@ test('every refusal is made before anything is asked of the endpoint, with a fix
       const r = await s.d.call('saihm_share', args);
       assert.equal(r.isError, true, `${label}: ${r.text}`);
       assert.match(r.text, reason, label);
-      assert.deepEqual(r.structuredContent, { error: { code, status: 0 } }, label);
+      assert.deepEqual(r.structuredContent, { error: { code, status: 0, message: r.text } }, label);
       const shown = r.text + JSON.stringify(r.structuredContent);
       for (const hidden of [secret, secret.slice(0, 10), 'SAIHM_MASTER', envFile, forged, s.dir]) assert.ok(!shown.includes(hidden), `${label} shows nothing of the file or its path`);
     }

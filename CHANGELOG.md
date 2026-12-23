@@ -2,6 +2,142 @@
 
 All notable changes to `@saihm/mcp-server-pro` are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.17.0] — 2026-12-23
+
+A recall with no input is now a free list of your memories.
+An edit names the version it starts from, so it never replaces a newer one, an erase answer opens
+with what happened, and a plan that ended is renewed with one command. No tool added or removed.
+
+After an update from a version before 0.16.0, the first search reads every memory again, from your
+allowance: SAIHM deletes the unencrypted copy that version kept. If you set `SAIHM_RECALL_CACHE=0`
+only for encryption, you can take it out of each app that runs 0.16.0 or later: its copy is
+encrypted.
+
+### Changed
+- **A recall with no input is a free list.** `saihm_recall` with nothing set now lists your
+  memories, a page at a time (`mode: "first-lines"`). It reads none of them and uses none of
+  your plan's allowance; before, it loaded them all. Your agent then reads the
+  ones it needs by `cellId`, or searches. The list has no `memories`: a program that calls
+  the tool with no input and reads `memories` now passes `loadAll: true`. An empty
+  query, or one of only double quotes, counts as no input. The library's
+  `recall` still loads everything.
+- **With no copy on the device, searches read each memory once a session.** Where SAIHM keeps no
+  recall copy there, as in a hosted session or with `SAIHM_RECALL_CACHE=0`, it now holds one
+  in its own memory, encrypted, until the session ends: up to about 48 MB of text. Before,
+  every search read every memory again.
+- **Searches in several sessions on one device share what each has read.** Where SAIHM keeps
+  its recall copy on the device, searches made at the same time now read each memory once
+  between them; before, each read all of them, and each reading counted. A search that a
+  save overtakes no longer starts over, so nothing in it is counted twice.
+- **A search answers even when its copy cannot be saved.** Such a search
+  read your memories, counted them and then failed. Now a recall answers in full,
+  and the first one says which file could not be saved, what that costs and what to do.
+  Programs find it in `localCopyWarning`.
+- **An edit starts from the current version.** Read a memory by its `cellId`, then pass the `seq`
+  you read to `saihm_remember` as `baseSeq`, with every edit. If a newer version has been saved
+  since, the answer is `BLIND_STALE_SEQ` and nothing is saved; before, an edit could replace a newer
+  version you had not seen, as one from an older client with the same key still can. With `baseSeq`
+  left blank, an edit starts from the newest version this session read or saved, and is refused if
+  the session has done neither: agents that share a session count as one, and an answer over 12,000
+  bytes, of which an AI app may show its agent just a part, counts as read only when it is a read by
+  `cellId`. The library's `remember` follows the same rule, and there an answer of any length
+  counts.
+- **An erase answer opens with what happened.** The text of `saihm_forget` opens with
+  ERASED, NOT FOUND, NOT YET ERASED or NOT CONFIRMED, where it always said FORGOTTEN, and it
+  shows `destructionAnchor`. The structured result has the same words as `outcome`, for an
+  agent that sees only that. `complete` and `reason` are unchanged: a program that looks for
+  FORGOTTEN in the text should read `complete`.
+- **A memory that is too long is refused before it is sent.** At saihm.net, the
+  answer is `memory_too_large`, with the text's size and the limit: split the memory, and
+  save each part. Before, such a save failed with no reason given. *"Show my SAIHM status"*
+  gives the limit there (`longest-memory=`).
+- **When SAIHM finds that a plan ended, it says how to renew it.** The message gives an
+  `upgrade` command, which prints a checkout link for the same key and now also works when your settings name the paid
+  plan. The command carries the start of that key's agent ID: where the key is another one,
+  it creates no checkout and says so. Before the link, it asks whether the old plan renews by
+  itself or a card payment failed, since that plan may still be charged. Later sessions on
+  that device say it too, until SAIHM finds a plan. A company Enterprise plan is renewed by
+  its owner.
+- **A plan paid in stablecoin: email ops@saihm.net to connect it.** SAIHM cannot sign in on
+  such a plan from here, so its messages and these documents no longer advise `SAIHM_TIER`
+  and `SAIHM_PAYMENT_METHOD` for it.
+- **A failed call explains itself in every client.** Its structured `error` now has a `message`,
+  the text of the answer. Codex CLI gives its agent only the structured part, so there an agent
+  saw a code and nothing on what to do next.
+- **No identity yet has a code of its own.** On a machine with no SAIHM identity, the
+  structured error is `no_identity`. A program that looks for `unknown` there should look for
+  `no_identity`.
+- A free join that fails says what to do when you already have a free memory: bring that
+  one here, or give this machine's own key a paid plan for a second, separate memory.
+- When the copy on this device could not be cleaned after an erase, the warning names the
+  file to delete, and programs find it in `localCopyWarning`.
+- **"Add SAIHM" in the join's own messages.** While a free join gets ready, SAIHM now asks
+  you to say *"Add SAIHM"* again, the phrase the rest of SAIHM uses. *"Join SAIHM"* still
+  works.
+- **A stricter check at sign-in.** SAIHM signs in, and asks for a checkout link, only when
+  the service's answer has exactly the expected form.
+- **The skills are now SAIHM Workforce.** The README and the `saihm_configure` prompt name
+  the new repository, `SAIHM-Admin/saihm-workforce`. It replaces `SAIHM-Admin/saihm-skills`,
+  which the prompt of 0.14.4 to 0.16.0 still names: use the new command there too,
+  `npx skills add SAIHM-Admin/saihm-workforce --skill saihm-configure -g`.
+
+### Fixed
+- **A plan that was not paid through Stripe.** When a key already has a plan, `upgrade` and
+  `join` name ops@saihm.net beside Stripe's billing page: a plan paid another way is changed or
+  canceled by email.
+- **No second line for an erasure reported early.** With `SAIHM_EVENTS=1` and one session
+  open, an erasure left two lines in `erasures.ndjson` when the service reported it before it
+  answered the erase. It now leaves one, the service's report (`source: "server-event"`).
+- **A line cut short no longer spoils the next erasure.** When a power cut left the last line
+  of `erasures.ndjson` unfinished, the next erasure was written right after it, and neither
+  could be read. It now starts a line of its own.
+- **No empty share map from a slow first answer.** When SAIHM's first answer about the
+  event feed took longer than a quarter of a second, a process that never writes the
+  share map (its erasure feed off, for one) could leave an empty `share-states.json`
+  that nothing updated afterwards. The map is now written only once that answer has been
+  read. It never replaced a live map and never claimed to be live.
+
+### Capabilities changed since 0.16.0
+- `saihm_recall` takes `loadAll`. It returns `mode`, `firstLines`, `notLoaded` and `note` with
+  no input, `searched` with a query, and `localCopyWarning` when the copy on this device
+  could not be saved, or may still hold an erased memory.
+- `saihm_remember` takes `baseSeq`.
+- `saihm_forget` returns `outcome`, `localCopyWarning` and `feedWarning`.
+- `upgrade` takes an agent ID after the plan.
+- `saihm_status` returns `maxMemoryBytes`.
+- A failed call's `error` has `message`.
+- Error codes: `memory_too_large`, `no_identity` and `plan_not_checked`.
+- Library: `remember` takes `baseSeq`, `recallOne` and `recallWithShared` take `signal` (the
+  new type `ReadOpts`), the client takes `recallsCountAsShown`, with the new method
+  `countAsShown`, and has `maxMemoryBytes`.
+- Library, for the list: the client has `firstLines` (the new types `FirstLinesPage`,
+  `FirstLineRow` and `FirstLinesUnlisted`) and takes the option `sessionRecallCopy`, and
+  `recallWithShared` can return `profiles`.
+- Library: `recallWithShared`, `recallOne` and `firstLines` can return `localCacheResidual`,
+  as `forget` does.
+- The error code `recall_interrupted` is gone: a save during a search no longer makes the
+  search fail.
+
+### Documented
+- **[CAPABILITIES.md](./CAPABILITIES.md) is new.** It lists what this version offers, by what
+  you want to do: tools with their inputs and outputs, commands, settings, files, library
+  methods and error codes.
+- `saihm_share` and REFERENCE say that a recipient can only read, whatever `scope` is given.
+- REFERENCE lists `SAIHM_UPGRADE_TIER` and `SAIHM_DISCOVERY_SOURCE` with the other settings.
+- The README says that SHM works on every plan and needs Node.js 24.13.1 or later.
+- REFERENCE says which key a command run in a terminal acts on, and how to give it the one your
+  AI client uses.
+- The README says what to do before you cancel a plan.
+- The README's entry for GitHub Copilot in VS Code goes into the file VS Code now names for
+  Copilot, `~/.copilot/mcp-config.json`.
+- The previous address, `saihm.coti.global`, serves SAIHM until March 31, 2027: where your
+  settings name it, change it to `saihm.net`.
+- **`oldRecallCopy` in the status result (since 0.16.0).** The structured result of
+  *"Show my SAIHM status"* carries `oldRecallCopy` on every plan: `null` when there was no
+  old copy, or what became of it, such as `removed` or `not-resealed`, alongside the
+  `enterprise` field. The text status prints `old-recall-copy=` only when there was an old
+  copy.
+
 ## [0.16.0] — 2026-12-06
 
 ### Added
@@ -1042,8 +1178,8 @@ Project host. No new tools, no removed tools, no schema change.
 - **The default endpoint is now `https://saihm.net/mcp`.** An unset
   `SAIHM_ENDPOINT_URL` resolves there, and the registry manifest declares the
   same default. The previous host, `saihm.coti.global`, serves the identical
-  service indefinitely, so a configuration that names it keeps working
-  unchanged and nothing needs to be re-issued.
+  service until March 31, 2027, so a configuration that names it keeps working
+  until then, and no key needs to be re-issued.
 - The README, the install notes, the registry manifest and the bundle manifest
   describe the project at <https://saihm.net>.
 
@@ -2447,6 +2583,7 @@ Initial public release.
 - API: `remember`, `recall`, `recallOne`, `forget`, `status`, `share`, `revokeShare`; `bootFromEnv()`; getters `agentIdHash`, `identityRecord`.
 - Endpoint hardening (HTTPS-only; loopback `http` permitted for local dev), signed monotonic anti-replay sequencing with optional mode-600 persistence, and a fully typed `SaihmEndpointError` surface.
 
+[0.17.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.17.0
 [0.16.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.16.0
 [0.15.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.15.0
 [0.14.4]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.14.4
@@ -2485,4 +2622,4 @@ Initial public release.
 [0.1.5]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.5
 [0.1.3]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.3
 [0.1.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.0
-[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.17.0...HEAD

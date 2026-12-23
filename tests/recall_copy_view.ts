@@ -10,17 +10,27 @@ const DOMAIN = 'SAIHM recall copy v1';
 
 type Entry = { seq: string; commitmentHash: string; sealed: string; afterErasure?: string };
 
+/** Each master's agent id and copy key, derived once: a model opens the copy thousands of times. */
+const keys = new Map<string, { agentIdHash: Uint8Array; key: Buffer }>();
+function keyOf(master: Uint8Array): { agentIdHash: Uint8Array; key: Buffer } {
+  const known = keys.get(Buffer.from(master).toString('hex'));
+  if (known !== undefined) return known;
+  const id = deriveIdentity(Uint8Array.from(master));
+  const made = { agentIdHash: id.agentIdHash, key: Buffer.from(hkdfSync('sha256', id.kek, id.agentIdHash, utf8(DOMAIN), 32)) };
+  keys.set(Buffer.from(master).toString('hex'), made);
+  return made;
+}
+
 /** cellId -> the entry's text. Throws when an entry does not open under `master`'s copy key. */
 export function openIndependently(path: string, master: Uint8Array): Map<string, string> {
-  const id = deriveIdentity(Uint8Array.from(master));
-  const key = Buffer.from(hkdfSync('sha256', id.kek, id.agentIdHash, utf8(DOMAIN), 32));
+  const { agentIdHash, key } = keyOf(master);
   const out = new Map<string, string>();
   const file = JSON.parse(readFileSync(path, 'utf8')) as Record<string, Entry>;
   for (const [cellId, e] of Object.entries(file)) {
     const raw = Buffer.from(e.sealed, 'base64url');
     const body = raw.subarray(12);
     const d = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12), { authTagLength: 16 });
-    d.setAAD(concatLP(utf8(DOMAIN), id.agentIdHash, utf8(cellId), utf8(e.seq), utf8(e.commitmentHash), utf8(e.afterErasure ?? '')));
+    d.setAAD(concatLP(utf8(DOMAIN), agentIdHash, utf8(cellId), utf8(e.seq), utf8(e.commitmentHash), utf8(e.afterErasure ?? '')));
     d.setAuthTag(body.subarray(body.length - 16));
     out.set(cellId, Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]).toString('utf8'));
   }

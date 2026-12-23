@@ -160,7 +160,7 @@ describe("RM3: declared environment variables are real", () => {
     const tier = manifest.packages.flatMap((p: any) => p.environmentVariables ?? []).find((v: any) => v.name === "SAIHM_TIER");
     assert.equal(
       tier?.description,
-      "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). A plan paid by card (from 0.15.0) or a slot in a company Enterprise plan needs no setting: the client finds it at sign-in. Set it for a stablecoin plan, and with SAIHM_SELF_JOIN=0 for every plan: FREE for the free plan, a plan paid by card or an Enterprise slot, which the client then finds at sign-in. An export-identity token carries its own, which a non-empty value here overrides.",
+      "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). A plan paid by card or M-PESA (from 0.15.0) or a slot in a company Enterprise plan needs no setting: the client finds it at sign-in. With SAIHM_SELF_JOIN=0, set it for every plan: FREE for the free plan, a plan paid by card or M-PESA or an Enterprise slot, which the client then finds at sign-in. For a plan paid in stablecoin, email ops@saihm.net to connect it. An export-identity token carries its own, which a non-empty value here overrides.",
     );
   });
 

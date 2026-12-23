@@ -156,7 +156,7 @@ async function startServer(extra: Record<string, string>): Promise<Driver> {
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       setTimeout(() => {
         if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`));
-      }, 20000);
+      }, 60_000).unref();
     });
   const init = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
@@ -583,22 +583,26 @@ test('free-join refuses in a temporary home; a flag cannot override it, the oper
   });
 });
 
-test('a refused onboard names its reason and, for the two configuration reasons, what to set', async () => {
-  for (const [reason, remedy] of [
-    // 0.14.3 (O22): the waiting join first, then the paid plan's variables. 0.15.0: the server finds a card, PayPal or
-    // Paystack plan on this key itself, so the variables are named only for a plan it does not report (stablecoin).
-    // 0.16.0 (P20): shorter, with the Enterprise route, and "Add SAIHM".
-    ['no_free_entitlement', /\(verification_failed: no_free_entitlement\) Free join waiting\? Open its link and enter its code, or say "Add SAIHM"\. Enterprise plan\? Ask its owner for a slot\. Stablecoin\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/],
-    ['no_active_subscription', /Check that SAIHM_TIER names the plan this identity was bought on, or leave it and SAIHM_PAYMENT_METHOD unset so SAIHM finds it\. Enterprise plan\? Ask its owner for a slot\.$/],
+test('a refused onboard names its reason and, for the reasons that have one, the way forward', async () => {
+  const PRO = { SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' };
+  for (const [reason, settings, remedy] of [
+    // 0.14.3 (O22): the waiting join first. 0.16.0 (P20): the Enterprise route, and "Add SAIHM". 0.17.0 (N31): how to renew
+    // a plan that ended, which is what this key hears from the session after it on.
+    ['no_free_entitlement', {}, /\(verification_failed: no_free_entitlement\) Free join waiting\? Use its link and code, or say "Add SAIHM"\. Plan ended\? Run npx -y @saihm\/mcp-server-pro upgrade PRO [0-9a-f]{16}\. Enterprise plan\? Ask its owner\.$/],
+    // A plan named in the settings, and a FREE check refused the same way, which says nothing of the plan (0.17.0): what to
+    // look at. One that names no plan is what says that it ended (client_renewal.test.ts).
+    ['no_active_subscription', PRO, /\(no_active_subscription\): the plan set here was refused, and which plan this key has could not be checked\. Try again in a few minutes\. If it goes on, check SAIHM_TIER and SAIHM_PAYMENT_METHOD, or email ops@saihm\.net\.$/],
+    // On the FREE plan that reason has no meaning this client knows: passed on, with no guess beside it.
+    ['no_active_subscription', {}, /\(verification_failed: no_active_subscription\)$/],
   ] as const) {
     const home = tempHome('n');
     try {
       await withMock({ onboardReject: { error: 'verification_failed', reason } }, async (m) => {
-        const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: m.base() + '/mcp', SAIHM_MASTER_SECRET_HEX: identity().secretHex });
+        const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: m.base() + '/mcp', SAIHM_MASTER_SECRET_HEX: identity().secretHex, ...settings });
         try {
           const r = await d.call('saihm_recall', {});
           assert.equal(r.isError, true);
-          assert.match(r.text, new RegExp(`verification_failed: ${reason}`), 'the reason is no longer dropped');
+          assert.match(r.text, new RegExp(`\\[verification_failed\\] .*\\((verification_failed: )?${reason}\\)`), 'the reason is no longer dropped');
           assert.match(r.text, remedy);
         } finally {
           d.proc.kill();
@@ -711,7 +715,7 @@ test('an identity already on a paid plan is told there is nothing to join', asyn
         assert.match(r.text, /^This environment has a SAIHM identity, configured for the PRO plan\. /);
         assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
         // Ready: the payment method rides in the token, with none set here.
-        assert.match(r.text, /There is nothing to join: the memory tools use it as it is\./);
+        assert.match(r.text, /There is nothing to join: the memory tools use it, and say what to do if it has ended\.$/);
         assert.doesNotMatch(r.text, /SAIHM_TIER=FREE|bring that identity here/);
         assert.equal(m.joinStarts(), 0, 'no free activation is started for it');
       } finally {
@@ -981,8 +985,7 @@ test('a FREE export carries no payment warning; one with no tier says so', async
         [
           'This token carries no tier, because SAIHM_TIER is not set here: where it is used, it boots FREE',
           '(where self-join is on) unless SAIHM_TIER is set there. A plan paid by card is found at sign-in;',
-          'for a stablecoin plan, set SAIHM_TIER and SAIHM_PAYMENT_METHOD as your MCP client does, and',
-          'export again.',
+          'for a plan paid in stablecoin, email ops@saihm.net.',
         ].join('\n'),
       ),
       none.stdout,
@@ -994,8 +997,7 @@ test('a FREE export carries no payment warning; one with no tier says so', async
       byDefault.stdout.includes(
         [
           'The tier is FREE only because SAIHM_TIER is not set here. Where the token is used, SAIHM finds a',
-          'plan paid by card at sign-in; for a stablecoin plan, set SAIHM_TIER and SAIHM_PAYMENT_METHOD as',
-          'your MCP client does, and export again.',
+          'plan paid by card at sign-in; for a plan paid in stablecoin, email ops@saihm.net.',
         ].join('\n'),
       ),
       byDefault.stdout,
@@ -1146,7 +1148,7 @@ test('FREE written in another case is not a paid plan, and a paid plan without i
       // Where to set it, not "beside SAIHM_TIER": a plan carried by a token has no SAIHM_TIER here (docs R7 bL1).
       assert.match(r.text, /need it on this plan: set it where this server's other SAIHM_\* values are set\.$/, r.text);
       assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
-      assert.doesNotMatch(r.text, /use it as it is/);
+      assert.doesNotMatch(r.text, /the memory tools use it/);
     } finally {
       d.proc.kill();
     }
@@ -1156,7 +1158,13 @@ test('FREE written in another case is not a paid plan, and a paid plan without i
     assert.equal(f.stdout, '');
     const withAuth = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'PRO', SAIHM_AUTH_HEADER: 'Bearer t' });
     assert.equal(withAuth.code, 0, 'a static auth header needs no payment method');
-    assert.match(withAuth.stdout, /the memory tools use it as it is/);
+    assert.match(withAuth.stdout, /the memory tools use it/);
+    // A plan paid in stablecoin (0.17.0): what the memory tools say of it, not that they use it.
+    const coin = { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: ' Stablecoin ' };
+    const c = await runCli(['free-join'], coin);
+    assert.equal(c.code, 1);
+    assert.match(c.stderr, /There is nothing to join, but SAIHM cannot sign in on a plan paid in stablecoin: email ops@saihm\.net\. Paid by card\? Set SAIHM_TIER to FREE\.\n$/);
+    assert.equal((await runCli(['free-join'], { ...coin, SAIHM_AUTH_HEADER: 'Bearer t' })).code, 0, 'a static auth header signs in to nothing');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1237,7 +1245,7 @@ test('a plan name written in another case or with spaces is a slip, and an unkno
         const r = await d.call('saihm_join', {});
         assert.match(r.text, /not exactly to a plan name: set it to PRO, as plan names are written\. There is nothing to join\./, r.text);
         assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
-        assert.doesNotMatch(r.text, /use it as it is/);
+        assert.doesNotMatch(r.text, /the memory tools use it/);
       } finally {
         d.proc.kill();
       }

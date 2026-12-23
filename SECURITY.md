@@ -39,7 +39,7 @@ Out of scope (please report to the relevant project instead):
   Cursor, etc.) — report to the client vendor
 - Vulnerabilities in the underlying Model Context Protocol — report to
   https://github.com/modelcontextprotocol
-- Vulnerabilities in your specific SAIHM operator deployment — report to your
+- Vulnerabilities in another operator's SAIHM service — report to that
   operator
 - Vulnerabilities in unrelated open-source dependencies — please report
   upstream and let us know so we can pull a patched version

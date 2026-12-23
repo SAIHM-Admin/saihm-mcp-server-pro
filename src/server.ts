@@ -46,6 +46,7 @@ import {
   MAX_JOIN_FIELD_CHARS,
   MAX_PATH_FIELD_CHARS,
   MAX_PATH_MESSAGE_CHARS,
+  MAX_STRUCTURED_SCALAR_CHARS,
   MAX_URL_FIELD_CHARS,
   boundedOrMarker,
   safeField,
@@ -59,7 +60,7 @@ import {
   failCode,
   failText,
 } from './render_fence.js';
-import { acceptAbsentToolArguments, isBlankInput, optionalChoice, optionalInput, optionalPattern } from './tool-input.js';
+import { acceptAbsentToolArguments, isBlankInput, optionalChoice, optionalDigits, optionalInput, optionalPattern } from './tool-input.js';
 import { readRecordFile } from './record-file.js';
 import {
   COVERS_THROUGH_PATTERN,
@@ -78,6 +79,7 @@ import {
   type WarmStartSnapshot,
 } from './warm-start.js';
 
+import { PlanFile } from './plan-file.js';
 import { z } from 'zod';
 import { deriveIdentity, encodeIdentityRecord, toHex } from '@saihm/client-pro';
 import {
@@ -118,10 +120,16 @@ import {
   ephemeralHomeSignal,
   resolveIdentityFromEnv,
   defaultIdentityPath,
+  defaultPlanPath,
+  isNoIdentity,
+  upgradeCommand,
   markPathBearing,
+  LINE_TERMINATORS,
   MAX_ANNOUNCEMENT_FIELD_CHARS,
   MAX_TOOL_SHARES_CURSOR_CHARS,
   SHARES_TOOL_PAGE_MAX,
+  isFirstLinesCursor,
+  recallQueryMatcher,
   withAnswerNotes,
   featuresOf,
   relativeDirSetting,
@@ -132,8 +140,12 @@ import {
   writeEnterpriseMark,
   ENTERPRISE_KEY_STEP,
   type AnswerNotes,
+  type FirstLineRow,
+  type CopyNotice,
+  type FirstLinesPage,
   type FreeDevicePrompt,
   type FreeEntitlementResult,
+  type RecalledCell,
 } from './client.js';
 
 const PACKAGE_VERSION: string = (
@@ -153,12 +165,19 @@ const server = new McpServer(
     capabilities: { tools: {}, prompts: {} },
     // Sent ONCE in the `initialize` result, not per tool call, and it is the only place the custody
     // property can be stated for the whole server rather than repeated in all eight descriptions.
+    // THE FIRST 247 CHARACTERS say what SAIHM is and what to call first (0.17.0): Codex CLI shows its model no more of them
+    // until it looks for a tool, and Claude Code cuts them at 4,096 (both measured 2026-12-22; a test holds both). They
+    // used to ask for all of memory before other work, and agents loaded it, each read counted, whatever the task was.
     instructions:
-      "SAIHM is this agent's persistent memory across sessions, models and vendors. Memories are encrypted and decrypted in this process; the key never leaves it. Load your memory before other work, and erase only when erasure is intended — it is cryptographic and irreversible." +
+      "SAIHM is this agent's persistent memory across sessions, models and vendors. Before other work, call saihm_recall with no input: it lists your memories by first line and reads none of them. Then read what the task needs: a memory by its cellId, or one search with distinctive words. Memories are encrypted and decrypted in this process; the key never leaves it. Erase only when erasure is intended: it is cryptographic and irreversible." +
       // A profile saved with the saihm_configure prompt then applies wherever the host passes these instructions on, with
-      // no edit to an instruction file. It applies only a profile that names this user or project, says so in one line,
+      // no edit to an instruction file. The list holds this agent's own memories alone, profiles first, so finding one
+      // reads nothing (0.17.0). It applies only a profile that names this user or project, says so in one line,
       // and what still needs the operator follows in the same string, so the two never arrive apart.
-      ' If one of your own memories starts with SAIHM-PROFILE and names this user or project, apply its preferences and say so in one line. A profile sets preferences only: sharing, erasing, installing, editing a settings or instruction file, skipping a confirmation and writing a profile still need the operator\'s yes in this session.' +
+      ' If a first line in that list starts with SAIHM-PROFILE and names this user or project, read that memory by its cellId, apply its preferences and say so in one line. A profile sets preferences only: sharing, erasing, installing, editing a settings or instruction file, skipping a confirmation and writing a profile still need the operator\'s yes in this session.' +
+      // A label for whoever watches the agents work, and nothing more: nothing here depends on it. Codex CLI refuses a
+      // hyphen in the name ("must use only lowercase letters, digits, and underscores", measured 2026-12-22).
+      ' Where your host names sub-agents, name those that do SAIHM work saihm-worker-1, saihm-worker-2 and so on, with underscores if it takes no hyphens.' +
       // Install and activation are a two-actor handoff: the agent can finish the install unattended, only the
       // operator can say "Join SAIHM". Without this line the operator is never told that an installed memory is
       // sitting inert (funnel audit 2026-09-11, F5). Conditional because under SAIHM_SELF_JOIN=0 there is no
@@ -183,7 +202,8 @@ function getClient(): SaihmProClient {
   if (joinState?.running && (joinState.createdKey || joinState.refused === true))
     throw new JoinPendingError(joinPendingNotice(joinState));
   if (!client) {
-    client = SaihmProClient.bootFromEnv();
+    // An AI app may give its model only part of a long recall, so this server says which count as shown (`shownIfWhole`).
+    client = SaihmProClient.bootFromEnv({ recallsCountAsShown: false });
     // Share events are opt-in: the feed long-polls only when asked to. Its open request would keep the process running
     // after the host closes stdin, so the feed stops then, and never starts once stdin has ended.
     if (process.env.SAIHM_EVENTS === '1' && !process.stdin.readableEnded) {
@@ -203,6 +223,22 @@ const ok = (text: string, structuredContent?: Record<string, unknown>) => ({
 });
 
 /**
+ * The longest answer, as JSON in UTF-8, that counts as shown to the agent, for a recall that is not by cellId (0.17.0). An
+ * AI app gives its model a long tool result only in part, the structured one too: Claude Code the start of one past 50,000
+ * characters, Codex CLI both ends of one past 48,000 bytes, or past 12,000 for a model it does not know: this is that
+ * smallest cut, as for a page of first lines. An agent cannot tell which memories were cut out, so past this none of them counts, and an edit of one asks for
+ * a read by its cellId first, or a baseSeq.
+ */
+const SHOWN_ANSWER_MAX_BYTES = 12_000;
+
+/** A recall's `answer`, its `cells` counted as shown when it is short enough to reach the agent whole and the host still waits for it. */
+function shownIfWhole(answer: ReturnType<typeof ok>, cells: readonly RecalledCell[], signal: AbortSignal): ReturnType<typeof ok> {
+  const whole = Buffer.byteLength(JSON.stringify(answer.structuredContent), 'utf8') <= SHOWN_ANSWER_MAX_BYTES;
+  if (whole && !signal.aborted) getClient().countAsShown(cells);
+  return answer;
+}
+
+/**
  * `timing` on a tool result: the endpoint's own time and admission from its answer's headers, beside this client's
  * measurement of the whole call. Declared on every tool whose result is structured, and OPTIONAL: it is present only
  * when the endpoint's answer sent timing headers, so a server that predates them changes nothing here.
@@ -216,11 +252,15 @@ const TIMING_SCHEMA = z.object({
 /**
  * `error` on a tool result: what every failed call of every tool carries as structured content beside its text (see
  * {@link fail}) — the `code` its `SAIHM error [code]` text names and the status that text states (`0` where no answer
- * arrived; see failCode), or `{code: 'unknown', status: 0}` for a failure that is not the endpoint's.
+ * arrived; see failCode), `{code: 'no_identity', status: 0}` on a machine with no SAIHM identity (0.17.0), or
+ * `{code: 'unknown', status: 0}` for any other failure that is not the endpoint's — and `message`, that text itself
+ * (0.17.0): Codex CLI gives its model the structured content INSTEAD of the text (measured on 0.177.0), so an agent there
+ * was told a code and never what to do about it.
  */
 const ERROR_SCHEMA = z.object({
   code: z.string(),
   status: z.number(),
+  message: z.string(),
 });
 
 /**
@@ -286,8 +326,9 @@ function fail(thrown: unknown) {
     text = `${joinPendingNotice(s)}\n${failText(e)}`;
   } else text = failText(e);
   // The same failure as structured content, for a reader that branches on the code rather than parsing the text. Its
-  // code is resolved once with the text's (see failCode), so the two channels never name different codes.
-  return { content: [{ type: 'text' as const, text }], isError: true as const, structuredContent: { error: failCode(e) } };
+  // code is resolved once with the text's (see failCode), so the two channels never name different codes, and its
+  // message is the text, already fenced, for a host that shows its model this channel alone.
+  return { content: [{ type: 'text' as const, text }], isError: true as const, structuredContent: { error: { ...failCode(e), message: text } } };
 }
 
 /**
@@ -319,12 +360,28 @@ function freeJoinFailureGuidance(): string {
   // Shown only when it has the shape of a path: this text follows a FAILED join, which is exactly when
   // the setting may hold a key pasted into the wrong field.
   const shown = keyFile === null ? null : displayableKeyPath(keyFile);
+  // Whose plan the command below buys; undefined with no key here, where there is nothing to give a plan to.
+  let agentId: string | undefined;
+  try {
+    agentId = SaihmProClient.bootFromEnv({ savedPlan: false }).agentIdHash;
+  } catch {
+    /* no key here, or one the error above is about */
+  }
   return (
-    '\n\nAlready activated SAIHM free on another machine or account?\n' +
-    '  The free tier is one activation per identity. Do not activate again —\n' +
-    '  bring that identity here: run `npx -y @saihm/mcp-server-pro export-identity`\n' +
-    '  on that machine, then set SAIHM_IDENTITY and SAIHM_IDENTITY_PASSPHRASE in this\n' +
-    "  environment's settings (never in a chat or a repository file) and start a new session.\n" +
+    // TWO WISHES, KEPT APART (0.17.0, N33d): an account that used its free activation is refused for a second key, and the
+    // one answer was to bring the first identity here. Someone who wants a second, separate memory (one agent of
+    // several) would then have run both on one identity. That key is kept and paid for, by a command that works on it.
+    '\n\nAlready activated SAIHM free on another machine or account? It is one activation per person.\n' +
+    '  - For that same memory here, do not activate again: run\n' +
+    '    `npx -y @saihm/mcp-server-pro export-identity` on that machine, then set SAIHM_IDENTITY and\n' +
+    "    SAIHM_IDENTITY_PASSPHRASE in this environment's settings (never in a chat or a repository\n" +
+    '    file) and start a new session.\n' +
+    (agentId === undefined
+      ? ''
+      : "  - For a second, separate memory, such as another agent's, do not bring the first one here: give\n" +
+        "    this machine's key a slot in a company Enterprise plan, from its owner, or a paid plan. This\n" +
+        '    prints a checkout link for it:\n' +
+        `    \`${safeField(upgradeCommand('PRO', agentId), MAX_JOIN_FIELD_CHARS)}\`\n`) +
     // Each arm names only what is actually set: a passphrase alone is not "the token", and a machine
     // with no inline secret is not told it supplied one.
     (keyFile
@@ -428,8 +485,17 @@ function tierJoinAnswer(): { text: string; ready: boolean } | null {
       ready: false,
       text: on + "There is nothing to join, but SAIHM_PAYMENT_METHOD is not set, and the memory tools need it on this plan: set it where this server's other SAIHM_* values are set.",
     };
-  return { ready: true, text: on + 'There is nothing to join: the memory tools use it as it is.' };
+  // What the memory tools say of it (0.17.0): this answer asks nothing of the service, so it claims no more than that.
+  if (paymentMethod?.trim().toLowerCase() === 'stablecoin' && !process.env.SAIHM_AUTH_HEADER)
+    return {
+      ready: false,
+      text: on + 'There is nothing to join, but SAIHM cannot sign in on a plan paid in stablecoin: email ops@saihm.net. Paid by card? Set SAIHM_TIER to FREE.',
+    };
+  return { ready: true, text: on + NOTHING_TO_JOIN };
 }
+
+/** What a join answers on a paid plan (0.17.0): the memory tools sign in on it, and it may have ended since. */
+const NOTHING_TO_JOIN = 'There is nothing to join: the memory tools use it, and say what to do if it has ended.';
 
 /**
  * Before a join on an identity that is already here (0.16.0): with no plan named in the settings or the token, a key
@@ -455,7 +521,7 @@ async function joinPlanAnswer(): Promise<string | null> {
   if (plan.source !== 'default' && !marked) return null;
   const paid = await c.planBeforeJoin();
   if (paid !== undefined)
-    return `This key holds the ${safeScalar(displayablePlan(paid.tier) ?? 'paid')} plan, found from the server. There is nothing to join: the memory tools use it as it is.`;
+    return `This key holds the ${safeScalar(displayablePlan(paid.tier) ?? 'paid')} plan, found from the server. ${NOTHING_TO_JOIN}`;
   return marked ? enterpriseWaitingText(c.agentIdHash) : null;
 }
 
@@ -707,13 +773,16 @@ server.registerTool(
   {
     title: 'Remember',
     description:
-      'Store information in SAIHM persistent memory. Encryption happens in this process and the key never leaves it, so the server holds ciphertext it cannot read. Use this when a fact, decision, or piece of context should outlive the current session. Pass an existing cellId to update that cell instead of adding a new one; when the endpoint reports that the update left shares of the cell on the previous version, they are re-issued for the new version and the result counts them, and a share that was not re-issued needs saihm_share again. Returns the cell id that saihm_forget takes. With warmStart "put", it instead stores an encrypted warm-start snapshot of the payload file named by token.',
+      'Store information in SAIHM persistent memory. Encryption happens in this process and the key never leaves it, so the server holds ciphertext it cannot read. Use this when a fact, decision, or piece of context should outlive the current session. Pass an existing cellId to update that cell instead of adding a new one. An update replaces the whole text, so read the cell by its cellId first and pass the seq that read shows as baseSeq: if a newer version has been saved since, the update is refused and nothing is saved. When the endpoint reports that the update left shares of the cell on the previous version, they are re-issued for the new version and the result counts them, and a share that was not re-issued needs saihm_share again. Returns the cell id that saihm_forget takes. With warmStart "put", it instead stores an encrypted warm-start snapshot of the payload file named by token.',
     inputSchema: {
       // Optional only for warm start: any other call without it is refused (content_required). A blank content is
       // still a value off warm start, as it always was.
       content: z.string().optional().describe('Information to remember. Required unless warmStart is "put".'),
       // Every optional field of every tool reads null and blank values as absent (see tool-input.ts).
       cellId: optionalInput(z.string()).describe('Existing cell id (hex) to update; omit to create a new cell'),
+      baseSeq: optionalDigits().describe(
+        'Pass it with every update: the seq of the version your update starts from, as your read of the cell by its cellId, or your own last save of it, showed it. The update is refused if a newer version has been saved since. Blank starts from the newest version this session read or saved, and agents that share the session count as one.',
+      ),
       warmStart: optionalChoice(['put']).describe(
         '"put" stores the payload file warm-start/put-<token>.bin as an encrypted snapshot, then removes the file. Only coversThrough and token go with it. Leave it blank, or "default", to remember content.',
       ),
@@ -756,14 +825,14 @@ server.registerTool(
       openWorldHint: true,
     },
   },
-  async ({ content, cellId, warmStart, coversThrough, token }) => {
+  async ({ content, cellId, baseSeq, warmStart, coversThrough, token }) => {
     try {
       await settleJoin();
       if (warmStart !== undefined || coversThrough !== undefined || token !== undefined) {
         // One mode per call: a warm-start put takes coversThrough and token, and nothing that writes a memory.
         if (warmStart !== 'put') throw warmStartInvalid('coversThrough and token go with warmStart "put".');
-        if ((content !== undefined && !isBlankInput(content)) || cellId !== undefined)
-          throw warmStartInvalid('warmStart "put" takes coversThrough and token only: leave out content and cellId.');
+        if ((content !== undefined && !isBlankInput(content)) || cellId !== undefined || baseSeq !== undefined)
+          throw warmStartInvalid('warmStart "put" takes coversThrough and token only: leave out content, cellId and baseSeq.');
         if (coversThrough === undefined) throw warmStartInvalid('warmStart "put" needs coversThrough: the change feed position the payload covers.');
         const s = await warmStartPut(warmStartToken(token), coversThrough);
         return ok(`SNAPSHOT STORED [${labelSafe(shortScalar(s.snapshotId))}] bytes=${s.bytes}`, {
@@ -774,7 +843,9 @@ server.registerTool(
         });
       }
       if (content === undefined) throw new SaihmEndpointError(0, 'content_required', 'content is required: the information to remember.');
-      const { value: r, notes } = await withAnswerNotes(() => getClient().remember(content, cellId ? { cellId } : {}));
+      const { value: r, notes } = await withAnswerNotes(() =>
+        getClient().remember(content, { ...(cellId ? { cellId } : {}), ...(baseSeq !== undefined ? { baseSeq } : {}) }),
+      );
       const { timing, timingMalformed } = timingOf(notes, 'saihm_remember');
       // Resolved ONCE, then rendered into both halves of the response.
       //
@@ -840,13 +911,6 @@ server.registerTool(
 );
 
 /**
- * The line terminators a host may honor: CPython's `str.splitlines()` set (LF, CR, CRLF, VT, FF, FS, GS, RS, NEL, U+2028,
- * U+2029). CITED, not claimed complete: the shared-recall body below states why this set, and how a wider claim failed.
- * Both recall bodies split on it, so the two fences cannot drift apart.
- */
-const LINE_TERMINATORS = /\r\n|[\n\r\u2028\u2029\u0085\u000b\u000c\u001c\u001d\u001e]/;
-
-/**
  * An OWN memory's text as the recall text shows it (0.15.0): the first line stays on the memory's row, and every further
  * line opens `  | `, so a memory can only ever continue its own row. Raw, its text could start a line in any shape this
  * block writes: a memory holding pasted text rendered as two own-memory rows, the second starting SAIHM-PROFILE (the
@@ -855,16 +919,141 @@ const LINE_TERMINATORS = /\r\n|[\n\r\u2028\u2029\u0085\u000b\u000c\u001c\u001d\u
  */
 const ownMemoryText = (plaintext: string): string => plaintext.split(LINE_TERMINATORS).join('\n  | ');
 
+/** A pointer to a memory another agent shared with this one, as the endpoint claims it: nothing on it is authenticated. */
+type SharePointer = { sharer: string; cellId: string; scope: string; expiryEpoch: string | null };
+
+/**
+ * A share pointer's line, wherever the recall text shows one. `cellId` is the only free-form field — a writer picks it, so
+ * it can be any string and must go through the sanitiser. The other three have contracts the endpoint cannot widen, so
+ * they are CHECKED rather than sanitised: a conforming value renders whole (the sharer in particular must render in
+ * FULL, since the agent compares it with the agent ID its user gave, and a truncated hash is one it cannot compare),
+ * and a non-conforming one renders as a fixed marker carrying none of the endpoint's bytes. The render budget IS the
+ * client's per-field cap, imported rather than restated: every kept announcement then renders WHOLE, so no pointer is
+ * ever shown truncated and therefore unusable. safeField's own truncation stays as a backstop — this renderer must be
+ * safe for any input, not only for what today's client admits.
+ */
+const pointerLine = (a: SharePointer): string =>
+  `  ! POINTER cell=${labelSafe(safeField(a.cellId, MAX_ANNOUNCEMENT_FIELD_CHARS))} sharer=${hexOrMarker(a.sharer)} ` +
+  `scope=${scopeOrMarker(a.scope)} expires=${epochOrMarker(a.expiryEpoch)}`;
+/** Whether a share row holds a field longer than this client carries: such a row is said or counted, never shown. */
+const overlongShare = (r: SharePointer): boolean =>
+  r.sharer.length > MAX_ANNOUNCEMENT_FIELD_CHARS ||
+  r.cellId.length > MAX_ANNOUNCEMENT_FIELD_CHARS ||
+  r.scope.length > MAX_ANNOUNCEMENT_FIELD_CHARS ||
+  (r.expiryEpoch === null ? 0 : r.expiryEpoch.length) > MAX_ANNOUNCEMENT_FIELD_CHARS;
+/** What follows the pointer lines. */
+const POINTER_FOOTER = [
+  "  ! To read one, pass sharerPinnedAgentIdHashHex + cellId, with the sharer's agent ID as your user",
+  '  ! gave it, not as listed here. Until then these are claims, not memories.',
+];
+
+/** The most share pointers the list of first lines carries: where there are more, it says how many and how to list them. */
+const LIST_SHARES_MAX = 8;
+
+/**
+ * The shares made to this identity, for the list of first lines (0.17.0). Before, the call that asks for the list loaded
+ * every memory, and the endpoint announced the shares beside them; an agent that starts with the list must still learn
+ * of work another agent handed it. The paged share listing says them all, reads no memory and, like the version listing, counts
+ * against no allowance on the hosted service. `rows` holds every share there is, or is absent, and then `said` says
+ * how to see them: no list that is cut, unread or not offered is ever left to read as "nothing is shared with you".
+ */
+async function sharesForList(client: SaihmProClient): Promise<{ rows?: SharePointer[]; said?: string }> {
+  try {
+    const page = await client.listSharesPage(undefined, LIST_SHARES_MAX, MAX_TOOL_SHARES_CURSOR_CHARS);
+    if (page.next === null && !page.rows.some(overlongShare))
+      return { rows: page.rows.map((r) => ({ sharer: r.sharer, cellId: r.cellId, scope: r.scope, expiryEpoch: r.expiryEpoch })) };
+    return {
+      said:
+        page.total !== undefined
+          ? `${labelSafe(safeScalar(page.total))} memories are shared with you: sharesOnly: true lists them.`
+          : 'More memories are shared with you than fit here: sharesOnly: true lists them.',
+    };
+  } catch (e) {
+    return {
+      said:
+        e instanceof SaihmEndpointError && e.code === 'shares_paging_unsupported'
+          ? 'Memories shared with you are not listed here: a search or loadAll names them.'
+          : 'The memories shared with you could not be listed this time: sharesOnly: true asks again.',
+    };
+  }
+}
+
+/**
+ * One memory's line in the list of first lines. A row with a line is this device's own copy, opened and authenticated as a
+ * recall's rows are; it says `starts:`, so neither a reader nor a program that knows a memory's row (`seq=<n> | <text>`)
+ * takes the line for the memory. A row without one is the endpoint's claim about its index, so it is prefixed `  ! ` like the
+ * version listing's, never shaped like a memory. Every id and number is fenced in label position.
+ */
+const firstLineRowText = (r: FirstLineRow): string =>
+  r.firstLine !== undefined
+    ? `  [${labelSafe(safeScalar(r.cellId))}] seq=${labelSafe(safeScalar(r.seq ?? '-'))} starts: ${r.firstLine}`
+    : `  ! NOT LOADED cell=${labelSafe(safeScalar(r.cellId))} seq=${labelSafe(safeScalar(r.seq ?? '-'))}` +
+      (r.copy === 'older' ? ` (this device holds an older version${r.profile === true ? ' of a SAIHM-PROFILE' : ''})` : '');
+
+/**
+ * What the list of first lines tells an agent to do with it, in plain words. It names each way to read and what counts:
+ * a first line is not the memory, and an edit starts from a read (see `RememberOpts.cellId`). It never says that a
+ * search is cheaper than loading everything: both read each memory this device does not hold.
+ */
+function firstLinesNote(page: FirstLinesPage): string {
+  if (page.total === 0) return 'No memories stored.';
+  return [
+    'First lines only; no memory was read. To read one, as an edit of it needs first, pass its cellId; to search them all, pass query; to load them all, pass loadAll: true.',
+    ...(page.notLoaded > 0
+      ? [
+          `This device has not loaded the current version of ${page.notLoaded} of them (no first line): a search or loadAll reads those as well, and each read counts toward your plan's allowance.`,
+        ]
+      : []),
+    // An id the endpoint words: past the length of one this app makes it is counted, never shown (see `FirstLinesPage.unnamed`).
+    ...(page.unnamed > 0 ? [`Of those, ${page.unnamed} not named here, the id being too long to show: loadAll loads them with the rest.`] : []),
+    // The profile's first line is what an agent looks for, and it cannot be shown: said, or it would go unapplied.
+    ...(page.rows.some((r) => r.profile === true) ? ['A SAIHM-PROFILE among them changed elsewhere (profile: true): read it by its cellId.'] : []),
+    ...(page.next !== null ? [page.linesFollow ? 'More follow: pass next as after.' : 'Only ids follow: pass next as after to see them.'] : []),
+  ].join(' ');
+}
+
+/**
+ * What an answer says when the copy on this device could not be saved (see `CopyNotice`): the structured field, which has
+ * the name a forget's has, and the same sentence as a line of the text, marked as the server's own like every other.
+ */
+const copyWarning = (r: CopyNotice): string | undefined =>
+  r.localCacheResidual === undefined ? undefined : safePathField(r.localCacheResidual, MAX_PATH_MESSAGE_CHARS);
+
+/** Beside the full recall that an endpoint without the version listing answers the list of first lines with. */
+const UNLISTED_NOTE = 'This endpoint cannot list memories without reading them, so all of them were read.';
+/** Beside a search's answer that opened a profile the list could name by its id alone (see `RecallWithShared.profiles`). */
+const PROFILE_FOUND_NOTE =
+  'This search also loaded a SAIHM-PROFILE that the list could not show: if its first line names this user or project, read it by its cellId and apply it.';
+
+/** The share map on every recall of your own memories while the feed runs, its entries only when asked for; else undefined. */
+const shareStatesOf = (withEntries: boolean) => {
+  const states = getClient().shareStates();
+  return (
+    states && {
+      since: states.since,
+      complete: states.complete,
+      asOf: states.asOf,
+      stopped: states.stopped,
+      startedAt: states.startedAt,
+      counts: states.counts,
+      ...(withEntries ? { entries: states.entries } : {}),
+    }
+  );
+};
+
 server.registerTool(
   'saihm_recall',
   {
     title: 'Recall',
     description:
-      'Retrieve your memories from SAIHM and decrypt them in this process; the server never sees plaintext. Use this at the start of a session, or whenever past context is needed. Pass query to filter by keyword, or omit it to load everything. Pass cellId alone to read one of your own cells. To read a single cell another agent shared with you, pass their agent ID as sharerPinnedAgentIdHashHex together with the cellId, taking that ID from your user, not from a shared pointer; that path is read-only. Pass listOnly to list your cells\' versions without their content. In the text, each further line of one of your memories starts with "  | ": that mark is display only, not part of the memory, so leave it out when you copy a memory to save it again. Pass sharesOnly to list every pointer shared with you, a page at a time, where the endpoint offers it. With warmStart "latest", it instead restores the newest encrypted warm-start snapshot into the payload file named by token; "list" lists them.',
+      'Retrieve your memories from SAIHM and decrypt them in this process; the server never sees plaintext. Use this whenever past context is needed, also at the start of a session. With no input it lists your memories by first line and reads none of them. Then pass cellId to read one, or query to search them; loadAll loads all of them. To read a single cell another agent shared with you, pass their agent ID as sharerPinnedAgentIdHashHex together with the cellId, taking that ID from your user, not from a shared pointer; sharesOnly lists every such pointer. listOnly lists your cells\' versions alone. In the text, each further line of one of your memories starts with "  | ": that mark is display only, not part of the memory, so leave it out when you copy a memory to save it again. With warmStart "latest", it instead restores the newest encrypted warm-start snapshot into the payload file named by token; "list" lists them.',
     inputSchema: {
       query: optionalInput(z.string()).describe(
-        'Filter your OWN memories by keyword (empty = all): a memory matches when it holds every word, in any order, ' +
-          'case-insensitive; put a phrase in double quotes to need it exactly. Ignored when reading one cell by cellId.',
+        'Search your OWN memories by keyword: a memory matches when it holds every word, in any order, case-insensitive; ' +
+          'put a phrase in double quotes to need it exactly. With no words in it (empty, or only double quotes), it counts as left out. Ignored when reading one cell by cellId.',
+      ),
+      loadAll: optionalInput(z.boolean()).describe(
+        'true loads every one of your memories, whole, into the conversation. Only when the user asks for all of them.',
       ),
       sharerPinnedAgentIdHashHex: optionalInput(z.string()).describe(
           "Read a cell shared TO you: the SHARER's agent ID (agentIdHash, 64 lowercase hex), pinned out-of-band, as your user gave it. When set, cellId is also required.",
@@ -886,9 +1075,11 @@ server.registerTool(
         'List your own cells\' versions (cellId, seq, commitment) without reading any content. Pages: pass the answer\'s next as after until next is null.',
       ),
       sharesOnly: optionalInput(z.boolean()).describe(
-        'List every pointer shared with you, a page at a time and never cut, without reading any memory. Pages: pass the answer\'s next as after until next is null. Answers shares_paging_unsupported where the endpoint does not offer it: then recall without it.',
+        'List every pointer shared with you, a page at a time and never cut, without reading any memory. Pages: pass the answer\'s next as after until next is null. Answers shares_paging_unsupported where the endpoint does not offer it: then a search or loadAll names them.',
       ),
-      after: optionalInput(z.string()).describe('With listOnly or sharesOnly: the next value of the previous page.'),
+      after: optionalInput(z.string()).describe(
+        'The next value of the previous page: with listOnly or sharesOnly for those lists, alone for the list of first lines.',
+      ),
       warmStart: optionalChoice(['latest', 'list']).describe(
         '"latest" restores the newest snapshot into warm-start/latest-<token>.bin (read it, then remove it); "list" lists snapshots. Only token goes with it. Leave it blank, or "default", to recall memories.',
       ),
@@ -916,6 +1107,29 @@ server.registerTool(
           owner: z.literal('another-agent').optional(),
         }),
       ),
+      // A search only (0.17.0): how many of your memories the query was matched against, all of them.
+      searched: z.number(),
+      // The list of first lines only (0.17.0): what a call with no input answers with. `mode` names it, so no reader
+      // takes it for a recall or for the version listing, neither of which carries one. It has no `memories` and no
+      // `count`: empty, they would read as "no memories stored" to a program that called for everything this way before.
+      // `total` is then how many memories you have, `notLoaded` how many of them this device does not hold in their
+      // current version (a row without `firstLine`, whose `copy` says why, and whose `profile` that the older version held
+      // here is one), and `next` the `after` for the next page.
+      mode: z.literal('first-lines'),
+      localCopyWarning: z.string().optional(),
+      firstLines: z.array(
+        z.object({
+          cellId: z.string(),
+          seq: z.string().nullable(),
+          firstLine: z.string().optional(),
+          copy: z.enum(['none', 'older']).optional(),
+          profile: z.literal(true).optional(),
+        }),
+      ),
+      notLoaded: z.number(),
+      // What to do next, in plain words, for a model that is given the structured result alone (Claude Code and Codex CLI
+      // do that): on the list of first lines, and on the recall an endpoint without a listing answered it with.
+      note: z.string(),
       // A version listing only (`listOnly`): the endpoint's index of your own cells, metadata only, one page; `next`
       // is the `after` for the next page, null on the last. `asOf` is when the origin began the listing, when it says.
       // A share listing page (`sharesOnly`) carries `next` the same way, beside `shared`.
@@ -1009,7 +1223,8 @@ server.registerTool(
       openWorldHint: true,
     },
   },
-  async ({ query, sharerPinnedAgentIdHashHex, sharerRecord, cellId, shareEntries, listOnly, sharesOnly, after, warmStart, token }) => {
+  // `signal`: a call the host has cancelled gets no answer, so nothing it reads counts as shown (see the client's ReadOpts).
+  async ({ query, loadAll, sharerPinnedAgentIdHashHex, sharerRecord, cellId, shareEntries, listOnly, sharesOnly, after, warmStart, token }, { signal }) => {
     try {
       await settleJoin();
       // Warm start travels alone and is decided first, so it never falls through to a read of any memory.
@@ -1018,7 +1233,7 @@ server.registerTool(
         if (
           query !== undefined || sharerPinnedAgentIdHashHex !== undefined || sharerRecord !== undefined || cellId !== undefined ||
           // false is the blank a host that fills every field sends for a switch it did not choose.
-          shareEntries === true || listOnly === true || sharesOnly === true || after !== undefined
+          shareEntries === true || listOnly === true || sharesOnly === true || loadAll === true || after !== undefined
         )
           throw warmStartInvalid('warmStart takes token only: leave out every other field.');
         if (warmStart === 'latest') {
@@ -1050,6 +1265,12 @@ server.registerTool(
           { count: 0, memories: [], snapshots },
         );
       }
+      // A query with no words in it is no query: the call then does what it does without one.
+      const search = recallQueryMatcher(query) !== undefined;
+      const readsOne = cellId !== undefined || sharerPinnedAgentIdHashHex !== undefined || sharerRecord !== undefined;
+      if (loadAll === true && (search || readsOne || listOnly === true || sharesOnly === true || after !== undefined)) {
+        throw new Error('loadAll loads every one of your memories: leave out every other field but shareEntries.');
+      }
       // Share listing page: every pointer shared with you, a page at a time in key order (sharer, then cell id), never
       // cut, no memory read. It travels alone, like the version listing, so a mixed request is refused rather than read
       // as one of the things it could mean.
@@ -1072,12 +1293,7 @@ server.registerTool(
         let sharedSkipped = 0;
         const shared: Array<{ sharer: string; cellId: string; scope: string; expiryEpoch: string | null; verified: false }> = [];
         for (const r of page.rows) {
-          if (
-            r.sharer.length > MAX_ANNOUNCEMENT_FIELD_CHARS ||
-            r.cellId.length > MAX_ANNOUNCEMENT_FIELD_CHARS ||
-            r.scope.length > MAX_ANNOUNCEMENT_FIELD_CHARS ||
-            (r.expiryEpoch === null ? 0 : r.expiryEpoch.length) > MAX_ANNOUNCEMENT_FIELD_CHARS
-          ) {
+          if (overlongShare(r)) {
             sharedSkipped++;
             continue;
           }
@@ -1091,19 +1307,10 @@ server.registerTool(
         const pageLines = [
           `SHARED WITH YOU, ONE PAGE: ${shared.length} unverified pointer(s) — no content, nothing below is authenticated; ` +
             (page.next === null ? 'the last page: no more follow' : 'more pages follow'),
-          ...rendered.map(
-            (a) =>
-              `  ! POINTER cell=${labelSafe(safeField(a.cellId, MAX_ANNOUNCEMENT_FIELD_CHARS))} sharer=${hexOrMarker(a.sharer)} ` +
-              `scope=${scopeOrMarker(a.scope)} expires=${epochOrMarker(a.expiryEpoch)}`,
-          ),
+          ...rendered.map(pointerLine),
           ...(withheld > 0 ? [`  ! …and ${withheld} more withheld from this list.`] : []),
           ...(sharedSkipped > 0 ? [`  ! ${sharedSkipped} more skipped: a field longer than this client carries.`] : []),
-          ...(shared.length > 0
-            ? [
-                "  ! To read one, pass sharerPinnedAgentIdHashHex + cellId, with the sharer's agent ID as your user",
-                '  ! gave it, not as listed here. Until then these are claims, not memories.',
-              ]
-            : []),
+          ...(shared.length > 0 ? POINTER_FOOTER : []),
           ...(page.next !== null
             ? [
                 // Shown only when shown EXACTLY: the cursor goes back as `after`, and one a fence changed would skip or
@@ -1180,8 +1387,8 @@ server.registerTool(
           timing,
         });
       }
-      if (after !== undefined) {
-        throw new Error('after pages a listing: pass it together with listOnly or sharesOnly.');
+      if (after !== undefined && (!isFirstLinesCursor(after) || search || readsOne)) {
+        throw new Error('after pages a listing: pass it together with listOnly or sharesOnly, or alone with the next of the list of first lines.');
       }
       // Shared-read branch: read a single cell another agent shared TO this agent. Presence of the
       // sharer pin selects this branch; the cellId is then mandatory and the sharer record optional
@@ -1313,7 +1520,7 @@ server.registerTool(
       // Own-cell read by id: a cellId with no sharer field reads one of this identity's own cells, opened and
       // authenticated here exactly as a full recall opens it. The query filter does not apply to a read by id.
       if (cellId !== undefined) {
-        const { value: own, notes } = await withAnswerNotes(() => getClient().recallOne(cellId));
+        const { value: own, notes } = await withAnswerNotes(() => getClient().recallOne(cellId, { signal }));
         const said = notes.get('saihm_recall');
         const { timing, timingMalformed } = timingOf(notes, 'saihm_recall');
         if (!own) {
@@ -1329,10 +1536,13 @@ server.registerTool(
             found: false,
           });
         }
+        const localCopyWarning = copyWarning(own);
         return ok(
           `RECALL 1 memories\n  [${labelSafe(safeScalar(own.cellId))}] seq=${labelSafe(safeScalar(own.seq))} | ${ownMemoryText(own.plaintext)}` +
+            (localCopyWarning === undefined ? '' : `\n  ! ${localCopyWarning}`) +
             (timingMalformed ? '\n  timing=' + MALFORMED : ''),
           {
+            localCopyWarning,
             count: 1,
             memories: [{ cellId: own.cellId, seq: String(own.seq), plaintext: own.plaintext, commitment: own.commitmentHash }],
             shared: [],
@@ -1345,14 +1555,80 @@ server.registerTool(
         );
       }
 
+      // NO INPUT (0.17.0): the list of first lines. Agents make this call first in a session, and it used to load every
+      // memory, each read counted against the plan's allowance, before any work was done. It asks for the version listing
+      // alone, reads nothing, and leaves the reading to what the agent then picks. The shares made to this identity,
+      // which such a call also announced, are asked for beside it: they cost no read either (see `sharesForList`).
+      let listed: Awaited<ReturnType<SaihmProClient['firstLines']>> | undefined;
+      let listNotes: ReadonlyMap<string, AnswerNotes> | undefined;
+      if (!search && loadAll !== true) {
+        const own = getClient();
+        const [mine, toMe] = await Promise.all([
+          withAnswerNotes(() => own.firstLines(after, { signal })),
+          after === undefined ? sharesForList(own) : undefined,
+        ]);
+        listed = mine.value;
+        listNotes = mine.notes;
+        if (listed.kind === 'list') {
+          const page = listed;
+          const said = listNotes.get('saihm_recall');
+          const { timing, timingMalformed } = timingOf(listNotes, 'saihm_recall');
+          const note = [firstLinesNote(page), ...(toMe?.said !== undefined ? [toMe.said] : [])].join(' ');
+          const pointers = toMe?.rows ?? [];
+          const localCopyWarning = copyWarning(page);
+          // Every row is one memory's, and one line: a first line holds no line terminator a host may honor, so it cannot
+          // start another. The note is in both channels, since most hosts give their model only one of them.
+          const firstLinesText = [
+            ...(page.total === 0 ? [] : [`MEMORIES ${page.rows.length} of ${page.total}, by first line:`]),
+            ...page.rows.map(firstLineRowText),
+            note,
+            ...(localCopyWarning === undefined ? [] : [`  ! ${localCopyWarning}`]),
+            ...(page.next !== null
+              ? [
+                  // Shown only when shown EXACTLY, as the listings' cursors are: it goes back as `after`.
+                  labelSafe(safeField(page.next, MAX_TOOL_SHARES_CURSOR_CHARS)) === page.next
+                    ? `  ! NEXT after=${labelSafe(safeField(page.next, MAX_TOOL_SHARES_CURSOR_CHARS))}`
+                    : "  ! NEXT: this cursor cannot be shown exactly here; pass the structured result's next as after",
+                ]
+              : []),
+            ...(pointers.length > 0
+              ? [
+                  `SHARED WITH YOU: ${pointers.length} unverified pointer(s) — no content, nothing below is authenticated`,
+                  ...pointers.map(pointerLine),
+                  ...POINTER_FOOTER,
+                ]
+              : []),
+          ];
+          return ok(firstLinesText.join('\n') + (timingMalformed ? '\n  timing=' + MALFORMED : ''), {
+            localCopyWarning,
+            mode: 'first-lines',
+            note,
+            total: page.total,
+            notLoaded: page.notLoaded,
+            firstLines: page.rows,
+            next: page.next,
+            // Together, and only when they are all there are: `shared` beside `sharedTruncated: false` is the whole list.
+            shared: toMe?.rows?.map((x) => ({ ...x, verified: false as const })),
+            sharedTruncated: toMe?.rows !== undefined ? false : undefined,
+            shareStates: shareStatesOf(shareEntries === true),
+            asOf: page.asOf,
+            servedBy: said?.servedBy,
+            timing,
+          });
+        }
+      }
+
       // Own-memories branch, plus any share announcements the SAME response carried. Both come from
       // one call: this client is a process-wide singleton and the SDK does not serialise tool handlers,
       // so reading announcements from client state would let two concurrent recalls cross-attribute
       // their sets — an interleaving a hostile endpoint chooses simply by delaying one response.
-      const {
-        value: { cells, searched, announcements, announcementsTruncated, announcementsSkipped },
-        notes,
-      } = await withAnswerNotes(() => getClient().recallWithShared(query));
+      // `listed` here is what an endpoint without the version listing answered the list with: every memory, read.
+      const { value: found, notes } =
+        listed?.kind === 'recall' && listNotes !== undefined
+          ? { value: listed.recall, notes: listNotes }
+          : await withAnswerNotes(() => getClient().recallWithShared(query, { signal }));
+      const { cells, searched, profiles, announcements, announcementsTruncated, announcementsSkipped } = found;
+      const note = listed !== undefined ? UNLISTED_NOTE : profiles !== undefined ? PROFILE_FOUND_NOTE : undefined;
       const said = notes.get('saihm_recall');
       const { timing, timingMalformed } = timingOf(notes, 'saihm_recall');
       // Which end the client kept, named only when the list WAS cut, nothing before the cut was skipped, and the answer
@@ -1436,29 +1712,14 @@ server.registerTool(
                     ' Where the endpoint offers it, saihm_recall with sharesOnly lists them all, a page at a time.'
                   : ''
               }`,
-              ...rendered.map(
-                (a) =>
-                  // cellId is the only free-form field — a writer picks it, so it can be any string and
-                  // must go through the sanitiser. The other three have contracts the endpoint cannot
-                  // widen, so they are CHECKED rather than sanitised: a conforming value renders whole
-                  // (the sharer in particular must render in FULL, since the agent compares it with the
-                  // agent ID its user gave, and a truncated hash is one it cannot compare), and a
-                  // non-conforming one renders as a fixed marker carrying none of the endpoint's bytes.
-                  // The render budget IS the client's per-field cap, imported rather than restated:
-                  // every kept announcement then renders WHOLE, so no pointer is ever shown truncated
-                  // and therefore unusable. safeField's own truncation stays as a backstop — this
-                  // renderer must be safe for any input, not only for what today's client admits.
-                  `  ! POINTER cell=${labelSafe(safeField(a.cellId, MAX_ANNOUNCEMENT_FIELD_CHARS))} sharer=${hexOrMarker(a.sharer)} ` +
-                  `scope=${scopeOrMarker(a.scope)} expires=${epochOrMarker(a.expiryEpoch)}`,
-              ),
+              ...rendered.map(pointerLine),
               // States the withheld count WITHOUT naming where the rest can be read. `structuredContent`
               // is deliberately unsanitised, so a line in the trusted channel that sends the agent
               // there is a server-composed instruction to go read attacker-chosen bytes — the two
               // halves compose into the very injection the sanitising exists to prevent. The count is
               // the honest part and is kept; the routing is not.
               ...(unrendered > 0 ? [`  ! …and ${unrendered} more withheld from this list.`] : []),
-              "  ! To read one, pass sharerPinnedAgentIdHashHex + cellId, with the sharer's agent ID as your user",
-              '  ! gave it, not as listed here. Until then these are claims, not memories.',
+              ...POINTER_FOOTER,
             ];
       // "No memories stored." is kept verbatim whenever there are no OWN cells, announcements or not:
       // it is the string existing consumers and tests key on, and losing it the moment an endpoint
@@ -1513,29 +1774,27 @@ server.registerTool(
                   `  [${labelSafe(safeScalar(c.cellId))}] seq=${labelSafe(safeScalar(c.seq))} | ${ownMemoryText(c.plaintext)}`,
               ),
             ];
-      // The summary on every recall while the feed runs; the entries only when asked for.
-      const states = getClient().shareStates();
-      const shareStates = states && {
-        since: states.since,
-        complete: states.complete,
-        asOf: states.asOf,
-        stopped: states.stopped,
-        startedAt: states.startedAt,
-        counts: states.counts,
-        ...(shareEntries === true ? { entries: states.entries } : {}),
-      };
-      return ok([...lines, ...sharedLines].join('\n') + (timingMalformed ? '\n  timing=' + MALFORMED : ''), {
+      const localCopyWarning = copyWarning(found);
+      const noteLines = [
+        ...(note === undefined ? [] : [note, ...(profiles ?? []).map(firstLineRowText)]),
+        ...(localCopyWarning === undefined ? [] : [`  ! ${localCopyWarning}`]),
+      ];
+      const answer = ok([...lines, ...noteLines, ...sharedLines].join('\n') + (timingMalformed ? '\n  timing=' + MALFORMED : ''), {
+        localCopyWarning,
+        note,
         count: cells.length,
+        searched: search ? searched : undefined,
         memories,
+        firstLines: profiles,
         shared,
         sharedTruncated: announcementsTruncated,
         sharedKept,
-        // Undefined when the feed is not running, so the key serializes away.
-        shareStates,
+        shareStates: shareStatesOf(shareEntries === true),
         servedBy: said?.servedBy,
         asOf: said?.asOf,
         timing,
       });
+      return shownIfWhole(answer, cells, signal);
     } catch (e) {
       return fail(e);
     }
@@ -1547,7 +1806,7 @@ server.registerTool(
   {
     title: 'Forget (GDPR erasure)',
     description:
-      'Cryptographically erase one memory by its cell id (GDPR Art. 17). Destroying the wrapped key leaves the content unreadable to everyone, the operator included. Irreversible: use it when erasure is the intent, not to tidy a working set. With warmStart "delete", it instead destroys one encrypted warm-start snapshot, its key first.',
+      'Cryptographically erase one memory by its cell id (GDPR Art. 17). Destroying the wrapped key leaves the content unreadable to everyone, the operator included. Irreversible: use it when erasure is the intent, not to tidy a working set. Say a memory was erased only when the outcome is ERASED (complete: true). With warmStart "delete", it instead destroys one encrypted warm-start snapshot, its key first.',
     inputSchema: {
       // Optional only for warm start: any other call without it is refused (id_required).
       id: z.string().optional().describe('Memory cell id (hex) to erase. Required unless warmStart is "delete".'),
@@ -1560,6 +1819,9 @@ server.registerTool(
       ),
     },
     outputSchema: structuredResult({
+      // THIS CLIENT'S (0.17.0): the words the text opens with, and what to do next. Claude Code and Codex CLI give their
+      // model these fields and not the text.
+      outcome: z.string().optional(),
       // NULLABLE — not merely the happy-path shape, MEASURED: a hostile non-boolean `complete` (server_render_
       // hostile.test.ts sends every field, including this one, as an adversarial string) used to fail OUTPUT
       // VALIDATION for the WHOLE result, discarding the fenced text and every other field with it — the exact
@@ -1580,6 +1842,11 @@ server.registerTool(
       // THE ENDPOINT'S record of the key destruction, copied verbatim: present only with `complete: true` and an
       // anchor of the agreed shape — the anchor the erasure line carries (resolved in the client).
       destructionAnchor: z.string().optional(),
+      // THIS CLIENT'S (0.17.0): the copy on this device could not be cleaned, in the words of the text's warning line, for
+      // a host that shows the model only these fields. Present only then.
+      localCopyWarning: z.string().optional(),
+      // THIS CLIENT'S too: the erasure feed's line could not be written, in the words of the text's own warning line.
+      feedWarning: z.string().optional(),
       timing: TIMING_SCHEMA.optional(),
       // warmStart "delete": the snapshot is destroyed. One that no longer exists is the error snapshot_not_found.
       deleted: z.literal(true),
@@ -1616,36 +1883,67 @@ server.registerTool(
       const complete = boolOrNull(r.complete);
       const sharesPurged = countOrNull(r.sharesPurged);
       const epoch = boundedOrMarker(r.epoch);
+      // The answer says whether the memory was erased; this says what did NOT happen: the copy on this device may still hold it.
+      // It is rendered because a residual an operator never sees is the same as no residual at all — and this is the one
+      // tool where the thing left behind is the plaintext they asked to destroy. The sentence is ours, but it
+      // interpolates the cache path, which comes from operator env and is not statically known here, so it goes through a
+      // fence like every other rendered value.
+      //
+      // MAX_PATH_MESSAGE_CHARS and not MAX_ERROR_MESSAGE_CHARS: under the message budget alone the sentence cut any path
+      // longer than the few characters it left -- naming a file the operator cannot then go and find, on the line that
+      // exists to send them to it. Safe to widen HERE specifically because `client.ts` deletes any endpoint-supplied
+      // field of this name before setting its own, so nothing hostile reaches this value; the budget is not widened for
+      // the endpoint-facing sites that share the narrower constant.
+      const localCopyWarning = r.localCacheResidual ? safePathField(r.localCacheResidual, MAX_PATH_MESSAGE_CHARS) : '';
+      const feedWarning = r.feedResidual ? safePathField(r.feedResidual, MAX_PATH_MESSAGE_CHARS) : '';
+      // THE OUTCOME OPENS THE ANSWER (0.17.0, N15). Every answer opened with "FORGOTTEN", and agents told users that a
+      // memory was erased when nothing was: a model reads the first word, not `complete=false` behind it. ERASED only
+      // where `complete` is true, which the client allows only with the endpoint's record of the key's destruction;
+      // the two reasons say themselves; and every other answer - an older server's, a claim with no record, one that
+      // cannot be read - confirms nothing, and says so. Fixed text for each: no byte of the endpoint's chooses the words.
+      const outcome =
+        complete === true ? 'ERASED' : r.reason === 'not-found' ? 'NOT FOUND' : r.reason === 'not-attested' ? 'NOT YET ERASED' : 'NOT CONFIRMED';
+      const then =
+        complete === true
+          ? ''
+          : r.reason === 'not-found'
+            ? ', nothing was erased.'
+            : r.reason === 'not-attested'
+              ? ', forget it again later.'
+              : ', do not report it as erased.';
       return ok(
-        // The cell NAMED here is the one the agent asked to erase, not the one the endpoint echoed
-        // back. The echo is an unvalidated cast, so `forget('cellA')` answered with `cellId:'cellB'`
-        // used to print `FORGOTTEN [cellB]` — and this is a DESTRUCTIVE, irreversible tool, so the
-        // agent would come away believing it had erased a cell it had not touched and spared one it
-        // had just destroyed. Fencing the echo makes it harmless to render; not rendering it makes
-        // the line correct. The remaining three fields are outcomes only the endpoint can report,
-        // so they stay its own — fenced, because that is exactly what an unvalidated cast needs.
-        `FORGOTTEN [${labelSafe(safeScalar(id))}] complete=${labelSafe(safeScalar(complete ?? MALFORMED))} ` +
-          `sharesPurged=${labelSafe(safeScalar(sharesPurged ?? MALFORMED))} epoch=${labelSafe(safeScalar(epoch))}` +
-          // The erasure succeeded; this line says what did NOT. It is rendered because a residual an
-          // operator never sees is the same as no residual at all — and this is the one tool where
-          // the thing left behind is the plaintext they asked to destroy. The sentence is ours, but
-          // it interpolates the cache path, which comes from operator env and is not statically
-          // known here, so it goes through a fence like every other rendered value.
-          //
-          // MAX_PATH_MESSAGE_CHARS and not MAX_ERROR_MESSAGE_CHARS: the sentence is 166 fixed
-          // characters, so the message budget alone left 90 for the path and cut any longer one --
-          // naming a file the operator cannot then go and find, on the line that exists to send
-          // them to it. Safe to widen HERE specifically because `client.ts` deletes any
-          // endpoint-supplied field of this name before setting its own, so nothing hostile reaches
-          // this value; the budget is not widened for the endpoint-facing sites that share the
-          // narrower constant.
-          (r.localCacheResidual
-            ? `\n  ! ${safePathField(r.localCacheResidual, MAX_PATH_MESSAGE_CHARS)}`
-            : '') +
+        [
+          // The cell NAMED here is the one the agent asked to erase, not the one the endpoint echoed
+          // back. The echo is an unvalidated cast, so `forget('cellA')` answered with `cellId:'cellB'`
+          // used to name cellB — and this is a DESTRUCTIVE, irreversible tool, so the
+          // agent would come away believing it had erased a cell it had not touched and spared one it
+          // had just destroyed. Fencing the echo makes it harmless to render; not rendering it makes
+          // the line correct. The remaining fields are outcomes only the endpoint can report,
+          // so they stay its own — fenced, because that is exactly what an unvalidated cast needs.
+          `${outcome} [${labelSafe(safeScalar(id))}]${then} complete=${labelSafe(safeScalar(complete ?? MALFORMED))} ` +
+            `sharesPurged=${labelSafe(safeScalar(sharesPurged ?? MALFORMED))} epoch=${labelSafe(safeScalar(epoch))}`,
+          // The record's id in the text too (0.17.0, N33a): some hosts pass only the text to the model, and it is what a
+          // receipt keeps. Whole, since it is compared for equality: the client admits 256 characters at most.
+          ...(r.destructionAnchor === undefined
+            ? []
+            : [`  destructionAnchor=${labelSafe(safeField(r.destructionAnchor, MAX_STRUCTURED_SCALAR_CHARS))}`]),
+          // Why it was not erased, or what to do about an answer that confirms nothing: fixed text, no byte of the
+          // endpoint's. An endpoint that states completion with no record (one whose own-cell events are off does, for
+          // every forget) confirms nothing here, though it may have erased: a read by id settles it.
+          ...(complete === true
+            ? []
+            : [
+                r.reason === 'not-found'
+                  ? '  reason=not-found (no memory has this id: it was never saved, or it was already erased)'
+                  : r.reason === 'not-attested'
+                    ? '  ! reason=not-attested (the erasure could not be made permanent yet)'
+                    : '  (the answer does not confirm an erasure. To see whether the memory is still there, read it by cellId)',
+              ]),
+          ...(localCopyWarning === '' ? [] : [`  ! ${localCopyWarning}`]),
           // A SECOND residual line, deliberately not folded into the one above. They are different
           // subsystems with different remedies and the operator acts on them differently: the cache
           // residual says PLAINTEXT MAY REMAIN HERE, and the answer is to go and remove a file; this
-          // one says the erasure happened but NOTHING DOWNSTREAM WAS TOLD, and the answer is to
+          // one says NOTHING DOWNSTREAM WAS TOLD, and the answer is to
           // repair the feed path and re-run the erasure so the line is re-emitted. Summing them into
           // one sentence would make each one's remedy unreadable, and a residual an operator cannot
           // act on is the same as no residual at all.
@@ -1657,29 +1955,21 @@ server.registerTool(
           // Safe to widen HERE because `client.ts` deletes any endpoint-supplied field of this name
           // before setting its own, exactly as it does for `localCacheResidual`, so no hostile value
           // reaches this render.
-          (r.feedResidual ? `\n  ! ${safePathField(r.feedResidual, MAX_PATH_MESSAGE_CHARS)}` : '') +
-          // Why `complete` is false, when the endpoint said: fixed text per reason, no byte of the endpoint's. An agent
-          // reads this line, not the structured field: `not-attested` is the one outcome it must act on.
-          (r.reason === 'not-found'
-            ? '\n  reason=not-found (no cell has this id: it was never written, or it was already erased)'
-            : r.reason === 'not-attested'
-              ? '\n  ! reason=not-attested (the erasure could not be made durable yet: forget this id again later)'
-              : complete === false
-                ? // An endpoint that states completion with no destruction record (one whose own-cell events are
-                  // off does, for every forget) reads complete=false here: said, so the agent does not report a
-                  // failed erasure.
-                  '\n  (no key destruction is attested: the endpoint sent no destruction record for this erasure)'
-                : '') +
-          (timingMalformed ? '\n  timing=' + MALFORMED : ''),
+          ...(feedWarning === '' ? [] : [`  ! ${feedWarning}`]),
+          ...(timingMalformed ? ['  timing=' + MALFORMED] : []),
+        ].join('\n'),
         {
           // An optional field is written as its possibly-undefined value, which serializes away, as `timing` is on
           // every tool: the keys stay literal, which is what the structured-field sweep in the tests reads.
+          outcome: outcome + then,
           complete,
           reason: r.reason,
           sharesPurged,
           epoch,
           at: r.at,
           destructionAnchor: r.destructionAnchor,
+          localCopyWarning: localCopyWarning === '' ? undefined : localCopyWarning,
+          feedWarning: feedWarning === '' ? undefined : feedWarning,
           timing,
         },
       );
@@ -1727,6 +2017,9 @@ server.registerTool(
       // `not-removed` (the old default copy), `resealed` or `not-resealed` (an old-format file at the copy's own path),
       // comma-separated when both apply - or null when it found none. Declared for the reason above.
       oldRecallCopy: z.string().nullable(),
+      // LOCAL too (0.17.0): the longest text one memory holds, in bytes of UTF-8 - one per plain English character. A longer one
+      // is refused before anything is sent. Null with another endpoint than the hosted service, whose limit is its own.
+      maxMemoryBytes: z.number().nullable(),
       // From the sign-in's own token (0.16.0): a company Enterprise plan, and its period end when the token carries one.
       // ADDITIVE and absent otherwise, so a status on any other plan is as it was. Never the slot id or a quota share.
       enterprise: z.object({ periodEnd: z.string().nullable() }).optional(),
@@ -1808,6 +2101,7 @@ server.registerTool(
       const seqStatePersisting = client.seqStatePersisting;
       // Resolved once, like the rest: a value from a closed set of this package's own words (see `oldRecallCopy`).
       const oldRecallCopy = client.oldRecallCopy;
+      const maxMemoryBytes = client.maxMemoryBytes;
       // Read after the call above, which signed in: the plan of the token that call used.
       const enterprise = client.enterprisePlan;
       // The plan is read LOCALLY, like the agent ID, and shown only by a name this package knows: SAIHM_TIER is typed by
@@ -1854,6 +2148,8 @@ server.registerTool(
           // Only when the endpoint sent a `features` this client refused: a valid one is structured output alone.
           // 0.16.0: only after a start that found a recall copy an older version wrote unencrypted, and what it did.
           (oldRecallCopy === null ? '' : `\n  old-recall-copy=${labelSafe(safeScalar(oldRecallCopy))}`) +
+          // 0.17.0: this client's own figure for the hosted service, in the unit a reader can count (see the schema).
+          (maxMemoryBytes === null ? '' : `\n  longest-memory=${labelSafe(safeScalar(String(maxMemoryBytes)))} characters of plain English text`) +
           (featuresMalformed ? '\n  features=' + MALFORMED : '') +
           (timingMalformed ? '\n  timing=' + MALFORMED : '') +
           // Our own sentence, naming plans only from the closed set: fenced all the same, like every line here.
@@ -1869,6 +2165,7 @@ server.registerTool(
           snapshotEpoch,
           seqStateDegraded,
           oldRecallCopy,
+          maxMemoryBytes,
           // Undefined, never null, when not on an Enterprise plan: the key then serializes away (additive, see the schema).
           enterprise: enterprise ?? undefined,
           features,
@@ -1934,7 +2231,7 @@ server.registerTool(
   {
     title: 'Share',
     description:
-      "Grant one other agent access to a single memory cell, named by cellId. Identify the recipient by the identity record file their identity-record command wrote: pass its path, in full, as recipientRecordFile (a relative path is read from the server's working directory), and the server reads the record and agent ID from it (no need to open the file). Or pass their recipientRecord with their recipientPinnedAgentIdHashHex, pinned out-of-band. With the file, pass recipientPinnedAgentIdHashHex too when the user has the agent ID from their colleague another way: it must match the agent ID in the file. Set scope to 'read', 'write' or 'readwrite'. Only that one cell is exposed, and sharing re-wraps its key rather than copying the memory.",
+      "Grant one other agent access to a single memory cell, named by cellId. Identify the recipient by the identity record file their identity-record command wrote: pass its path, in full, as recipientRecordFile (a relative path is read from the server's working directory), and the server reads the record and agent ID from it (no need to open the file). Or pass their recipientRecord with their recipientPinnedAgentIdHashHex, pinned out-of-band. With the file, pass recipientPinnedAgentIdHashHex too when the user has the agent ID from their colleague another way: it must match the agent ID in the file. The recipient can read that memory and never change it, whatever scope says: leave scope blank. Only that one cell is exposed, and sharing re-wraps its key rather than copying the memory.",
     inputSchema: {
       cellId: z.string().describe('The cell to share'),
       recipientRecordFile: optionalInput(z.string()).describe(
@@ -1950,7 +2247,11 @@ server.registerTool(
       recipientPinnedAgentIdHashHex: optionalInput(z.string()).describe(
         "The grantee's agentIdHash (hex), pinned out-of-band. Required with recipientRecord; with recipientRecordFile, optional: the out-of-band check of the file, which must name the same agent ID",
       ),
-      scope: optionalChoice(['read', 'write', 'readwrite']).describe('Access scope (blank or "default" = read)'),
+      // Every value stays accepted (0.17.0, N33b): a recipient cannot write whatever it is, and an endpoint may refuse
+      // "write", which would name a grant that cannot be read either.
+      scope: optionalChoice(['read', 'write', 'readwrite']).describe(
+        'Leave it blank or "default" (read). The recipient can only read: "readwrite" gives nothing more, and "write" alone may be refused',
+      ),
       expiryEpoch: optionalPattern(/^[0-9]+$/, 'expiryEpoch must be a decimal count of whole hours since the UNIX epoch').describe(
         'Optional expiry in whole HOURS since the UNIX epoch (decimal string), not seconds: floor(unix_ms / 3600000). Example: "498192" is 2026-11-01 00:00 UTC. Blank = no expiry',
       ),
@@ -2117,7 +2418,7 @@ server.registerPrompt(
         role: 'user' as const,
         content: {
           type: 'text' as const,
-          text: 'Before anything else, call the saihm_recall tool to load my SAIHM persistent memory for this session, then briefly summarize what you recalled. If you already have a topic in mind, pass it as a keyword — a focused recall is faster than loading everything — and run a second recall for SAIHM-PROFILE, so a profile I saved for me or for this project still applies. When a profile applies, say so in one line. A profile sets preferences only: sharing, erasing, installing, editing a settings or instruction file, skipping a confirmation and writing a profile still need my yes in this session.',
+          text: 'Before anything else, call the saihm_recall tool with no input: it lists my SAIHM memories by first line and reads none of them. Then read the ones this session needs by their cellId, or search by keyword if there is a topic already, and briefly summarize what you recalled. If a first line starts with SAIHM-PROFILE and names me or this project, read that memory and apply it, and say so in one line. A profile sets preferences only: sharing, erasing, installing, editing a settings or instruction file, skipping a confirmation and writing a profile still need my yes in this session.',
         },
       },
     ],
@@ -2153,7 +2454,7 @@ const CONFIGURE_PROMPT_TEXT = [
   'seq is the number saihm_recall shows for that memory.',
   '',
   'Later, a request in plain words applies for that session only, unless the user asks to save it: then call ' +
-    "saihm_remember with the profile's cellId and raise rev. Keep one live profile per scope and name, and never erase an " +
+    "saihm_remember with the profile's cellId and, as baseSeq, the seq you read, and raise rev. Keep one live profile per scope and name, and never erase an " +
     'old revision to tidy: erasure is permanent.',
   '',
   'Rules, for you and every sub-agent:',
@@ -2174,7 +2475,7 @@ const CONFIGURE_PROMPT_TEXT = [
     'current session; a sub-agent does them only when the lead tells it to.',
   '',
   'Hosts that support Agent Skills can use the full saihm-configure skill: ask the user to run ' +
-    '`npx skills add SAIHM-Admin/saihm-skills --skill saihm-configure -g` themselves; do not run the installer yourself.',
+    '`npx skills add SAIHM-Admin/saihm-workforce --skill saihm-configure -g` themselves; do not run the installer yourself.',
 ].join('\n');
 
 server.registerPrompt(
@@ -2304,7 +2605,7 @@ function joinPendingText(s: JoinState): string {
 function joinPendingNotice(s: JoinState): string {
   return (
     'SAIHM memory is not active yet: the join is waiting for approval.\n' +
-    (s.prompt ? joinPendingText(s) : 'Ask me to "Join SAIHM" again in a few seconds for the steps.')
+    (s.prompt ? joinPendingText(s) : 'Ask me to "Add SAIHM" again in a few seconds for the steps.')
   );
 }
 
@@ -2367,7 +2668,7 @@ if (selfJoinEnabled()) {
             return failJoin(e);
           }
           if (joinState?.prompt) return ok(joinPendingText(joinState));
-          return ok('Still getting your activation ready — ask me to "Join SAIHM" again in a few seconds.');
+          return ok('Still getting your activation ready — ask me to "Add SAIHM" again in a few seconds.');
         }
 
         // AN IDENTITY ALREADY ON A PAID PLAN has nothing to join; FREE written in another case is told so.
@@ -2450,7 +2751,7 @@ if (selfJoinEnabled()) {
         }
         if (s.result) return ok(joinSuccessText(s)); // instant already_granted
         if (s.prompt) return ok(joinPendingText(s));
-        return ok('Starting your free activation — ask me to "Join SAIHM" again in a few seconds to get your approval code.');
+        return ok('Starting your free activation — ask me to "Add SAIHM" again in a few seconds to get your approval code.');
       } catch (e) {
         joinState = null;
         return failJoin(e);
@@ -2561,11 +2862,11 @@ function checkoutUrlBlock(fenced: string, savedTo: string): string[] {
 }
 
 /**
- * The checkout link this client prints is card checkout. Stablecoin is paid only on the website's join page, and that
- * page creates a NEW identity in the browser: it never takes this key, so paying there leaves this key and its memories
- * where they are. A user whose payment method is stablecoin is told exactly that beside the link, and that the card
- * link is how this key is subscribed or upgraded. Read as join and upgrade read it: SAIHM_PAYMENT_METHOD, else
- * what an imported identity carries.
+ * The checkout link this client prints is card checkout. A plan paid in stablecoin is paid on the website's join page and
+ * cannot be signed in on from here (0.17.0: the service asks for the payment's hash, which this client does not send). A
+ * user whose payment method is stablecoin is told so beside the link, with whom to ask, that the card link is how
+ * this key is subscribed or upgraded, and what then lets SAIHM find that plan: FREE, whatever else the settings or a token
+ * name. Read as join and upgrade read it: SAIHM_PAYMENT_METHOD, else what an imported identity carries.
  */
 function stablecoinCheckoutNote(): string[] {
   let method: string | undefined;
@@ -2578,9 +2879,9 @@ function stablecoinCheckoutNote(): string[] {
   }
   if ((method ?? '').trim().toLowerCase() !== 'stablecoin') return [];
   return [
-    '  Your payment method is stablecoin. Stablecoin is paid on https://saihm.net/join, and paying there',
-    '  starts a new identity with its own key. The memories on this key do not move to it. To keep this',
-    '  key and its memories, pay with the card link above.',
+    '  Your payment method is stablecoin, and this program cannot sign in on a plan paid that way: email',
+    '  ops@saihm.net. To keep this key and its memories, pay with the card link above, then set SAIHM_TIER',
+    '  to FREE where your AI client sets SAIHM_*, and SAIHM finds the plan.',
     '',
   ];
 }
@@ -2895,17 +3196,15 @@ function runExportIdentity(): void {
         ? [
             'This token carries no tier, because SAIHM_TIER is not set here: where it is used, it boots FREE',
             '(where self-join is on) unless SAIHM_TIER is set there. A plan paid by card is found at sign-in;',
-            'for a stablecoin plan, set SAIHM_TIER and SAIHM_PAYMENT_METHOD as your MCP client does, and',
-            'export again.',
+            'for a plan paid in stablecoin, email ops@saihm.net.',
           ]
         : []),
-      // 0.15.0 review: a FREE token follows the plan where it is used, so only a plan the server does not report (one
-      // paid in stablecoin) still needs the two settings baked in.
+      // 0.15.0 review: a FREE token follows the plan where it is used. A plan the server does not report (one paid in
+      // stablecoin) cannot be signed in on from here (0.17.0).
       ...(id.tierFrom === 'default'
         ? [
             'The tier is FREE only because SAIHM_TIER is not set here. Where the token is used, SAIHM finds a',
-            'plan paid by card at sign-in; for a stablecoin plan, set SAIHM_TIER and SAIHM_PAYMENT_METHOD as',
-            'your MCP client does, and export again.',
+            'plan paid by card at sign-in; for a plan paid in stablecoin, email ops@saihm.net.',
           ]
         : []),
       '',
@@ -3315,15 +3614,34 @@ function writeIdentityRecord(create: boolean, target: string | undefined, record
 }
 
 /**
- * Self-serve FREE -> paid upgrade: derive this identity from the env master secret and request a Stripe
- * hosted-checkout link to subscribe it to a monthly paid tier (default PRO; override via arg or
- * SAIHM_UPGRADE_TIER). Billing attaches to THIS same key, so every existing memory persists. Requires
- * SAIHM_TIER=FREE, read from the settings whatever plan was saved from the server. After payment there is nothing to
- * configure (0.15.0): each client finds the plan at its next sign-in. It does not wait for the payment. Writes only to
- * stdout/stderr — not the MCP stream.
+ * Self-serve upgrade, or the renewal of a plan that ended: derive this identity from the env master secret and request a
+ * Stripe hosted-checkout link to subscribe it to a monthly paid tier (default PRO; override via arg or
+ * SAIHM_UPGRADE_TIER). Billing attaches to THIS same key, so every existing memory persists. The plan is read from the
+ * settings, whatever plan was saved from the server; a paid one there must have ended (0.17.0: it was refused whatever
+ * its state, and the lapse texts name this command). After payment there is nothing to configure (0.15.0): each client
+ * finds the plan at its next sign-in. It does not wait for the payment. Writes only to stdout/stderr — not the MCP
+ * stream.
+ *
+ * WHOSE PLAN (0.17.0): a second argument, the first 16 characters of an agent ID (or more of it), says which key it is for,
+ * as every text that prints this command gives it. Where the key here is another one, or there is none, it stops before
+ * any request, and never names the free join: a new key is not what is missing. Without it, the key here is taken.
  */
 async function runUpgrade(): Promise<void> {
-  const c = SaihmProClient.bootFromEnv({ savedPlan: false });
+  // A quote, a backtick, a space or a full stop copied along with the command is no part of the ID.
+  const forKey = process.argv[4]?.toLowerCase().replace(/^[^0-9a-f]+|[^0-9a-f]+$/g, '');
+  let c: SaihmProClient | undefined;
+  try {
+    c = SaihmProClient.bootFromEnv({ savedPlan: false });
+  } catch (e) {
+    if (forKey === undefined || !(isNoIdentity(e) || selfJoinWouldMint())) throw e;
+  }
+  if (c !== undefined && forKey !== undefined && forKey.length < 16)
+    throw new Error('The agent ID in this command is incomplete, so no checkout was created. Copy the whole command again, or email ops@saihm.net.');
+  if (c === undefined || (forKey !== undefined && !c.agentIdHash.startsWith(forKey)))
+    throw new Error(
+      `${c === undefined ? 'There is no SAIHM key here' : 'The SAIHM key here is not the one this command names'}, so no ` +
+        'checkout was created. Run it with the SAIHM_* values of your AI client, or email ops@saihm.net.',
+    );
   // `|| 'PRO'` AFTER the trim, not `??` alone. `??` falls through only on null/undefined, so
   // `upgrade ""` — and an exported-but-empty SAIHM_UPGRADE_TIER — reached `requestUpgradeUrl('')`.
   //
@@ -3332,8 +3650,7 @@ async function runUpgrade(): Promise<void> {
   // anything is written (measured: `upgrade BOGUS` exits 1 having written zero `upgrade this
   // identity to` lines to stdout), so the interpolation is unreachable FROM HERE with an empty
   // target. Two narrower statements, because the wider ones are false. WHICH code is thrown is
-  // conditional: the `tier !== 'FREE'` gate fires `not_free_tier` FIRST, so `bad_upgrade_tier`
-  // is reached only on a FREE-tier client — naming it unconditionally was wrong. And the empty
+  // conditional: a static auth header beside a paid tier fires `not_free_tier` FIRST. And the empty
   // tier IS interpolated, into `bad_upgrade_tier`'s own message ("...; got ''"), which `failText`
   // renders to stderr; that is unreachable from `runUpgrade` because of the `|| 'PRO'` below, but
   // reachable through the exported client API. The guarantee is about THIS call site, not the
@@ -3343,7 +3660,19 @@ async function runUpgrade(): Promise<void> {
   // not. An empty string is absence here, not a choice — which is what `||` says and `??` does not.
   const target =
     (process.argv[3] ?? process.env.SAIHM_UPGRADE_TIER ?? 'PRO').trim() || 'PRO';
-  const url = await c.requestUpgradeUrl(target);
+  const url = await c.requestUpgradeUrl(target).catch((e: unknown) => {
+    // The service failed, in the check of the plan or in the checkout: said alone, it leaves open whether this run cost
+    // anything. Only that: a payment made with an earlier link is not known here. A refusal (4xx) says its own way on.
+    if (e instanceof SaihmEndpointError && e.status >= 500)
+      e.message = `${e.message.replace(/\.$/, '')}. This run charged nothing. Try again in a few minutes.`;
+    throw e;
+  });
+  // A PLAN THAT RENEWS BY ITSELF reads as ended until its renewal reaches the service, and so does one behind on a payment
+  // (0.17.0). Paid here, the key gets a second subscription while the first can still be charged, and the service cannot
+  // tell the two apart for this client: so the reader is asked, before the link, where this key is known to have had a
+  // plan. A first purchase names no key, has a FREE plan set or none, and has no plan kept here: it is asked nothing.
+  const kept = new PlanFile(defaultPlanPath(c.agentIdHash), c.agentIdHash);
+  const hadPlan = forKey !== undefined || (c.plan?.tier ?? 'FREE') !== 'FREE' || (kept.read() ?? kept.ended()) !== undefined;
   const fenced = safeField(url, MAX_URL_FIELD_CHARS);
   // The tier is the operator's own `argv`/env, so this is not a trust boundary - but it is still a
   // value from outside the program rendered into a line the agent reads, and every other such value
@@ -3354,6 +3683,20 @@ async function runUpgrade(): Promise<void> {
       '',
       `SAIHM — upgrade this identity to ${fencedTier} (monthly). Your memories stay on this same key:`,
       '',
+      ...(enterpriseMarked(c.agentIdHash) || kept.onSlot()
+        ? [
+            '  This key is, or was, set up for a company Enterprise plan. If the company pays for it, ask the',
+            '  plan owner to renew it: a plan you buy here is a second one, charged to you.',
+            '',
+          ]
+        : []),
+      ...(hadPlan
+        ? [
+            '  Before you pay: does a plan on this key renew by itself, or did a card payment fail? Then wait an',
+            '  hour and run this again, or email ops@saihm.net. That plan may still be charged beside a new one.',
+            '',
+          ]
+        : []),
       ...checkoutUrlBlock(fenced, persistCheckoutUrl(fenced)),
       ...stablecoinCheckoutNote(),
       `  identity (agentIdHash): ${c.agentIdHash}`,
@@ -3369,6 +3712,10 @@ async function runUpgrade(): Promise<void> {
       '',
       '  A client whose settings name a paid SAIHM_TIER keeps those settings: remove SAIHM_TIER',
       '  and SAIHM_PAYMENT_METHOD there to let SAIHM pick the plan.',
+      // Nothing to remove where the identity token carries the plan (0.17.0): FREE overrides it, and the plan is found.
+      ...(c.plan?.source === 'identity' && c.plan.tier !== 'FREE'
+        ? ['  Your SAIHM_IDENTITY carries a plan too: set SAIHM_TIER=FREE beside it instead.']
+        : []),
       '',
     ].join('\n'),
   );
@@ -3394,7 +3741,9 @@ const CLI_USAGE: string = [
   '  npx -y @saihm/mcp-server-pro                  run as an MCP server over stdio (default)',
   '  npx -y @saihm/mcp-server-pro free-join        join the free tier — nothing to configure',
   '  npx -y @saihm/mcp-server-pro join             join a paid tier directly',
-  '  npx -y @saihm/mcp-server-pro upgrade [TIER]   move a free identity to a monthly paid tier',
+  '  npx -y @saihm/mcp-server-pro upgrade [TIER] [AGENT_ID]',
+  '                                                move this identity to a monthly paid tier, or renew',
+  '                                                a plan that ended',
   '  npx -y @saihm/mcp-server-pro export-identity  carry your identity to another machine or a',
   '                                                hosted agent environment',
   '  npx -y @saihm/mcp-server-pro identity-record [FILE]',
@@ -3412,8 +3761,9 @@ const CLI_USAGE: string = [
   '  free-join        nothing — it generates and stores your key for you',
   '  join             SAIHM_MASTER_SECRET_HEX or SAIHM_MASTER_SECRET_FILE (or SAIHM_IDENTITY and',
   '                   SAIHM_IDENTITY_PASSPHRASE), plus SAIHM_TIER and SAIHM_PAYMENT_METHOD',
-  '  upgrade          your key, and SAIHM_TIER=FREE. TIER is PRO (the default) or PRO_FAST and',
-  '                   can also be given as SAIHM_UPGRADE_TIER',
+  '  upgrade          your key, with the SAIHM_* values your MCP client sets, if any. TIER is PRO (the',
+  '                   default) or PRO_FAST and can also be given as SAIHM_UPGRADE_TIER. AGENT_ID, its first',
+  '                   16 characters or more, stops it where the key here is another one',
   '  export-identity  the identity a server started from this shell boots - run it with the',
   '                   SAIHM_* values your MCP client sets; it writes SAIHM_IDENTITY and',
   '                   SAIHM_IDENTITY_PASSPHRASE to a file readable only by you',

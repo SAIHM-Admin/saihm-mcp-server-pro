@@ -133,6 +133,12 @@ const quietly = async <T>(fn: () => Promise<T>): Promise<T> => {
   }
 };
 
+/** What 0.17.0 says of a plan that ended: the command that renews it, and the owner's route (pinned in client_renewal.test.ts). */
+const ended = (plan: string, c: SaihmProClient): string =>
+  plan.startsWith('ENTERPRISE')
+    ? "this key's company Enterprise plan ended or was not found. Its owner renews it: ask them, or email ops@saihm.net."
+    : `this key's ${plan} plan ended or was not found. To renew, run npx -y @saihm/mcp-server-pro upgrade ${plan} ${c.agentIdHash.slice(0, 16)} for a checkout link, or email ops@saihm.net. Enterprise plan: ask its owner.`;
+
 test('a FREE success that names a paid plan switches at once: one more onboard, the plan saved 0600, the call on it', async () => {
   const b = await bridge({ sub: { tier: 'PRO', method: 'stripe' } });
   await withEnv(b, { SAIHM_MASTER_SECRET_HEX: HEX('a1') }, async (home) => {
@@ -312,6 +318,14 @@ test('the plan file is used only when it is exactly what this package writes, fo
     };
     write({ ...doc, extra: 1 });
     assert.equal(f.read(), undefined, 'an extra field');
+    // Kept as ended (0.17.0): one field more, so a version before it reads the file as none; the plan is no longer one to sign in on.
+    assert.equal(f.keep({ tier: 'PRO', paymentMethod: 'stripe' }, 'slot'), true);
+    assert.deepEqual([f.read(), f.ended()], [undefined, { tier: 'PRO', paymentMethod: 'stripe', slot: true }]);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(p, 'utf8'))), [...Object.keys(doc), 'ended']);
+    for (const ended of [true, 'yes', null]) {
+      write({ ...doc, ended });
+      assert.deepEqual([f.read(), f.ended()], [undefined, undefined], `ended: ${String(ended)}`);
+    }
     write({ ...doc, source: 'settings' });
     assert.equal(f.read(), undefined, 'not saved from the server');
     write({ ...doc, tier: 'GOLD' });
@@ -341,8 +355,9 @@ test('a saved plan that lapsed goes back to FREE once; a plan changed in the bil
     assert.deepEqual(lapsed.onboards, ['PRO', 'FREE'], 'the refused plan, then FREE once');
     assert.deepEqual(lapsed.used, ['FREE']);
     assert.equal(c.plan?.tier, 'FREE');
-    assert.equal(c.plan?.note, "SAIHM found no active subscription for this key's PRO plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. Renew: ops@saihm.net; Enterprise plan: its owner.");
-    assert.equal(existsSync(planPath(home, c)), false);
+    assert.equal(c.plan?.note, `SAIHM uses the free plan: ${ended('PRO', c)} Renewed? Wait an hour.`);
+    const f = new PlanFile(planPath(home, c), c.agentIdHash);
+    assert.deepEqual([f.read(), f.ended()?.tier], [undefined, 'PRO'], 'kept as ended (0.17.0), which no session signs in on');
   });
   const changed = await bridge({ sub: { tier: 'PRO_FAST', method: 'stripe' } });
   await withEnv(changed, { SAIHM_MASTER_SECRET_HEX: HEX('c2') }, async (home) => {
@@ -372,7 +387,7 @@ test('a saved plan that lapsed goes back to FREE once; a plan changed in the bil
       (e: unknown) =>
         e instanceof SaihmEndpointError &&
         e.code === 'plan_inactive' &&
-        e.message === "SAIHM could not sign in: it found no active subscription for this key's PRO plan, and no free plan. An active plan is taken within the hour, or at the first sign-in after a restart. Renew: ops@saihm.net; Enterprise plan: its owner.",
+        e.message === `SAIHM cannot sign in: ${ended('PRO', c)} Just renewed? Restart.`,
     );
     assert.deepEqual(none.onboards, ['PRO', 'FREE']);
   });
@@ -391,11 +406,11 @@ test('settings that name a refused plan are kept: one FREE probe an hour names t
     await assert.rejects(() => c.status(), (e: unknown) => e instanceof SaihmEndpointError && /no_active_subscription/.test(e.message));
     assert.deepEqual(b.onboards, ['PRO', 'FREE', 'PRO'], 'no second probe within the hour');
   });
-  // The key has no other plan: today's message, after one probe.
+  // The key has no other plan: the plan ended, and how to renew it (0.17.0), after one probe.
   const same = await bridge({ sub: null });
   await withEnv(same, { SAIHM_MASTER_SECRET_HEX: HEX('d2'), SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' }, async () => {
     const c = SaihmProClient.bootFromEnv();
-    await assert.rejects(() => c.status(), (e: unknown) => e instanceof SaihmEndpointError && /Check that SAIHM_TIER names the plan this identity was bought on/.test(e.message));
+    await assert.rejects(() => c.status(), (e: unknown) => e instanceof SaihmEndpointError && e.message === `SAIHM cannot sign in (no_active_subscription): ${ended('PRO', c)}`);
     assert.deepEqual(same.onboards, ['PRO', 'FREE']);
   });
 });
@@ -451,15 +466,15 @@ test('the long plan messages render whole through the error fence and the status
   const lapsed = await bridge({ sub: null, freeEntitled: false });
   await withEnv(lapsed, { SAIHM_MASTER_SECRET_HEX: HEX('f2') }, async (home) => {
     const first = SaihmProClient.bootFromEnv();
-    new PlanFile(planPath(home, first), first.agentIdHash).keep({ tier: 'ENTERPRISE_FAST', paymentMethod: 'stripe' });
+    new PlanFile(planPath(home, first), first.agentIdHash).keep({ tier: 'PRO_FAST', paymentMethod: 'stripe' });
     const c = SaihmProClient.bootFromEnv();
     let err: unknown;
     await quietly(() => c.status()).catch((e: unknown) => (err = e));
     assert.ok(err instanceof SaihmEndpointError && err.code === 'plan_inactive', String(err));
-    assert.match(err.message, /Renew: ops@saihm\.net; Enterprise plan: its owner\.$/);
+    assert.match(err.message, / upgrade PRO_FAST [0-9a-f]{16} [^]* Just renewed\? Restart\.$/); // the longest plan it renews
     whole(err, 'plan_inactive');
     const note = c.plan?.note ?? '';
-    assert.match(note, /^SAIHM found no active subscription for this key's ENTERPRISE_FAST plan, and no free plan\./);
+    assert.match(note, /^SAIHM cannot sign in: this key's PRO_FAST plan ended or was not found\./);
     assert.equal(statusNote(note), note);
   });
 });

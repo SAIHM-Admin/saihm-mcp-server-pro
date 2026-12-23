@@ -4,8 +4,8 @@ This file is for the AI agent doing the install. Follow it end to end. You can d
 the install without the user, except for restarting the client where step 2 says so.
 Activating the free memory needs the user once:
 a browser and a GitHub account for a one-time sign-in (step 4). Without GitHub,
-the user starts at https://saihm.net/free instead and signs in with Google or
-Microsoft.
+or with a new GitHub account or one with nothing public on it, the user starts at
+https://saihm.net/free instead and signs in with Google or Microsoft.
 
 ## What this server is
 
@@ -57,8 +57,10 @@ discretion):
   `command`, `args`, `env` and `startup_timeout_sec = 60` (the default is 30).
   Also loads an existing `saihm` entry from `~/.claude.json` or a project's
   `.mcp.json`, merged below `config.toml`.
-- **VS Code (GitHub Copilot):** `.vscode/mcp.json` or the user `mcp.json`; the
-  top-level key is `servers`, and the entry adds `"type": "stdio"`, without `timeout`.
+- **VS Code (GitHub Copilot):** `~/.copilot/mcp-config.json` (in a remote session, on
+  the remote side), the entry below with `"type": "stdio"` and `"tools": ["*"]`,
+  without `timeout`. `.vscode/mcp.json`
+  belongs to VS Code's Local harness, which VS Code removes in February 2027.
 - **Cline:** the entry below, with `"timeout": 60` (seconds). In the editor: Cline
   panel > MCP Servers > Configure > Configure MCP Servers. The CLI reads
   `~/.cline/data/settings/cline_mcp_settings.json`; `cline mcp install` writes a
@@ -85,28 +87,30 @@ discretion):
 }
 ```
 
-Host note: From 0.11.2 the default endpoint is `https://saihm.net/mcp`. Versions 0.11.1 and earlier default to the previous host, `saihm.coti.global`, which serves SAIHM only until December 31, 2026: upgrade, or set `SAIHM_ENDPOINT_URL` explicitly.
+Host note: From 0.11.2 the default endpoint is `https://saihm.net/mcp`. Versions 0.11.1 and earlier default to the previous host, `saihm.coti.global`, which serves SAIHM only until March 31, 2027: upgrade, and where the settings name that host, set `SAIHM_ENDPOINT_URL` to `https://saihm.net/mcp`.
 
 To make the first start quick on any host, run
 `npx -y @saihm/mcp-server-pro --version` in a terminal first: it downloads the
 package, prints its version and exits.
 
-**The start-up setting is required, not decorative.** The first start downloads
-the package with `npx`, which takes longer than some hosts wait by default: the Cline
-CLI, without `timeout`, waits only a few seconds. A server that misses the deadline is
-skipped **silently** — the tools simply never appear, with no error surfaced in the
-chat. If this server seems absent after install, check the start-up setting first,
-then that the file is valid JSON: a trailing comma, or a non-breaking space
-(U+00A0) pasted from an email or web page, invalidates the whole file. In Claude
-Code, `claude mcp list` shows whether the server connected and says so when a
-config file is not valid JSON (a broken `~/.claude.json` may then be replaced by a fresh one
-without the servers, and the original kept under `~/.claude/backups/`: fix that copy and
-put it back); `python3 -m json.tool <file> > /dev/null && echo valid` checks a file
-without printing it; where Python is not installed, Node.js does the same:
+**The start-up setting is required, not decorative.** The first start downloads the
+package with `npx`, which takes longer than some hosts wait by default: the Cline
+CLI, without `timeout`, waits only a few seconds. A server that misses the deadline
+is skipped **silently** — the tools simply never appear, with no error surfaced in
+the chat. If this server seems absent after install, check the start-up setting
+first, then that the file is valid JSON: a trailing comma, a non-breaking space
+(U+00A0) pasted from an email or web page, or a single backslash in a Windows path
+(use forward slashes) invalidates the whole file. In Claude Code, `claude mcp list`
+shows whether the server connected and says so when a config file is not valid JSON
+(a broken `~/.claude.json` may then be replaced by a fresh one without the servers,
+and the original kept under `~/.claude/backups/`: fix that copy and put it back);
+`python3 -m json.tool <file> > /dev/null && echo valid` checks a file without
+printing it; where Python is not installed, Node.js does the same:
 `node -e "let t;try{t=require('fs').readFileSync(process.argv[1],'utf8')}catch{console.log('file not found or not readable');process.exit(1)}try{JSON.parse(t);console.log('valid')}catch{console.log('not valid');process.exit(1)}" <file>`
-(keep the `try`: Node's own parse error quotes part of the file). On Windows, in Command Prompt: `py -m json.tool <file> > NUL && echo valid`, writing
-`"%USERPROFILE%\.claude.json"` for `~/.claude.json`. Never print a config file: it can hold other
-servers' credentials, and your transcript keeps what you print.
+(keep the `try`: Node's own parse error quotes part of the file). On Windows, in
+Command Prompt: `py -m json.tool <file> > NUL && echo valid`, writing
+`"%USERPROFILE%\.claude.json"` for `~/.claude.json`. Never print a config file: it
+can hold other servers' credentials, and your transcript keeps what you print.
 
 Do **not** ask the user for an API key, token, or master secret at this step.
 The free path needs none, and the master secret in particular must never be
@@ -114,8 +118,8 @@ pasted into a third-party config store — see *Paid tiers* below.
 
 ## Step 2 — verify
 
-Restart the MCP connection and confirm the host lists tools under the `saihm`
-server. Nine should appear by default (eight with `SAIHM_SELF_JOIN=0`). If zero
+Have the user restart the client, then confirm that the host lists tools under the
+`saihm` server. Nine should appear by default (eight with `SAIHM_SELF_JOIN=0`). If zero
 appear, revisit the start-up setting first, then confirm `npx` is on `PATH`.
 
 Do not call `saihm_join` as a smoke test — see below. To verify liveness
@@ -134,19 +138,22 @@ your own words, and do not call `saihm_join` yourself.
 ## Step 4 — activation (only when the user, after the install, asks for it, as in "Add SAIHM")
 
 If the user is connecting this agent to a company Enterprise plan, do not call
-`saihm_join`: follow "A company Enterprise plan" below. Otherwise, when they ask, call
-`saihm_join`. The first call that would create a key answers
-with a question: whether they already have an identity to bring. Put it to them once,
-in your own words, and if they want a new one, call `saihm_join` again with
-`newIdentity: true`. It generates a 32-byte master secret locally at
-`~/.saihm/free-identity.key` (mode 600) and returns a one-time device sign-in link plus a short code. The
-user does the next part, in a browser: they open the link, sign in to GitHub,
-enter the code, and approve. That step confirms a unique person. The secret never
-leaves the machine. A user without a GitHub account can start from
-<https://saihm.net/free> instead, which signs in with Google or Microsoft and gives the
-user their key and the steps to connect their assistant: let them follow those steps
-themselves. Never have them paste the key into the chat, and do not call `saihm_join` for
-them.
+`saihm_join`: follow "A company Enterprise plan" below. Otherwise, when they ask,
+call `saihm_join`. The first call that would create a key answers with a question:
+whether they already have an identity to bring. Put it to them once, in your own
+words, and if they want a new one and have a GitHub account, call `saihm_join` again
+with `newIdentity: true`. It generates a 32-byte master secret locally at
+`~/.saihm/free-identity.key` (mode 600) and returns a one-time device sign-in link
+plus a short code. The user does the next part, in a browser: they open the link,
+sign in to GitHub, enter the code, and approve. That step confirms a unique person.
+The secret never leaves the machine. A user without a GitHub account, or one whose
+account the join refuses with `github_too_new` or `github_no_activity`, can start
+from <https://saihm.net/free> instead, which signs in with Google or Microsoft and
+gives the user their key and the steps to connect their assistant: let them follow
+those steps themselves. A refused join leaves its key file in `~/.saihm`: the new
+key then goes in another folder outside their projects, and
+`SAIHM_MASTER_SECRET_FILE` names it. Never have them paste the key into the chat,
+and do not call `saihm_join` for them.
 
 If the join is interrupted: the key file is written when the join starts, before
 approval, and it stays if the join stops while it waits. Calling `saihm_join` again
@@ -174,84 +181,91 @@ Three things to tell the user, in your own words:
    cells. That is the point of the design, and it is not recoverable.
 
 3. **A second computer, or a hosted agent.** Offer sharing first: a separate
-   identity on the second machine plus `saihm_share` (which takes an optional
-   `expiryEpoch` in whole hours since the UNIX epoch, e.g. `498192` for
-   2026-11-01 00:00 UTC) keeps work and personal apart, and a share can be revoked where
-   a copied key cannot. The sharing side needs the other's identity record, which
-   `npx -y @saihm/mcp-server-pro identity-record <file>` writes: public keys and the agent
-   ID only, safe to send. `saihm_share` takes the file's full path as `recipientRecordFile`
-   (or its `identityRecord` as `recipientRecord` and its `agentIdHash` as
-   `recipientPinnedAgentIdHashHex`). The reading side needs only the sharer's agent ID, as
-   the user gives it, and the memory's cellId: `saihm_recall` takes them as
-   `sharerPinnedAgentIdHashHex` and `cellId`. If they want the SAME memory there, have them run
-   `npx -y @saihm/mcp-server-pro export-identity` on the machine that holds the
-   key, with the same `SAIHM_*` settings their MCP client uses there (on a
-   stablecoin plan, `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD`), and set the two values it
-   writes, `SAIHM_IDENTITY` and `SAIHM_IDENTITY_PASSPHRASE`, in the other
-   environment's own variables or secrets settings, then start a new session (a
-   key file placed before the server starts also works where files can be
-   copied). Never run `saihm_join` there: it mints an unrelated identity with an
-   empty memory. Never ask them to paste either value into the chat, never
-   write either into a file, and never open or print the export file.
+   identity on the second machine (the free start is one per person) plus `saihm_share` (which takes an optional
+   `expiryEpoch` in whole hours since the UNIX epoch, e.g. `498192` for 2026-11-01
+   00:00 UTC) keeps work and personal apart, and a share can be revoked where a
+   copied key cannot. The sharing side needs the other's identity record, which
+   `npx -y @saihm/mcp-server-pro identity-record <file>` writes, run by the user
+   with the `SAIHM_*` settings that agent's client uses
+   (*Commands you run in a terminal* in `REFERENCE.md` says how): public keys and
+   the agent ID only, safe to send. `saihm_share` takes the file's full path as
+   `recipientRecordFile` (or its `identityRecord` as `recipientRecord` and its
+   `agentIdHash` as `recipientPinnedAgentIdHashHex`). The reading side needs only
+   the sharer's agent ID, as the user gives it, and the memory's cellId:
+   `saihm_recall` takes them as `sharerPinnedAgentIdHashHex` and `cellId`. If they
+   want the SAME memory there, have them run
+   `npx -y @saihm/mcp-server-pro export-identity` on the machine that holds the key,
+   with the same `SAIHM_*` settings their MCP client uses there
+   (*Commands you run in a terminal*, too), and set the two values it writes,
+   `SAIHM_IDENTITY` and `SAIHM_IDENTITY_PASSPHRASE`, in the other environment's own
+   variables or secrets settings, then start a new session (on
+   another computer of theirs, prefer a copy of the key file, placed before the server
+   starts, if no key is there yet).
+   Never run `saihm_join` there: it mints an unrelated identity with an empty
+   memory. Never ask them to paste either value into the chat, never write either
+   into a file, and never open or print the export file.
 
 Set `SAIHM_SELF_JOIN=0` to suppress `saihm_join` and expose only the canonical
-eight tools.
+eight tools; a key file then has to be named in the settings, with the plan
+(`SAIHM_MASTER_SECRET_FILE`, `SAIHM_TIER`).
 
 ## Paid tiers
 
-If the user already has a master secret, have them save it to a file readable
+If the user already has a master secret, have them save it to a new file readable
 only by them (never by pasting it into the chat) and point at it with
-`SAIHM_MASTER_SECRET_FILE`. A plan paid by card needs nothing more: the client
-finds it at sign-in. Add `SAIHM_TIER` and `SAIHM_PAYMENT_METHOD` only for a
-stablecoin plan. With `SAIHM_SELF_JOIN=0`, set `SAIHM_TIER` for every plan:
-`FREE` for a plan paid by card, which the client then finds at sign-in. Prefer
+`SAIHM_MASTER_SECRET_FILE`. A plan paid by card or M-PESA needs nothing more: the client
+finds it at sign-in. With `SAIHM_SELF_JOIN=0`, set `SAIHM_TIER` for every plan:
+`FREE` for a plan paid by card or M-PESA, which the client then finds at sign-in. Prefer
 the file over `SAIHM_MASTER_SECRET_HEX` for the reason given in step 1: an
 inline secret lands in the config store itself, which is frequently synced
 between machines. Have the user write the value; do not ask them to read it out
 to you. Full option table: see `REFERENCE.md`.
 
-Prices are on https://saihm.net/pricing. The `upgrade` command prints a card
-checkout link, which keeps the user's key and memories. After paying there is
-nothing to add to the client's settings: each client that runs SAIHM 0.15.0 or
-later finds the plan at its next sign-in, within the hour. On the computer where
-`upgrade` ran, a restart finds it at once; on another computer a restart reuses
-the sign-in kept there until it expires, within the hour. Do not set `SAIHM_TIER` to
-a plan paid by card: a paid `SAIHM_TIER` is kept as set, so a later plan change would not
-be followed. Stablecoin is paid on the website's join page,
-https://saihm.net/join, by a gasless signed authorization, and goes with
-`stablecoin`. Paying there starts a new
-identity with its own key; the memories on a key the user already has do not move
-to it. To upgrade an existing key, the user pays with the card link.
+Prices are on https://saihm.net/pricing. The `upgrade` command, which the user runs
+with the `SAIHM_*` settings the client uses (*Commands you run in a terminal* in
+`REFERENCE.md`), prints a card checkout link, which keeps the user's key and
+memories. After paying there is nothing to add to the client's settings: each client
+that runs SAIHM 0.15.0 or later finds the plan at its next sign-in, within the hour.
+On the computer where `upgrade` ran, a restart finds it at once; on another computer
+a restart reuses the sign-in kept there until it expires, within the hour. Do not
+set `SAIHM_TIER` to a plan paid by card or M-PESA: a paid `SAIHM_TIER` is kept as set, so a
+later plan change would not be followed. This program cannot sign in on a plan paid
+in stablecoin: the user emails ops@saihm.net to connect it. To keep the key they
+have and its memories, they pay with the card link.
 
 ## A company Enterprise plan
 
 An agent in a company Enterprise plan does not join and does not pay: the plan owner
-adds its agent ID to a slot. When the user says this agent is for such a plan, run this
-once in a terminal on the machine where the host runs, or have the user run it:
+[adds its agent ID to a slot](https://saihm.net/enterprise/owner). When the user
+says this agent is for such a plan, run this once in a terminal on the machine where
+the host runs, or have the user run it:
 
 ```sh
 npx -y @saihm/mcp-server-pro identity-record --create
 ```
 
-It writes the key, mode 600, to `~/.saihm/free-identity.key` (in `SAIHM_HOME` when that
-is set) with no device sign-in, marks it for the plan, shows the key's path and prints
-the identity record. The user gives the plan owner the record's `agentIdHash`, all 64
-characters (the `saihm_status` text shows only the first 16). In the MCP config, keep
-`SAIHM_ENDPOINT_URL`, add `SAIHM_MASTER_SECRET_FILE` with the key's full path, and leave
-`SAIHM_TIER` unset; with `SAIHM_SELF_JOIN=0`, set `SAIHM_TIER` to `FREE`. The client finds
-the plan at sign-in once the slot is filled; until then, memory calls say the key is set
-up for a company Enterprise plan. Do not call `saihm_join` for this key: on the marked key
-it starts nothing. Where an identity is already configured, the command creates nothing,
-and `identity-record` without `--create` prints that identity's agent ID. Never open or
-print the key file.
+It writes the key, mode 600, to `~/.saihm/free-identity.key` (in `SAIHM_HOME` when
+that is set) with no device sign-in, marks it for the plan, shows the key's path and
+prints the identity record. The user gives the plan owner the record's
+`agentIdHash`, all 64 characters (the `saihm_status` text shows only the first 16).
+In the MCP config, keep `SAIHM_ENDPOINT_URL`, add `SAIHM_MASTER_SECRET_FILE` with
+the key's full path, and leave `SAIHM_TIER` unset; with `SAIHM_SELF_JOIN=0`, set
+`SAIHM_TIER` to `FREE`. The client finds the plan at sign-in once the slot is
+filled; until then, memory calls say the key is set up for a company Enterprise
+plan. Do not call `saihm_join` for this key: on the marked key it starts nothing.
+Where an identity is already configured, the command creates nothing (for a key of
+its own, set `SAIHM_HOME` to another folder outside the user's projects first, and
+in the MCP config too), and `identity-record` without `--create` prints that
+identity's agent ID. Never open or print the key file.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 | --- | --- |
 | No tools appear, no error | Start-up setting missing or too low, or the config file is not valid JSON — see step 1 |
-| Tools appear, calls fail | `SAIHM_ENDPOINT_URL` unreachable |
+| Tools appear, calls fail | `SAIHM_ENDPOINT_URL` unreachable, or the service is down: https://saihm.net/status-systems.json |
 | Memory tools say the join is waiting for approval | The user has not approved yet. They open the link, sign in, enter the code and approve; the join then finishes by itself and the next memory call works, with no second `saihm_join` |
 | A memory call asks "Free join waiting?" | The identity has no free memory yet: the user approves the join they started, or says "Add SAIHM", which reuses the key that is there. An agent in a company Enterprise plan does not join: the plan owner adds its agent ID to a slot |
+| A call fails with `quota_hard_cap` | The allowance of the key's plan is used up. A paid plan's starts again each month; on the free plan, the user can still list and erase memories, and a paid plan keeps every one |
 | "SAIHM could not sign in: too many sign-ins in a short time" | Wait the time it names, then try again |
 | Tool calls report no identity | New user: `saihm_join` not yet run. Second machine or hosted session: `SAIHM_IDENTITY` and its passphrase not set there (point 3). Company Enterprise plan: no key yet, or, with `SAIHM_SELF_JOIN=0`, `SAIHM_MASTER_SECRET_FILE` not set (see "A company Enterprise plan") |

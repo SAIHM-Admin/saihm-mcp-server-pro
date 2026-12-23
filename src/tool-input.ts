@@ -82,3 +82,11 @@ export function optionalPattern(re: RegExp, message?: string) {
   if (!re.source.startsWith('^') || !re.source.endsWith('$')) throw new Error(`optionalPattern needs an anchored pattern: ${re.source}`);
   return optionalInput(z.string().regex(new RegExp(`^$|${re.source}`, re.flags), message));
 }
+
+/**
+ * An optional whole number of up to 20 digits, advertised as a string of digits or the blank, like every number too long
+ * for a JSON one here. A JSON number is read as its digits: a model shown `seq=6` writes 6 as often as "6".
+ */
+export function optionalDigits() {
+  return z.preprocess((v) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? String(v) : v), optionalPattern(/^[0-9]{1,20}$/));
+}

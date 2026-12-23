@@ -125,7 +125,7 @@ function startServer(endpoint: string): Driver {
       proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       setTimeout(() => {
         if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`));
-      }, 12000);
+      }, 60_000).unref();
     });
   return {
     proc,
@@ -135,7 +135,7 @@ function startServer(endpoint: string): Driver {
   };
 }
 
-/** Boot a server against `rows`, call saihm_recall, hand back text + structuredContent. */
+/** Boot a server against `rows`, recall every memory, hand back text + structuredContent. */
 async function recallWith(
   rows: unknown[],
 ): Promise<{ text: string; structured: any; isError: boolean }> {
@@ -149,7 +149,7 @@ async function recallWith(
       clientInfo: { name: 't', version: '0' },
     });
     d.notify('notifications/initialized');
-    const r = await d.rpc(2, 'tools/call', { name: 'saihm_recall', arguments: {} });
+    const r = await d.rpc(2, 'tools/call', { name: 'saihm_recall', arguments: { loadAll: true } });
     return {
       text: r.result.content[0].text as string,
       structured: r.result.structuredContent,

@@ -8,11 +8,21 @@
  * plan, always wins (see `bootFromEnv`). A paid sign-in the endpoint refuses for want of an active subscription removes
  * it, and the client goes back to the free plan.
  *
+ * A PLAN THAT ENDED IS KEPT, MARKED `ended` (0.17.0), until a plan is found: it is never signed in on, and says only what
+ * to renew, in the status and at the end of the free allowance. Without it, the sessions after the one that met the
+ * refusal knew of no plan at all. A client before 0.17.0 reads a file with that field as no file: it starts on the free
+ * plan, as after the removal, and its next save replaces it.
+ *
+ * A PLAN THAT IS A COMPANY'S SLOT IS SAVED WITH `slot: true` (0.17.0): the service signs a slot in as PRO or PRO_FAST, and
+ * only the sign-in says that it is one. Kept here, every later session knows whose plan it is, also where no sign-in is
+ * kept (an inline key, an identity token, a key file elsewhere). An older client reads that file as no file, too.
+ *
  * NOTHING HERE TRUSTS THE FILE, as for the kept sign-in: it is used only when it is a regular file of this user's, with
  * one name, that no other user can read or write (0600), small, holding exactly what this package writes, for this
  * agent ID, naming a plan and a payment method from the closed sets below. Anything else is ignored, never repaired or
  * reported, and the next save replaces it. The worst a planted file can do is name a plan this identity does not hold,
- * which costs one refused sign-in and removes the file. Every failure here is silent.
+ * which costs one refused sign-in and removes the file, or, marked `ended`, a renewal advised that is not due. Every
+ * failure here is silent.
  */
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
@@ -48,6 +58,11 @@ export function paidPlanOf(v: unknown): PaidPlan | undefined {
   if (typeof tier !== 'string' || !PAID_PLAN_TIERS.includes(tier)) return undefined;
   if (typeof paymentMethod !== 'string' || !PAID_PLAN_METHODS.includes(paymentMethod)) return undefined;
   return { tier, paymentMethod };
+}
+
+/** A plan that ended (0.17.0), and whether it was a slot of a company Enterprise plan, which only its owner renews. */
+export interface EndedPlan extends PaidPlan {
+  slot: boolean;
 }
 
 export class PlanFile {
@@ -94,24 +109,51 @@ export class PlanFile {
     return total > MAX_PLAN_FILE_BYTES ? undefined : JSON.parse(buf.subarray(0, total).toString('utf8'));
   }
 
-  /** The plan saved for this agent ID, or undefined. Never throws. */
+  /** The plan saved for this agent ID, or undefined, also for one that ended. Never throws. */
   read(): PaidPlan | undefined {
+    const s = this.saved();
+    return s?.ended === undefined ? s?.plan : undefined;
+  }
+
+  /** The plan kept for this agent ID as ended (0.17.0), or undefined. Never throws. */
+  ended(): EndedPlan | undefined {
+    const s = this.saved();
+    return s?.ended === undefined ? undefined : { ...s.plan, slot: s.ended === 'slot' };
+  }
+
+  /**
+   * Whether the plan this file names, ended or not, is a company's slot (0.17.0); with `plan`, only when it names that one:
+   * two clients on one home can be on two plans of the key. Never throws.
+   */
+  onSlot(plan?: PaidPlan): boolean {
+    const s = this.saved();
+    if (s === undefined || (plan !== undefined && (s.plan.tier !== plan.tier || s.plan.paymentMethod !== plan.paymentMethod))) return false;
+    return s.slot || s.ended === 'slot';
+  }
+
+  private saved(): { plan: PaidPlan; ended: unknown; slot: boolean } | undefined {
     try {
       const doc = this.parsed((st) => this.acceptable(st));
       if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) return undefined;
-      const d = doc as Record<string, unknown>;
+      const { ended, slot, ...d } = doc as Record<string, unknown>;
+      if ('ended' in doc && ended !== 'plan' && ended !== 'slot') return undefined;
+      if ('slot' in doc && (slot !== true || 'ended' in doc)) return undefined;
       const own = Object.keys(d);
       if (own.length !== KEYS.length || !KEYS.every((k) => Object.prototype.hasOwnProperty.call(d, k))) return undefined;
       if (d.kind !== KIND || d.version !== 1 || d.agentIdHash !== this.agentIdHash || d.source !== 'server') return undefined;
       if (typeof d.savedAt !== 'string' || Number.isNaN(Date.parse(d.savedAt))) return undefined;
-      return paidPlanOf(d);
+      const plan = paidPlanOf(d);
+      return plan && { plan, ended, slot: slot === true };
     } catch {
       return undefined;
     }
   }
 
-  /** Save `plan` for this agent ID, replacing whatever the file held. Returns whether it was written. Never throws. */
-  keep(plan: PaidPlan): boolean {
+  /**
+   * Save `plan` for this agent ID, replacing whatever the file held; `ended` keeps it as one that ended, and `slot` as one
+   * that is a company's slot (both 0.17.0). Returns whether it was written. Never throws.
+   */
+  keep(plan: PaidPlan, ended?: 'plan' | 'slot', slot = false): boolean {
     const valid = paidPlanOf(plan);
     if (valid === undefined) return false;
     const doc = JSON.stringify({
@@ -122,6 +164,8 @@ export class PlanFile {
       paymentMethod: valid.paymentMethod,
       source: 'server',
       savedAt: new Date().toISOString(),
+      ended, // absent unless it did
+      slot: slot && ended === undefined ? true : undefined, // absent unless it is one
     });
     try {
       // The folder the sequence marks already use: made 0700 if an identity token or an inline secret booted here first.

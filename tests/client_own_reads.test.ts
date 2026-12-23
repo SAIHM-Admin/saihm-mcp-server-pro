@@ -1,13 +1,14 @@
 // The client half of the own-cell reads and receipts: a write's receipt carries the origin's commit time, an erasure's
-// own line carries the destruction anchor only when the receipt proves it, the version listing is taken whole or not at
-// all, and an erasure recorded in the rotated predecessor still keeps a cached copy off the disk.
+// own line carries the destruction anchor only when the receipt proves it, an erasure leaves one line whichever of its
+// receipt and its event arrives first, the version listing is taken whole or not at all, and an erasure recorded in the
+// rotated predecessor still keeps a cached copy off the disk.
 //
 // Runner: npx tsx --test tests/client_own_reads.test.ts
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WireEnvelope } from '@saihm/client-pro';
@@ -115,6 +116,266 @@ test('an own erasure line says complete:true, with the anchor, only when the rec
       }
     });
   } finally { await r.done(); }
+});
+
+/** When a forget's answer and the event that reports the same erasure reach the client. */
+type Order =
+  | 'answer first'                    // the test sends the event itself, once the forget has returned
+  | 'event first'                     // the answer leaves only after the client has written the event's lines
+  | 'event while the answer arrives'  // half of the answer, then the event and its lines, then the rest
+  | 'both at once'                    // the same instant, on their two connections
+  | 'event, then no answer';          // the connection drops instead
+interface Forget { order: Order; anchor: string | null; eventAnchor?: string | null; between?: () => void }
+
+/**
+ * An endpoint that reports this identity's own erasures as events, and any number of clients that follow them, each as
+ * its own process would (the first to start holds the writer's lease of the shared folder; `events: false` follows none).
+ */
+async function followed(fn: (r: {
+  start: (opts?: { events?: boolean; recallCachePath?: string }) => Promise<SaihmProClient>;
+  next: (f: Forget) => void;
+  report: () => Promise<void>;
+  elsewhere: (cellId: string, anchor: string) => Promise<void>;
+  settled: () => Promise<void>;
+  lines: (cellId: string) => Record<string, unknown>[];
+  gaps: () => unknown[];
+  dir: string;
+  root: string;
+}) => Promise<void>): Promise<void> {
+  const OPERATOR = '0f'.repeat(16);
+  const log: Record<string, unknown>[] = [];
+  const waiting = new Set<() => void>();
+  const asked: Array<{ pos: number; go: () => void }> = [];
+  let polled = -1, idn = 0, owed: (() => void) | undefined;
+  let how: Forget = { order: 'answer first', anchor: ANCHOR };
+  const root = mkdtempSync(join(tmpdir(), 'saihm-one-line-'));
+  const dir = join(root, 'tenants', H);
+  // A poll whose cursor covers an event proves its lines are in: the cursor moves only after they are.
+  // Bounded, so a client that stops polling fails the test instead of hanging it.
+  const past = (pos: number): Promise<void> => (polled >= pos ? Promise.resolve() : new Promise((go, fail) => {
+    const t = setTimeout(() => fail(new Error(`no poll past event ${pos}`)), 60_000);
+    asked.push({ pos, go: () => { clearTimeout(t); go(); } });
+  }));
+  const event = (cellId: string, at: string, anchor: string | null): number => {
+    log.push({ id: (++idn).toString(16).padStart(64, '0'), kind: 'cell-erased', at, cellId, ...(anchor === null ? { complete: false, reason: 'not-attested' } : { complete: true, destructionAnchor: anchor }) });
+    for (const w of [...waiting]) w();
+    return log.length;
+  };
+  const server: Server = createServer((req, res: ServerResponse) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', async () => {
+      const send = (o: unknown): void => { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(o)); };
+      if (req.url === '/mcp/info') {
+        return send({ events: { v: [1], path: '/mcp/events', operator: OPERATOR, maxWaitMs: 25000, maxEvents: 256, maxResponseBytes: 262144, retentionS: 604800, maxPollsPerIdentity: 4, minEmptyPollMs: 5000, maxCellIdBytes: 256, kinds: ['share-created', 'cell-written', 'cell-erased'] } });
+      }
+      const b = JSON.parse(body) as { cursor?: string | null; method?: string; params?: Record<string, unknown> };
+      if (req.url === '/mcp/events') {
+        const from = b.cursor === null ? null : Number(String(b.cursor).slice(1));
+        if (from !== null) { polled = Math.max(polled, from); for (const a of asked.splice(0)) if (a.pos <= polled) a.go(); else asked.push(a); }
+        const answer = (): void => send({ v: 1, operator: OPERATOR, events: log.slice(from ?? log.length), cursor: `p${log.length}`, more: false, gap: from === null });
+        if (from === null || log.length > from) return answer();
+        const wake = (): void => { waiting.delete(wake); answer(); };
+        waiting.add(wake);
+        res.on('close', () => waiting.delete(wake));
+        return;
+      }
+      if (b.method !== 'saihm_forget') return send(b.params?.sharesOnly === true ? { mode: 'shares', added: [], liveSharedKeys: [] } : []);
+      const cellId = String(b.params?.id), at = new Date().toISOString(), { order, anchor, between } = how;
+      const report = (): number => event(cellId, at, how.eventAnchor === undefined ? anchor : how.eventAnchor);
+      const answer = JSON.stringify({ cellId, shardId: 'ab'.repeat(32), sharesPurged: 0, steps: [], epoch: '1', at, ...(anchor === null ? { complete: false, reason: 'not-attested' } : { complete: true, destructionAnchor: anchor }) });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (order === 'answer first') { owed = report; res.end(answer); return; }
+      if (order === 'both at once') { report(); res.end(answer); return; }
+      if (order === 'event while the answer arrives') res.write(answer.slice(0, 40));
+      await past(report());
+      between?.();
+      if (order === 'event, then no answer') res.destroy(); else res.end(order === 'event first' ? answer : answer.slice(40));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const clients: SaihmProClient[] = [];
+  const read = (name: string): Record<string, unknown>[] => {
+    try { return readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>); } catch { return []; }
+  };
+  try {
+    await withFeedRoot(root, () => fn({
+      dir, root,
+      start: async (opts = {}) => {
+        const c = new SaihmProClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`, 'Bearer test', SEED, {
+          tier: 'PRO', seqStatePath: join(root, `seq-${clients.length}.json`), ...(opts.recallCachePath ? { recallCachePath: opts.recallCachePath } : {}),
+        });
+        clients.push(c);
+        if (opts.events === false) return c;
+        c.startShareEvents();
+        await past(0);   // the first client's second poll: it leads, and its opening gap is written
+        return c;
+      },
+      next: (f) => { how = f; },
+      report: async () => { const go = owed; owed = undefined; assert.ok(go, 'a forget answered first'); go(); await past(log.length); },
+      // An erasure no client here asked for.
+      elsewhere: (cellId, anchor) => past(event(cellId, new Date().toISOString(), anchor)),
+      settled: () => past(log.length),
+      // The rotated file first, as a reader takes them.
+      lines: (cellId) => [...read('erasures.ndjson.1'), ...read('erasures.ndjson')].filter((l) => l.cellId === cellId),
+      gaps: () => read('changes.ndjson').filter((l) => l.kind === 'gap').map((l) => l.reason),
+    }));
+  } finally {
+    for (const c of clients) await c.stopShareEvents();
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+const sources = (ls: Record<string, unknown>[]): unknown[] => ls.map((l) => l.source);
+
+test('an erasure leaves one line, whichever of its answer and its event arrives first, and that line is in before forget returns', async () => {
+  await followed(async (r) => {
+    const c = await r.start();
+    let n = 0;
+    for (const [order, source] of [['answer first', 'mcp-client'], ['event first', 'server-event'], ['event while the answer arrives', 'server-event']] as const) {
+      const id = `cell-${++n}`, anchor = `anchor-${n}`;
+      r.next({ order, anchor });
+      const out = await c.forget(id);
+      assert.deepEqual([out.complete, out.destructionAnchor, out.feedResidual], [true, anchor, undefined], order);
+      assert.deepEqual(sources(r.lines(id)), [source], `${order}: when forget returned`);
+      if (order === 'answer first') await r.report();
+      await r.settled();
+      const [line, ...more] = r.lines(id);
+      assert.deepEqual(more, [], `${order}: after the event`);
+      // Whichever side wrote it, it says all a reader uses. The feed's report adds only when it arrived.
+      const { at, receivedAt, ...rest } = line!;
+      assert.deepEqual(rest, { v: 1, cellId: id, agentIdHash: H, complete: true, destructionAnchor: anchor, source }, order);
+      assert.match(String(at), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, order);
+      assert.equal(receivedAt === undefined, source === 'mcp-client', order);
+    }
+    // The two answers on their two connections in the same instant: either may be read first.
+    for (let i = 0; i < 25; i++) {
+      r.next({ order: 'both at once', anchor: `race-${i}` });
+      await c.forget(`race-${i}`);
+      await r.settled();
+      assert.equal(r.lines(`race-${i}`).length, 1, `race ${i}: ${JSON.stringify(sources(r.lines(`race-${i}`)))}`);
+    }
+  });
+});
+
+test('only the report of this very erasure stands in for its line: none without an anchor, or under another one, and one report for one forget', async () => {
+  await followed(async (r) => {
+    const c = await r.start();
+    // Without an anchor nothing names the erasure, so both lines are written, as before, in either order.
+    r.next({ order: 'event first', anchor: null });
+    await c.forget('bare-1');
+    assert.deepEqual(sources(r.lines('bare-1')), ['server-event', 'mcp-client']);
+    r.next({ order: 'answer first', anchor: null });
+    await c.forget('bare-2');
+    await r.report();
+    assert.deepEqual(sources(r.lines('bare-2')), ['mcp-client', 'server-event']);
+    // An event under another anchor is another erasure of the id, made elsewhere: its line says so, though it arrived while
+    // this one was on its way, and this one still gets its own.
+    r.next({ order: 'event first', anchor: 'mine', eventAnchor: 'theirs' });
+    await c.forget('two');
+    assert.deepEqual(
+      r.lines('two').map((l) => [l.source, l.destructionAnchor, 'receivedAt' in l]),
+      [['server-event', 'theirs', true], ['mcp-client', 'mine', false]],
+    );
+    // An endpoint that names two erasures of one id alike: the report that stood in for the first does not swallow the
+    // second. Its line is in when forget returns, not only once its own event arrives.
+    r.next({ order: 'event first', anchor: 'reused' });
+    await c.forget('again');
+    assert.deepEqual(sources(r.lines('again')), ['server-event']);
+    r.next({ order: 'answer first', anchor: 'reused' });
+    await c.forget('again');
+    assert.deepEqual(sources(r.lines('again')), ['server-event', 'mcp-client']);
+    await r.report();
+    assert.equal(r.lines('again').length, 2);
+    // Nor one made elsewhere later.
+    r.next({ order: 'event first', anchor: 'reused' });
+    await c.forget('third');
+    await r.elsewhere('third', 'reused');
+    assert.deepEqual(sources(r.lines('third')), ['server-event', 'server-event']);
+  });
+});
+
+test('a forget that gets no answer keeps the line its event left, and says it failed', async () => {
+  await followed(async (r) => {
+    const c = await r.start();
+    r.next({ order: 'event, then no answer', anchor: 'lost' });
+    await assert.rejects(c.forget('cell-1'), (e: unknown) => e instanceof SaihmEndpointError);
+    await r.settled();
+    assert.deepEqual(r.lines('cell-1').map((l) => [l.source, l.complete, l.destructionAnchor]), [['server-event', true, 'lost']]);
+    // Asked again, the endpoint has nothing more to erase and says so: that answer is recorded, as before.
+    r.next({ order: 'answer first', anchor: null });
+    const out = await c.forget('cell-1');
+    assert.equal(out.complete, false);
+    assert.deepEqual(sources(r.lines('cell-1')), ['server-event', 'mcp-client']);
+  });
+});
+
+test('the erasure file unwritable or rotated between the event and the answer: one line, or the answer says there is none', async () => {
+  await followed(async (r) => {
+    const c = await r.start();
+    const file = join(r.dir, 'erasures.ndjson'), aside = join(r.root, 'aside');
+    // Unwritable when the event arrives (a gap covers it), writable again for the forget: its own line.
+    mkdirSync(file);
+    r.next({ order: 'event first', anchor: 'k1', between: () => rmSync(file, { recursive: true }) });
+    let out = await c.forget('late');
+    assert.equal(out.feedResidual, undefined);
+    assert.deepEqual(sources(r.lines('late')), ['mcp-client']);
+    assert.deepEqual(r.gaps(), ['fresh-start', 'unwritable-event']);
+    // The event's line is in, then the file cannot be written: nothing is owed, so nothing is reported as missing.
+    r.next({ order: 'event first', anchor: 'k2', between: () => { renameSync(file, aside); mkdirSync(file); } });
+    out = await c.forget('early');
+    assert.equal(out.feedResidual, undefined);
+    rmSync(file, { recursive: true });
+    renameSync(aside, file);
+    assert.deepEqual(sources(r.lines('early')), ['server-event']);
+    // Rotated in between, as the writer moves it.
+    r.next({ order: 'event first', anchor: 'k3', between: () => renameSync(file, `${file}.1`) });
+    out = await c.forget('moved');
+    assert.equal(out.feedResidual, undefined);
+    assert.equal(existsSync(file), false, 'no second line opened a new file');
+    assert.deepEqual(sources(r.lines('moved')), ['server-event']);
+    // Unwritable throughout: no line, and the answer says so, as before.
+    mkdirSync(file);
+    r.next({ order: 'event first', anchor: 'k4' });
+    out = await c.forget('never');
+    assert.match(String(out.feedResidual), /erasure feed line could not be written/);
+    rmSync(file, { recursive: true });
+    assert.deepEqual(r.lines('never'), []);
+  });
+});
+
+test('two processes on one home still leave a line each; without events, and with the copy locked by another session, the forget keeps its own rules', async () => {
+  await followed(async (r) => {
+    const leader = await r.start(), other = await r.start(), silent = await r.start({ events: false });
+    // The one that follows events cannot know the other's erasure for its own: both lines, in either order.
+    r.next({ order: 'event first', anchor: 'k1' });
+    await other.forget('b1');
+    assert.deepEqual(sources(r.lines('b1')), ['server-event', 'mcp-client']);
+    r.next({ order: 'answer first', anchor: 'k2' });
+    await other.forget('b2');
+    await r.report();
+    assert.deepEqual(sources(r.lines('b2')), ['mcp-client', 'server-event']);
+    // A client that follows no events writes its own line, always.
+    r.next({ order: 'event first', anchor: 'k3' });
+    await silent.forget('b3');
+    assert.deepEqual(sources(r.lines('b3')), ['server-event', 'mcp-client']);
+    // The leader's own erasures leave one.
+    r.next({ order: 'event first', anchor: 'k4' });
+    await leader.forget('b4');
+    assert.deepEqual(sources(r.lines('b4')), ['server-event']);
+  });
+  await followed(async (r) => {
+    const copy = join(r.root, 'copy.json');
+    const c = await r.start({ recallCachePath: copy });
+    // Another live session holds the copy: the forget waits, then goes on without the lock and says the copy was not purged.
+    writeFileSync(`${copy}.lock`, `${process.pid} ${Date.now()} aa`);
+    r.next({ order: 'event first', anchor: 'k1' });
+    const out = await c.forget('held');
+    assert.match(String(out.localCacheResidual), /could not be cleaned/);
+    assert.equal(out.feedResidual, undefined);
+    assert.deepEqual(sources(r.lines('held')), ['server-event']);
+  });
 });
 
 test('the version listing: requested alone, paged with after, a null seq kept; a recall answer is not a listing', async () => {

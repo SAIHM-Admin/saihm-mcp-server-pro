@@ -50,6 +50,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  readSync,
   writeSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join as pathJoin } from 'node:path';
@@ -121,7 +122,9 @@ export const MAX_FEED_CELL_ID_CHARS = 64;
 
 /**
  * Which emit site produced a line. Consumers use it to explain an INCOMPLETE in a report. `server-event` is an erasure
- * the event feed reported, made by another process or device of this identity.
+ * the event feed reported. It was made by another process or device of this identity, or by this process: where the
+ * report came before the forget's own answer, and is then that erasure's one line, or where the two share no destruction
+ * anchor, and each leaves a line.
  */
 export type ErasureFeedSource = 'mcp-client' | 'blind-endpoint-pre' | 'blind-endpoint-post' | 'server-event';
 
@@ -307,6 +310,26 @@ export function buildFeedLine(rec: ErasureFeedRecord): string {
 }
 
 /**
+ * Whether the feed ends in the middle of a line (0.17.0): a power cut can keep the start of a line and lose its end. A line
+ * written right after it would be one line with it, and that erasure could not be read either. The unfinished line stays
+ * as it is: it was never flushed, so nobody relied on it. A file that cannot be read says no: this never stops an erasure.
+ */
+function endsMidLine(path: string): boolean {
+  try {
+    const tailReader = openSync(path, 'r');
+    try {
+      const size = fstatSync(tailReader).size;
+      const last = Buffer.alloc(1);
+      return size > 0 && readSync(tailReader, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+    } finally {
+      closeSync(tailReader);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Append one line and fsync it. Append-only: never rewrite, truncate, or rotate in place.
  *
  * `fsync` is the point of the exercise. The contract is that the line is DURABLE before the erasure
@@ -317,7 +340,7 @@ export function buildFeedLine(rec: ErasureFeedRecord): string {
  */
 export function appendFeedLine(path: string, line: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const buf = Buffer.from(line, 'utf8');
+  const buf = Buffer.from(endsMidLine(path) ? `\n${line}` : line, 'utf8');
   const fd = openSync(path, 'a', 0o600);
   const sizeBefore = fstatSync(fd).size;
   let off = 0;
@@ -375,9 +398,11 @@ export function appendFeedLines(path: string, lines: readonly string[]): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // Not `fd`: a source sweep keys an open by the name it is bound to, and that name belongs to the single append above.
   const out = openSync(path, 'a', 0o600);
+  let lead = endsMidLine(path) ? '\n' : '';
   try {
     for (const line of lines) {
-      const buf = Buffer.from(line, 'utf8');
+      const buf = Buffer.from(lead + line, 'utf8');
+      lead = '';
       const sizeBefore = fstatSync(out).size;
       let off = 0;
       try {
@@ -437,9 +462,8 @@ export function emitErasureLineReporting(
     return undefined;
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
-    return (
-      `the erasure is complete and irreversible, but the downstream erasure feed line could not be ` +
-      `written, so nothing derived from this cell has been told to purge it: ${why}`
-    );
+    // It says what was not recorded, and nothing of the erasure (0.17.0): a forget the endpoint did not find, or could not
+    // make durable, writes a line too, and there "the erasure is complete" was untrue.
+    return `the erasure feed line could not be written, so nothing made from this memory on this device was told to drop it: ${why}`;
   }
 }

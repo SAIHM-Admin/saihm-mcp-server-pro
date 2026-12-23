@@ -7,13 +7,17 @@
  * of a faulted cell fails and recall-all and the delta leave it out) is driven by seeded random sequences of operations,
  * in two worlds: this device with the recall copy on, and with it off. Each world is judged against its own store:
  *
- * - I1 lost update: a stored edit replaced a version, written by another device, that this process never saw.
- * - I2 false refusal: the endpoint refused an edit while the store held exactly the version this process last saw.
- * - I4 recall: a recall answers exactly the versions the store holds (a faulted cell may be missing; with the copy on, a
- *   cell this device erased stays out of the copy, the documented limitation).
- * - I5 text: a refusal says what is true now (changed / erased / cellId used).
- * - I9 a refusal made on this device with nothing asked is the erased text, and true: the memory was gone at some point
+ * - I1 lost update (0.17.0, every edit): a stored edit replaced a version that this process never showed its caller, did
+ *   not write itself and its caller did not name (`baseSeq`), whoever wrote it.
+ * - I2 false refusal: an edit was refused while the store held exactly the version last shown here, or the one named.
+ * - I4 recall: a recall answers exactly the versions the store holds, a keyword recall those that hold the word (a
+ *   faulted cell may be missing; with the copy on, a cell this device erased stays out of the copy, the documented
+ *   limitation).
+ * - I5 text: a refusal says what is true now (changed / erased / cellId used / not shown).
+ * - I9 a refusal made on this device with nothing asked and the erased text is true: the memory was gone at some point
  *   since this process last saw it live.
+ * - I10 an edit reads its memory at most once, whatever comes of it.
+ * - I11 the way out a refusal names works: a memory read by its id, then edited, is stored, with `baseSeq` or without.
  * - I8R an edit saved an erased memory again although this process knew it erased (its own read found it gone, or a
  *   forget, the feed, a read or a copy-on recall had shown it). Without any such record (the same session, erased
  *   elsewhere, nothing read since) only the endpoint can refuse it: counted, not failed.
@@ -43,10 +47,12 @@ const RECIPIENT = deriveIdentity(new Uint8Array(32).fill(42));
 const CHANGED = 'This memory has changed since this device last read or saved it, so your edit was not saved.';
 const ERASED = 'This memory was erased, so your edit was not saved.';
 const USED = 'This cellId was already used by a memory saved earlier';
+const UNSHOWN = 'Read this memory by its cellId, then make your edit again';
+const NO_BASE = 'no memory has this cellId now';
 const TEXTS = process.env.MODEL_TEXTS !== '0';
 
 // ── the reference store ─────────────────────────────────────────────────────────────────────────────────────────────
-interface Ver { wire: WireEnvelope; seq: bigint; commitment: string; writer: 'A' | 'B'; acked: boolean }
+interface Ver { wire: WireEnvelope; seq: bigint; commitment: string; writer: 'A' | 'B'; acked: boolean; session: number }
 type Answer = { status: number; body: unknown } | 'drop';
 class Store {
   s1 = new Map<string, Ver>();
@@ -54,6 +60,8 @@ class Store {
   history = new Map<string, Ver[]>();
   faulted = new Set<string>();
   writer: 'A' | 'B' = 'A';
+  /** Which of this device's processes is running: a version it wrote is its own only in the process that wrote it. */
+  session = 0;
   dropNextA = false;
   page = 3;
   log: string[] = [];
@@ -68,7 +76,7 @@ class Store {
       if (mark !== undefined && seq <= mark) return { status: 409, body: { error: 'BLIND_STALE_SEQ', reason: 'seq <= high-water mark' } };
       const drop = this.writer === 'A' && this.dropNextA;
       this.dropNextA = false;
-      const v: Ver = { wire: w, seq, commitment: c, writer: this.writer, acked: !drop };
+      const v: Ver = { wire: w, seq, commitment: c, writer: this.writer, acked: !drop, session: this.session };
       this.s1.set(w.cellId, v);
       this.hwm.set(w.cellId, seq);
       this.history.set(w.cellId, [...(this.history.get(w.cellId) ?? []), v]);
@@ -153,7 +161,8 @@ class World {
   readonly dir: string;
   readonly feedDir: string;
   A!: SaihmProClient;
-  obs = new Map<string, Obs>(); // what A's process last saw live of each cell
+  obs = new Map<string, Obs>(); // what A's process last showed its caller of each cell, or wrote itself
+  words = new Map<string, string>(); // the word each version's text holds, by commitment (see `wordOf`)
   goneSince = new Set<string>(); // gone at some point since A's process last saw it live (or since it started)
   recordable = new Set<string>(); // since then, A's process was shown or told it was erased
   feedNamed = new Set<string>(); // erased by this device: kept out of the copy for the rest of the run
@@ -178,25 +187,37 @@ class World {
   }
   restart(): void {
     this.A = new SaihmProClient(this.url, 'Bearer test', MASTER, this.opts());
+    this.store.session++;
     this.obs.clear();
     this.recordable.clear();
     this.goneSince = new Set([...this.store.history.keys()].filter((id) => !this.store.s1.has(id)));
   }
+  /** A's process read this version for itself: live again, and shown to nobody. */
+  read(id: string, v: Obs | undefined): void {
+    if (!v) return;
+    this.goneSince.delete(id);
+    this.recordable.delete(id);
+  }
+  /** A's process showed its caller this version, or wrote it. */
   see(id: string, v: Obs | undefined): void {
     if (!v) return;
     this.obs.set(id, v);
-    this.goneSince.delete(id);
-    this.recordable.delete(id);
+    this.read(id, v);
   }
 }
 
 const outcome = (e: unknown): string => (e instanceof SaihmEndpointError ? `ERR ${e.status}/${e.code}` : `ERR ${String((e as Error)?.message ?? e).slice(0, 40)}`);
 const verOf = (v: Ver | undefined): Obs | undefined => (v ? { seq: v.seq, commitment: v.commitment } : undefined);
 
+/** The word a text written at step `n` holds, for keyword recalls. */
+const wordOf = (n: number): string => (n % 2 === 0 ? 'amber' : 'cobalt');
+
 async function bWrite(w: World, id: string, text: string): Promise<string> {
   w.store.writer = 'B';
   try {
-    await new SaihmProClient(w.url, 'Bearer test', MASTER, { tier: 'PRO' }).remember(text, { cellId: id });
+    const B = new SaihmProClient(w.url, 'Bearer test', MASTER, { tier: 'PRO' });
+    await B.recallOne(id); // as any device: it reads the memory, then edits it
+    await B.remember(text, { cellId: id });
     return 'stored';
   } catch (e) {
     return outcome(e);
@@ -207,7 +228,9 @@ async function bWrite(w: World, id: string, text: string): Promise<string> {
 
 type Op =
   | { k: 'recall' | 'restart' | 'aDrop' }
-  | { k: 'edit' | 'create' | 'createNew' | 'one' | 'share' | 'bEdit' | 'bErase' | 'bRecreate' | 'aForget' | 'a2Forget' | 'fault'; id: string };
+  | { k: 'recallWord'; word: string }
+  | { k: 'editFrom'; id: string; base: 'live' | 'older' | 'newer' }
+  | { k: 'readEdit' | 'edit' | 'create' | 'createNew' | 'one' | 'share' | 'bEdit' | 'bErase' | 'bRecreate' | 'aForget' | 'a2Forget' | 'fault'; id: string };
 
 async function apply(w: World, op0: Op, n: number): Promise<string> {
   const op = 'id' in op0 && w.alias.has(op0.id) ? ({ ...op0, id: w.alias.get(op0.id)! } as Op) : op0;
@@ -216,15 +239,22 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
   const before = st.log.length;
   let out: string;
   switch (op.k) {
-    case 'recall': {
+    case 'recall':
+    case 'recallWord': {
       const copyHeld = w.on && (w.A as unknown as { recallCache: { size: number } }).recallCache.size > 0;
       const faulted = new Set(st.faulted);
       try {
-        const cells: RecalledCell[] = await w.A.recall();
+        const cells: RecalledCell[] = await w.A.recall(op.k === 'recallWord' ? op.word : undefined);
+        // Every memory it read was live; only those in its answer were shown.
+        for (const [id, v] of st.s1) if (!faulted.has(id)) w.read(id, verOf(v));
         for (const c of cells) w.see(c.cellId, { seq: BigInt(c.seq), commitment: c.commitmentHash });
         // I4: exactly the store's versions; a faulted cell may be missing, and with the copy on one this device erased
         const got = new Map(cells.map((c) => [c.cellId, c.commitmentHash]));
         for (const [id, v] of st.s1) {
+          if (op.k === 'recallWord' && w.words.get(v.commitment) !== op.word) {
+            if (got.has(id)) w.bad.push(`I4 recall of ${op.word} answered ${id.slice(0, 4)}, which does not hold it`);
+            continue;
+          }
           const skip = faulted.has(id) || (w.on && w.feedNamed.has(id));
           if (got.has(id) ? got.get(id) !== v.commitment : !skip) w.bad.push(`I4 recall: ${id.slice(0, 4)} ${got.has(id) ? 'at another version' : 'left out'}`);
         }
@@ -237,50 +267,94 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
       st.faulted.clear();
       break;
     }
+    case 'readEdit': {
+      // The way out every refusal names: read the memory by its id, then make the edit, naming the version read or not.
+      try {
+        const c = await w.A.recallOne(op.id);
+        if (!c) {
+          w.recordable.add(op.id);
+          out = 'null';
+          break;
+        }
+        w.see(c.cellId, { seq: BigInt(c.seq), commitment: c.commitmentHash });
+        const drops = st.dropNextA;
+        try {
+          await w.A.remember(`#${n} read, then edited ${wordOf(n)}`, { cellId: op.id, ...(n % 3 === 0 ? { baseSeq: c.seq } : {}) });
+          out = 'stored';
+        } catch (e) {
+          out = outcome(e);
+          if (!drops) w.bad.push(`I11 REFUSED AFTER A READ: ${op.id.slice(0, 4)}: ${failText(e)}`);
+          break;
+        }
+        w.see(op.id, verOf(st.s1.get(op.id)));
+      } catch (e) {
+        out = outcome(e);
+      }
+      break;
+    }
     case 'edit':
+    case 'editFrom':
     case 'create': {
       const id = op.id;
-      const observed = w.obs.get(id);
+      const shown = w.obs.get(id);
       const replaced = st.s1.get(id);
       const hwmBefore = st.hwm.get(id);
-      const preRead = !P(w.A).seq.observedLiveThisRun(id);
       const mark = P(w.A).seq.current(id);
       const wasGone = w.goneSince.has(id);
+      // The version its caller says it starts from: the live one, the one before it, or one nobody has written.
+      const baseSeq = op.k !== 'editFrom' ? undefined : (hwmBefore ?? 0n) + (op.base === 'live' ? 0n : op.base === 'older' ? -1n : 3n);
+      const named = baseSeq !== undefined && baseSeq >= 0n ? baseSeq : undefined;
+      const startsHere = (v: Ver): boolean => (named !== undefined ? named === v.seq : shown?.commitment === v.commitment);
+      const own = (v: Ver): boolean => v.writer === 'A' && !v.acked && v.session === st.session;
+      const reqsOf = (): string[] => st.log.slice(before);
       try {
-        await w.A.remember(`#${n} ${op.k} ${id.slice(0, 4)}`, { cellId: id });
+        await w.A.remember(`#${n} ${op.k} ${id.slice(0, 4)} ${wordOf(n)}`, { cellId: id, ...(named !== undefined ? { baseSeq: String(named) } : {}) });
         out = 'stored';
       } catch (e) {
         out = outcome(e);
-        const reqs = st.log.slice(before);
-        const stale = e instanceof SaihmEndpointError && e.code === 'BLIND_STALE_SEQ';
-        const t = failText(e);
-        if (stale && reqs.length === 0) {
-          w.local++;
-          if (TEXTS && (!t.includes(ERASED) || t.includes('SAIHM endpoint'))) w.bad.push(`I5 local refusal text: ${t}`);
-          if (!wasGone) w.bad.push(`I9 FALSE LOCAL REFUSAL of ${id.slice(0, 4)}: live throughout since this process last saw it`);
-          if (st.s1.has(id)) w.goneSince.add(id); // a refused edit sees nothing
+        const reqs = reqsOf();
+        const read = reqs.filter((r) => r === 'one').length;
+        if (read > 1) w.bad.push(`I10 ${read} reads for one edit of ${id.slice(0, 4)}`);
+        const wrote = reqs.some((r) => r.startsWith('remember'));
+        const live = st.s1.has(id);
+        if (!(e instanceof SaihmEndpointError && e.code === 'BLIND_STALE_SEQ')) {
+          // The write failed for another reason, after its own read of the live version when it made one.
+          if (read > 0 && replaced) w.read(id, verOf(replaced));
           break;
         }
-        if (stale) {
-          const wrote = reqs.some((r) => r.startsWith('remember'));
-          const live = st.s1.has(id);
-          // I2: refused although the store holds the version this process saw (a pre-read sees the live one)
-          if (wrote && replaced !== undefined && hwmBefore === replaced.seq && (preRead || observed?.commitment === replaced.commitment)) {
-            w.bad.push(`I2 FALSE REFUSAL of ${id.slice(0, 4)}: store @${replaced.seq} is what this process saw`);
+        const t = failText(e);
+        // I2: refused although the store holds the very version this edit starts from
+        if (replaced !== undefined && hwmBefore === replaced.seq && startsHere(replaced)) {
+          w.bad.push(`I2 FALSE REFUSAL of ${id.slice(0, 4)}: store @${replaced.seq} is what this edit starts from: ${t}`);
+        }
+        if (!wrote) {
+          // Refused on this device: with nothing asked, or after its own read of the memory.
+          if (read === 0) w.local++;
+          const erased = t.includes(ERASED);
+          if (TEXTS) {
+            const want = read > 0 && !live ? (mark !== undefined ? ERASED : NO_BASE) : erased ? ERASED : UNSHOWN;
+            if (!t.includes(want) || t.includes('SAIHM endpoint')) w.bad.push(`I5 local refusal text (read=${read} live=${live} mark=${mark}): ${t}`);
           }
-          const want = !preRead ? (live ? CHANGED : ERASED) : live ? CHANGED : mark !== undefined ? ERASED : USED;
-          if (TEXTS && !t.includes(want)) w.bad.push(`I5 text for ${id.slice(0, 4)} (preRead=${preRead} live=${live}): ${t}`);
-          if (preRead && replaced) w.see(id, verOf(replaced));
-          if (!live) w.recordable.add(id);
-        } else if (preRead && replaced) w.see(id, verOf(replaced)); // the write failed after its read of the live version
+          if (erased && !wasGone) w.bad.push(`I9 FALSE LOCAL REFUSAL of ${id.slice(0, 4)}: live throughout since this process last saw it`);
+          if (read > 0 && live) w.read(id, verOf(replaced));
+          if (read > 0 && !live) w.recordable.add(id);
+          break;
+        }
+        const firstRead = reqs.indexOf('one');
+        const preRead = firstRead >= 0 && firstRead < reqs.findIndex((r) => r.startsWith('remember'));
+        const want = !preRead ? (live ? CHANGED : ERASED) : live ? CHANGED : USED;
+        if (TEXTS && !t.includes(want)) w.bad.push(`I5 text for ${id.slice(0, 4)} (preRead=${preRead} live=${live}): ${t}`);
+        if (live) w.read(id, verOf(st.s1.get(id)));
+        else w.recordable.add(id);
         break;
       }
-      // I1: a stored edit replaced only the version this process last saw (or one nobody was told of)
-      if (observed && replaced && replaced.commitment !== observed.commitment && replaced.acked) {
-        w.bad.push(`I1 LOST UPDATE: ${id.slice(0, 4)} replaced ${replaced.writer}'s @${replaced.seq}, this process saw @${observed.seq}`);
+      if (reqsOf().filter((r) => r === 'one').length > 1) w.bad.push(`I10 more than one read for one edit of ${id.slice(0, 4)}`);
+      // I1: a stored edit replaced only the version it starts from: shown here last, named, or written by this process
+      if (replaced && !startsHere(replaced) && !own(replaced)) {
+        w.bad.push(`I1 LOST UPDATE: ${id.slice(0, 4)} replaced ${replaced.writer}'s @${replaced.seq}, shown here @${shown?.seq} named @${named}`);
       }
-      if (op.k === 'edit' && !replaced && (st.history.get(id)?.length ?? 0) > 1 && (observed || mark !== undefined)) {
-        if (TEXTS && (preRead || w.recordable.has(id))) w.bad.push(`I8R ERASURE UNDONE: ${id.slice(0, 4)} saved again although this process knew it erased`);
+      if (op.k !== 'create' && !replaced && (st.history.get(id)?.length ?? 0) > 1 && (shown || mark !== undefined)) {
+        if (TEXTS && w.recordable.has(id)) w.bad.push(`I8R ERASURE UNDONE: ${id.slice(0, 4)} saved again although this process knew it erased`);
         else w.a1++;
       }
       w.see(id, verOf(st.s1.get(id)));
@@ -300,7 +374,7 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
     case 'share': {
       try {
         await w.A.share({ cellId: op.id, recipientRecord: encodeIdentityRecord(RECIPIENT.identityRecord), recipientPinnedAgentIdHashHex: toHex(RECIPIENT.agentIdHash) });
-        w.see(op.id, verOf(st.s1.get(op.id)));
+        w.read(op.id, verOf(st.s1.get(op.id)));
         out = 'shared';
       } catch (e) {
         if (e instanceof SaihmEndpointError && e.code === 'cell_not_found') w.recordable.add(op.id);
@@ -311,7 +385,7 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
     case 'createNew': {
       // saved as a new memory (no cellId): the client draws the id, and the memory is seen with no read
       try {
-        const r = await w.A.remember(`#${n} new`);
+        const r = await w.A.remember(`#${n} new ${wordOf(n)}`);
         w.alias.set(op.id, r.cellId);
         w.see(r.cellId, verOf(st.s1.get(r.cellId)));
         out = 'stored';
@@ -329,7 +403,7 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
       out = 'armed';
       break;
     case 'bEdit':
-      out = 'B ' + (await bWrite(w, op.id, `B #${n}`));
+      out = 'B ' + (await bWrite(w, op.id, `B #${n} ${wordOf(n)}`));
       break;
     case 'bErase':
       out = st.s1.delete(op.id) ? 'erased' : 'none';
@@ -339,11 +413,11 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
       const h = st.history.get(op.id) ?? [];
       const last = h[h.length - 1];
       if (st.s1.has(op.id) || !last) {
-        out = 'B ' + (await bWrite(w, op.id, `B #${n}`));
+        out = 'B ' + (await bWrite(w, op.id, `B #${n} ${wordOf(n)}`));
         break;
       }
       st.s1.set(op.id, last);
-      const r = await bWrite(w, op.id, `B again #${n}`);
+      const r = await bWrite(w, op.id, `B again #${n} ${wordOf(n)}`);
       if (r !== 'stored') st.s1.delete(op.id);
       out = 'B again ' + r;
       break;
@@ -378,6 +452,7 @@ async function apply(w: World, op0: Op, n: number): Promise<string> {
       break;
   }
   for (const id of st.history.keys()) if (!st.s1.has(id)) w.goneSince.add(id);
+  for (const v of st.s1.values()) if (!w.words.has(v.commitment)) w.words.set(v.commitment, wordOf(n));
   return out!;
 }
 
@@ -421,7 +496,10 @@ function genOps(seed: number, len: number, mix: string): Op[] {
       continue;
     }
     const x = r();
-    if (x < 0.2) ops.push({ k: 'recall' });
+    if (x < 0.1) ops.push({ k: 'recall' });
+    else if (x < 0.2) ops.push({ k: 'recallWord', word: r() < 0.5 ? 'amber' : 'cobalt' });
+    else if (x < 0.24) ops.push({ k: 'editFrom', id: pick(), base: r() < 0.5 ? 'live' : r() < 0.6 ? 'older' : 'newer' });
+    else if (x < 0.29) ops.push({ k: 'readEdit', id: pick() });
     else if (x < 0.42) ops.push({ k: 'edit', id: pick() });
     else if (x < 0.46) ops.push({ k: 'create', id: fresh() });
     else if (x < 0.52) ops.push({ k: 'one', id: pick() });

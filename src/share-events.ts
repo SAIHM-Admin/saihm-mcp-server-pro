@@ -642,6 +642,10 @@ export class ShareEventsFeed {
    */
   mayWriteMap(): boolean {
     if (this.leading) return this.own!.holds();
+    // Before the offer is first read nobody knows who writes the map, so nobody does. The client's first write follows
+    // the first header by 250 ms, and an offer slower than that (a cold TLS connection, a retried info request) let a
+    // process that would never write the map (its erasure feed off) leave an empty one where none belongs.
+    if (this.capsAt === -Infinity) return false;
     return !this.ownOffered && !this.statusOwn();
   }
 

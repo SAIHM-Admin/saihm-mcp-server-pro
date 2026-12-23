@@ -374,13 +374,13 @@ test('an identity with no cache is TOLD so, once, and only when it did not choos
     writeFileSync(keyFile, hex, { mode: 0o600 });
 
     // Off by default because the key is inline (from 0.14.3 a key file anywhere turns the cache on): the subscriber
-    // is paying a full fetch on every recall and had no way to know. Said once — a line per recall would be noise,
-    // and noise is ignored.
+    // is paying a full fetch in every session (until 0.17.0, on every recall) and had no way to know. Said once — a line
+    // per recall would be noise, and noise is ignored.
     withEnv({ SAIHM_HOME: home, SAIHM_MASTER_SECRET_HEX: hex }, () => {
       const c = SaihmProClient.bootFromEnv();
       const first = stderrDuring(() => { void c.recall().catch(() => undefined); });
       const second = stderrDuring(() => { void c.recall().catch(() => undefined); });
-      assert.match(first, /^saihm: recall fetches every memory on each call here, because this identity keeps no local copy/);
+      assert.match(first, /^saihm: each session fetches every memory once, at its first search, because this identity keeps no local copy/);
       assert.match(first, /SAIHM_RECALL_CACHE_PATH/);
       assert.match(first, /encrypted under your key, in a file only you can read, once every client using that file runs SAIHM 0\.16\.0 or later/, 'the trade is stated, not buried');
       assert.equal(second, '', 'said twice');

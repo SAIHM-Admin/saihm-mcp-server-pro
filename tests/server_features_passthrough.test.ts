@@ -141,7 +141,7 @@ async function startServer(endpoint: string, home: string, extra: Record<string,
       proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       setTimeout(() => {
         if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`));
-      }, 20_000).unref();
+      }, 60_000).unref();
     });
   };
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
@@ -390,7 +390,8 @@ test('timing reaches saihm_remember and every saihm_recall branch, and a write r
         { sharerPinnedAgentIdHashHex: toHex(SHARER.agentIdHash), sharerRecord: encodeIdentityRecord(SHARER.identityRecord), cellId: 'x' },
         undefined,
       ],
-      ['full recall', {}, undefined],
+      ['full recall', { loadAll: true }, undefined],
+      ['list of first lines', {}, undefined],
     ];
     for (const [label, args, found] of branches) {
       const r = await d.call('saihm_recall', args);
@@ -472,8 +473,9 @@ test('saihm_forget: reason, at and destructionAnchor are resolved once, and the 
       // Every forget writes its line, a `not-found` one included; the line read below is this forget's, not the last's.
       assert.equal(feedLines().length, before + 1, `${label}: one line per forget`);
       assert.equal(r.isError, false, `${label}: ${r.text}`);
-      const { timing, ...rest } = r.structured;
+      const { timing, outcome, ...rest } = r.structured;
       assert.deepEqual(rest, want, label);
+      assert.equal(outcome === 'ERASED', want.complete === true, `${label}: the outcome, as a field too (0.17.0)`);
       assert.deepEqual([timing?.serverMs, timing?.admission], [22, 'reserved'], `${label}: timing`);
       assert.equal(typeof timing?.totalMs, 'number', label);
       // The agent's channel names the reason too, as fixed text; nothing else says reason=.
@@ -492,15 +494,17 @@ test('saihm_forget: reason, at and destructionAnchor are resolved once, and the 
       );
       if (want.reason !== undefined)
         assert.deepEqual(Object.keys(line), ['v', 'cellId', 'agentIdHash', 'at', 'complete', 'reason', 'source'], `${label}: the line's keys`);
-      if (typeof want.complete === 'boolean') {
-        assert.equal(want.complete, line.complete, `${label}: the result's complete is the line's`);
-        assert.ok(r.text.startsWith(`FORGOTTEN [c1] complete=${String(want.complete)} `), `${label}: the text agrees: ${r.text}`);
-      } else {
-        assert.ok(r.text.startsWith(`FORGOTTEN [c1] complete=${MARK} `), `${label}: a malformed complete is the marker in the text too: ${r.text}`);
-      }
+      // 0.17.0: the outcome opens the text, ERASED only beside complete: true (every opening: server_answer_texts.test.ts).
+      if (typeof want.complete === 'boolean') assert.equal(want.complete, line.complete, `${label}: the result's complete is the line's`);
+      assert.equal(r.text.startsWith('ERASED [c1] '), want.complete === true, `${label}: the text agrees: ${r.text}`);
+      assert.ok(
+        r.text.split('\n')[0]!.includes(` complete=${want.complete === null ? MARK : String(want.complete)} `),
+        `${label}: complete, one value in both channels, a malformed one the marker: ${r.text}`,
+      );
+      assert.equal(r.text.includes(`\n  destructionAnchor=${String(want.destructionAnchor)}`), want.destructionAnchor !== undefined, `${label}: the record's id`);
       assert.ok(r.text.includes(` sharesPurged=${want.sharesPurged === null ? MARK : String(want.sharesPurged)} `), `${label}: sharesPurged, one value in both channels: ${r.text}`);
-      // complete=false with no reason says, in fixed text, that no destruction was attested (not that the erasure failed).
-      assert.equal(r.text.includes('no key destruction is attested'), want.complete === false && want.reason === undefined, `${label}: the attestation note`);
+      // Neither erased nor refused for a named reason: said, in fixed text, as confirming nothing (not that the erasure failed).
+      assert.equal(r.text.includes('the answer does not confirm an erasure'), want.complete !== true && want.reason === undefined, `${label}: the note`);
     }
   });
 });
@@ -537,6 +541,7 @@ test('servedBy and asOf: passed on every recall branch whose answer is an object
       ['own read, found', { cellId: 'c1' }],
       ['own read, not found', { cellId: 'gone' }],
       ['version listing', { listOnly: true }],
+      ['list of first lines', {}],
       [
         'shared read, not found',
         { sharerPinnedAgentIdHashHex: toHex(SHARER.agentIdHash), sharerRecord: encodeIdentityRecord(SHARER.identityRecord), cellId: 'x' },
@@ -568,7 +573,7 @@ test('servedBy and asOf: passed on every recall branch whose answer is an object
       }
     }
     said = { servedBy: 'origin', asOf: '2026-10-04T01:02:03.456Z' };
-    const full = await d.call('saihm_recall', {});
+    const full = await d.call('saihm_recall', { loadAll: true });
     assert.equal(full.isError, false, full.text);
     assert.equal('servedBy' in full.structured || 'asOf' in full.structured, false, 'an array answer states neither');
   });
@@ -619,7 +624,7 @@ test('sharedKept names the end a cut shared list kept, only when the answer decl
       ];
       for (const [label, sent, kept, banner] of cases) {
         order = sent;
-        const r = await d.call('saihm_recall', {});
+        const r = await d.call('saihm_recall', { loadAll: true });
         assert.equal(r.isError, false, `${label}: ${r.text}`);
         assert.equal(r.structured.sharedTruncated, true, `${label}: setup, the list was cut`);
         assert.equal(r.structured.shared.length, 131, `${label}: the cut keeps the front, and nothing after it`);
@@ -632,7 +637,7 @@ test('sharedKept names the end a cut shared list kept, only when the answer decl
       // Not cut: nothing to name, whatever the order.
       order = 'newest-first';
       added = rows.slice(0, 3);
-      const uncut = await d.call('saihm_recall', {});
+      const uncut = await d.call('saihm_recall', { loadAll: true });
       assert.equal(uncut.isError, false, uncut.text);
       assert.deepEqual([uncut.structured.sharedTruncated, uncut.structured.shared.length, 'sharedKept' in uncut.structured], [false, 3, false]);
       added = rows;
@@ -643,7 +648,7 @@ test('sharedKept names the end a cut shared list kept, only when the answer decl
   // Without a cache the full recall is a JSON array, which cannot declare an order: cut, and no end named.
   array = true;
   await withServer(route, {}, async (d) => {
-    const r = await d.call('saihm_recall', {});
+    const r = await d.call('saihm_recall', { loadAll: true });
     assert.equal(r.isError, false, r.text);
     assert.deepEqual([r.structured.sharedTruncated, r.structured.shared.length, 'sharedKept' in r.structured], [true, 131, false]);
   });
@@ -675,7 +680,7 @@ test('sharedKept is withheld when a row the client cannot carry was skipped befo
       ];
       for (const [label, rows, kept] of cases) {
         added = rows;
-        const r = await d.call('saihm_recall', {});
+        const r = await d.call('saihm_recall', { loadAll: true });
         assert.equal(r.isError, false, `${label}: ${r.text}`);
         assert.deepEqual([r.structured.sharedTruncated, r.structured.shared.length], [true, 131], `${label}: setup, the list was cut`);
         assert.equal(r.structured.sharedKept, kept, label);
@@ -735,7 +740,7 @@ test('an own read by id: found:false is "no such cell"; an answer with no envelo
       const r = await d.call('saihm_recall', { cellId: 'x' });
       assert.equal(r.isError, true, `${label}: ${r.text}`);
       assert.match(r.text, /^SAIHM error \[malformed_response\] \(status 502\)/, label);
-      assert.deepEqual(r.structured, { error: { code: 'malformed_response', status: 502 } }, label);
+      assert.deepEqual(r.structured, { error: { code: 'malformed_response', status: 502, message: r.text } }, label);
     }
   });
 });

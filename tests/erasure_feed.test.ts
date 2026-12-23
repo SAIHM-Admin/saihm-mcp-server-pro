@@ -15,6 +15,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -32,6 +33,7 @@ import {
   MAX_FEED_CELL_ID_CHARS,
   MAX_FEED_LINE_BYTES,
   appendFeedLine,
+  appendFeedLines,
   assertTenantDirUnshared,
   buildFeedLine,
   emitErasureLine,
@@ -297,6 +299,42 @@ test('appends are APPEND-ONLY, private, and never rewrite what is already there'
   }
 });
 
+test('a line cut short by a power cut does not spoil the next erasure', () => {
+  const root = tmp();
+  try {
+    const path = feedPathFor(root, ID);
+    const line = (cellId: string): string => buildFeedLine(rec({ cellId }));
+    const ids = (): string[] =>
+      readFileSync(path, 'utf8').split('\n').filter((l) => l !== '').flatMap((l) => {
+        try {
+          return [(JSON.parse(l) as { cellId: string }).cellId];
+        } catch {
+          return ['(cut)'];
+        }
+      });
+    appendFeedLine(path, line('one'));
+    const half = line('two').slice(0, 40);
+    writeFileSync(path, line('one') + half);
+    appendFeedLine(path, line('three'));
+    assert.equal(readFileSync(path, 'utf8'), `${line('one')}${half}\n${line('three')}`, 'the unfinished line stays as it is');
+    writeFileSync(path, line('one') + half);
+    appendFeedLines(path, [line('three'), line('four')]);
+    assert.deepEqual(ids(), ['one', '(cut)', 'three', 'four']);
+    // CONTROL: after a whole line nothing is put in between, and an empty file gets no empty first line.
+    writeFileSync(path, '');
+    appendFeedLines(path, [line('one'), line('two')]);
+    appendFeedLine(path, line('three'));
+    assert.equal(readFileSync(path, 'utf8'), line('one') + line('two') + line('three'));
+    // A feed that can be written and not read takes the line all the same: nothing here may stop an erasure.
+    chmodSync(path, 0o200);
+    appendFeedLine(path, line('four'));
+    chmodSync(path, 0o600);
+    assert.deepEqual(ids(), ['one', 'two', 'three', 'four']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('ensureTenantDir creates the DIRECTORY and deliberately not the file', () => {
   const root = tmp();
   try {
@@ -341,7 +379,7 @@ test('the two emit entry points differ in ONE way: which of them throws', () => 
     // in on this tool. It reports instead of either throwing or going quiet.
     const why = emitErasureLineReporting(rec({ cellId: '' }), env);
     assert.equal(typeof why, 'string');
-    assert.match(why as string, /complete and irreversible/);
+    assert.match(why as string, /^the erasure feed line could not be written, so nothing made from this memory on this device was told to drop it: /);
     assert.match(why as string, /cellId is/, 'the report dropped the reason it was reporting');
 
     // ...and on an UNWRITABLE path too, which is the failure an operator can actually cause. A file
@@ -352,7 +390,7 @@ test('the two emit entry points differ in ONE way: which of them throws', () => 
       writeFileSync(join(blocked, 'tenants'), 'not a directory');
       const io = emitErasureLineReporting(rec(), { SAIHM_ERASURE_FEED_DIR: blocked });
       assert.equal(typeof io, 'string', 'an I/O failure escaped the reporting variant');
-      assert.match(io as string, /complete and irreversible/);
+      assert.match(io as string, /^the erasure feed line could not be written/);
     } finally {
       rmSync(blocked, { recursive: true, force: true });
     }

@@ -23,6 +23,7 @@
 import {
   SaihmConfigError,
   SaihmEndpointError,
+  isNoIdentity,
   isPathBearing,
   ownOpeningOf,
   MAX_ERROR_CODE_CHARS,
@@ -721,6 +722,11 @@ export const MAX_STRUCTURED_SCALAR_CHARS = 256;
  *     listing (`saihm_recall.cells`, `next`, `asOf`), whose every entry is checked in the client and
  *     whose page is refused whole on one it cannot read, and for `saihm_remember.at`, an endpoint
  *     time the client keeps only when it parses, re-serialised in one form.
+ *   - THE LIST OF FIRST LINES (`saihm_recall` with no input): `firstLines` is BOUNDED IN THE CLIENT, a page of at most
+ *     50 rows and about 8,000 bytes, each row an id and a number from the listing above and, where this device holds
+ *     that version, the first line of its own authenticated text, at most 120 characters of one line. `mode`, `note`,
+ *     `notLoaded` and `searched` are CLIENT-COMPUTED: fixed words and this client's own counts, and in `note` the
+ *     number of shares the endpoint stated.
  *   - NOT BOUNDED, BY DESIGN: `saihm_recall.memories[]`. `plaintext` is the payload and must arrive
  *     whole; `cellId` and `seq` are CALLER-supplied, which a cut of this comment got wrong in the
  *     other direction by calling them endpoint-chosen. MEASURED: seal a short `cellId` and have the
@@ -735,9 +741,13 @@ export const MAX_STRUCTURED_SCALAR_CHARS = 256;
  *     `.at`, `.reason` and `.destructionAnchor` are BOUNDED IN THE CLIENT, which resolves each once
  *     and replaces the raw claim: a zoned time re-serialised or `null`; one of two reasons, beside
  *     `complete: false` only; an anchor of the agreed shape (at most 256 characters) beside
- *     `complete: true` only. `error.code`, on every tool, is resolved by `failCode` exactly as the
- *     text's `SAIHM error [code]` is - fenced and capped at `MAX_ERROR_CODE_CHARS` - and
- *     `error.status` is always a client-read number. `saihm_recall.found` is CLIENT-COMPUTED
+ *     `complete: true` only. `.outcome` (one of four fixed texts), `.localCopyWarning` and `.feedWarning` (this
+ *     client's own sentences, through `safePathField` for the paths they name) are CLIENT-ORIGIN. `error.code`, on
+ *     every tool, is resolved by `failCode` exactly as the text's `SAIHM error [code]` is - fenced and capped at
+ *     `MAX_ERROR_CODE_CHARS` - and
+ *     `error.status` is always a client-read number, and `error.message` is the text's own string, the fenced one the
+ *     result shows (0.17.0). `saihm_recall.localCopyWarning` is CLIENT-ORIGIN, as on `saihm_forget` (0.17.0), and
+ *     `saihm_recall.found` is CLIENT-COMPUTED
  *     (whether an own read by id resolved), never endpoint-reachable at all.
  *
  *     CALLER-SUPPLIED IS NOT CALLER-CHOSEN, and a cut of this closed with "the endpoint cannot
@@ -1087,7 +1097,8 @@ const endpointCode = (e: SaihmEndpointError): string => safeField(e.code || 'unk
  * The `{code, status}` an error result carries beside its text: the code exactly as the text names it in
  * `SAIHM error [code]`, and the status the text names — the endpoint's HTTP status, the one this client states for a
  * failure it classifies itself (408 for a timeout, 502 for an answer it cannot use), or `0` where no answer arrived at
- * all (the network) — and `{code: 'unknown', status: 0}` for anything that is not an endpoint error (a setting refused
+ * all (the network) — `{code: 'no_identity', status: 0}` where this machine has no SAIHM identity (0.17.0; its text names
+ * no code) — and `{code: 'unknown', status: 0}` for anything else that is not an endpoint error (a setting refused
  * at start, a join waiting for approval). Total, like {@link failText}: whatever was thrown, this answers, and a value that cannot
  * even be inspected is named like any other unclassified one.
  */
@@ -1095,6 +1106,7 @@ export function failCode(e: unknown): { code: string; status: number } {
   try {
     if (e instanceof SaihmEndpointError)
       return { code: endpointCode(e), status: typeof e.status === 'number' && Number.isInteger(e.status) ? e.status : 0 };
+    if (isNoIdentity(e)) return { code: 'no_identity', status: 0 };
   } catch {
     /* unclassifiable: below */
   }

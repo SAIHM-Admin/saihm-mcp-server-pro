@@ -453,7 +453,7 @@ test('put, list, latest, delete: the payload travels sealed and comes back whole
     assert.deepEqual(del.structured, { deleted: true });
     const again = await d.call('saihm_forget', { warmStart: 'delete', snapshotId: stored.snapshotId, token: token() });
     assert.equal(again.isError, true);
-    assert.deepEqual(again.structured, { error: { code: 'snapshot_not_found', status: 404 } });
+    assert.deepEqual(again.structured, { error: { code: 'snapshot_not_found', status: 404, message: again.text } });
 
     const t3 = token();
     writeFileSync(join(dir, `latest-${t3}.bin`), 'stale', { mode: 0o600 });
@@ -487,7 +487,7 @@ test('no offer, or an endpoint that does not describe warm start: every mode is 
       for (const [name, args] of calls) {
         const r = await d.call(name, args);
         assert.equal(r.isError, true, `${label}: ${name}`);
-        assert.deepEqual(r.structured, { error: { code: 'warm_start_unavailable', status: 0 } }, `${label}: ${name}`);
+        assert.deepEqual(r.structured, { error: { code: 'warm_start_unavailable', status: 0, message: r.text } }, `${label}: ${name}`);
         assert.match(r.text, /^SAIHM error \[warm_start_unavailable\]/);
       }
       assert.deepEqual(m.requests, [], `${label}: no request reached the warm-start routes`);
@@ -551,7 +551,7 @@ test('input: token required and in its grammar, one mode per call, refused befor
     for (const [name, args] of invalid) {
       const r = await d.call(name, args);
       assert.equal(r.isError, true, `${name} ${JSON.stringify(args)}`);
-      assert.deepEqual(r.structured, { error: { code: 'invalid_input', status: 0 } }, `${name} ${JSON.stringify(args)}: ${r.text}`);
+      assert.deepEqual(r.structured, { error: { code: 'invalid_input', status: 0, message: r.text } }, `${name} ${JSON.stringify(args)}: ${r.text}`);
     }
     // Outside the grammar: refused by the schema before the tool runs.
     const bad: [string, Record<string, unknown>][] = [
@@ -574,9 +574,9 @@ test('input: token required and in its grammar, one mode per call, refused befor
     }
     // Off warm start, a missing content or id is refused in the tool; a blank one is still a value, as it always was.
     const noContent = await d.call('saihm_remember', {});
-    assert.deepEqual(noContent.structured, { error: { code: 'content_required', status: 0 } });
+    assert.deepEqual(noContent.structured, { error: { code: 'content_required', status: 0, message: noContent.text } });
     const noId = await d.call('saihm_forget', {});
-    assert.deepEqual(noId.structured, { error: { code: 'id_required', status: 0 } });
+    assert.deepEqual(noId.structured, { error: { code: 'id_required', status: 0, message: noId.text } });
     assert.deepEqual(m.requests, [], 'no request reached the warm-start routes');
     assert.equal(m.all.length, asked, 'nor any other: not even the offer was asked for');
     assert.ok(existsSync(putFile), 'and the payload file was never touched');
@@ -592,7 +592,7 @@ test('payload files: missing, a link, open to others or too large are refused; t
   await withRig(async ({ d, m, dir, home }) => {
     const call = (t: string) => d.call('saihm_remember', { warmStart: 'put', coversThrough: AT, token: t });
     let r = await call(token());
-    assert.deepEqual(r.structured, { error: { code: 'warm_start_file_missing', status: 0 } });
+    assert.deepEqual(r.structured, { error: { code: 'warm_start_file_missing', status: 0, message: r.text } });
     // Two processes of one identity: each put reads its own token's file and nothing else.
     const [ta, tb] = [token(), token()];
     shmPut(dir, ta, Buffer.from('payload of process A'));
@@ -611,7 +611,7 @@ test('payload files: missing, a link, open to others or too large are refused; t
     symlinkSync(secret, join(dir, `put-${tlink}.bin`));
     const before = m.begins.length;
     r = await call(tlink);
-    assert.deepEqual(r.structured, { error: { code: 'warm_start_file_unsafe', status: 0 } });
+    assert.deepEqual(r.structured, { error: { code: 'warm_start_file_unsafe', status: 0, message: r.text } });
     assert.equal(readFileSync(secret, 'utf8'), 'never uploaded');
     assert.equal(existsSync(join(dir, `put-${tlink}.bin`)), false, 'the link itself is removed with the call');
     // Open to other users: refused, and removed.
@@ -619,19 +619,19 @@ test('payload files: missing, a link, open to others or too large are refused; t
     const open = shmPut(dir, topen, PAYLOAD);
     chmodSync(open, 0o644);
     r = await call(topen);
-    assert.deepEqual(r.structured, { error: { code: 'warm_start_file_unsafe', status: 0 } });
+    assert.deepEqual(r.structured, { error: { code: 'warm_start_file_unsafe', status: 0, message: r.text } });
     assert.equal(existsSync(open), false);
     // Larger than this identity's snapshots may be: refused before anything is sent, and removed.
     const tbig = token();
     const big = shmPut(dir, tbig, Buffer.alloc(OFFER.maxBytes + 1));
     r = await call(tbig);
-    assert.deepEqual(r.structured, { error: { code: 'snapshot_too_large', status: 0 } });
+    assert.deepEqual(r.structured, { error: { code: 'snapshot_too_large', status: 0, message: r.text } });
     assert.equal(existsSync(big), false);
     // Small enough to read, too large once sealed: refused before begin.
     const tseal = token();
     shmPut(dir, tseal, Buffer.alloc(OFFER.maxBytes - 10));
     r = await call(tseal);
-    assert.deepEqual(r.structured, { error: { code: 'snapshot_too_large', status: 0 } });
+    assert.deepEqual(r.structured, { error: { code: 'snapshot_too_large', status: 0, message: r.text } });
     assert.equal(m.begins.length, before, 'no upload began for any refused file');
   });
 });
@@ -740,7 +740,7 @@ test('an upload once begun survives a limit and a busy commit; other refusals ar
     m.hook = (route) => (route.startsWith('PUT') ? { status: 429, headers: { 'retry-after': '1' } } : undefined);
     const tries = m.requests.length;
     r = await put();
-    assert.deepEqual(r.structured, { error: { code: 'rate_limited', status: 429 } });
+    assert.deepEqual(r.structured, { error: { code: 'rate_limited', status: 429, message: r.text } });
     assert.deepEqual(m.requests.slice(tries), ['POST /mcp/warm-start', ...Array(3).fill('PUT /mcp/warm-start/uploads/<up>/parts/0'), 'DELETE /mcp/warm-start/uploads/<up>'],
       'begin, then three tries of the first part, then the abort of the upload that failed for good');
     assert.equal(m.open(), 0, 'nothing left open');
@@ -754,7 +754,7 @@ test('an upload once begun survives a limit and a busy commit; other refusals ar
       m.hook = (route) => (route.endsWith('/commit') || (route === 'POST /mcp/warm-start' && code === 'tier_required') ? answer : undefined);
       const before = m.requests.length;
       r = await put();
-      assert.deepEqual(r.structured, { error: { code, status } }, `${code}: ${r.text}`);
+      assert.deepEqual(r.structured, { error: { code, status, message: r.text } }, `${code}: ${r.text}`);
       const sent = m.requests.slice(before);
       const aborts = sent.filter((x) => x === 'DELETE /mcp/warm-start/uploads/<up>').length;
       assert.ok(sent.length - aborts <= m.snapshots[0]!.parts.length + 2, `${code}: refused once, not retried`);
@@ -764,12 +764,12 @@ test('an upload once begun survives a limit and a busy commit; other refusals ar
     m.hook = (route) => (route === 'POST /mcp/warm-start' ? { status: 201, body: { v: 1, uploadId: 'ab'.repeat(16), partBytes: 2048, expiresAt: 'x' } } : undefined);
     const begun = m.requests.length;
     r = await put();
-    assert.deepEqual(r.structured, { error: { code: 'malformed_response', status: 502 } }, r.text);
+    assert.deepEqual(r.structured, { error: { code: 'malformed_response', status: 502, message: r.text } }, r.text);
     assert.deepEqual(m.requests.slice(begun), ['POST /mcp/warm-start', 'DELETE /mcp/warm-start/uploads/<up>'], 'an upload it cannot fill is aborted at once');
     const unfillable = m.requests.length;
     m.hook = (route) => (route.endsWith('/commit') ? { status: 201, body: { v: 1, snapshotId: 'ab'.repeat(32), createdAt: new Date().toISOString(), bytes: 1, parts: 1, coversThrough: AT } } : undefined);
     r = await put();
-    assert.deepEqual(r.structured, { error: { code: 'malformed_response', status: 502 } }, r.text);
+    assert.deepEqual(r.structured, { error: { code: 'malformed_response', status: 502, message: r.text } }, r.text);
     assert.equal(m.requests.slice(unfillable).filter((x) => x.startsWith('DELETE')).length, 0, 'a commit answered 201 is not aborted: it is no longer open');
     assert.deepEqual(readdirSync(dir), [], 'every put file is gone');
   });
@@ -788,7 +788,7 @@ test('an empty payload is one sealed part and restores to an empty file; a refus
     assert.equal(readFileSync(join(dir, `latest-${tl}.bin`)).length, 0);
     m.hook = (route) => (route.startsWith('GET') && route.includes('/parts/') ? { status: 404, body: { error: 'snapshot_not_found' } } : undefined);
     const gone = await d.call('saihm_recall', { warmStart: 'latest', token: token() });
-    assert.deepEqual(gone.structured, { error: { code: 'snapshot_not_found', status: 404 } }, gone.text);
+    assert.deepEqual(gone.structured, { error: { code: 'snapshot_not_found', status: 404, message: gone.text } }, gone.text);
   });
 });
 
@@ -822,7 +822,7 @@ test('a commit whose answer is lost on its way back is the stored snapshot all t
       m.hook = (route) => (route.endsWith('/commit') ? answer : undefined);
       const before = m.requests.length;
       r = await put();
-      assert.deepEqual(r.structured, { error: { code, status } }, r.text);
+      assert.deepEqual(r.structured, { error: { code, status, message: r.text } }, r.text);
       // The listing first, then, the snapshot not in it, the abort: never the other way round.
       assert.deepEqual(m.requests.slice(before).slice(-2), ['GET /mcp/warm-start', 'DELETE /mcp/warm-start/uploads/<up>'], code);
       assert.equal(m.open(), 0, `${code}: nothing left open`);
@@ -845,7 +845,7 @@ test('an upload that fails for good is aborted once, best-effort: a busy or drop
     m.hook = (route) => (route.startsWith('PUT') ? refusePart : undefined);
     let before = m.requests.length;
     let r = await put();
-    assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409 } }, r.text);
+    assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409, message: r.text } }, r.text);
     assert.deepEqual(m.requests.slice(before), ['POST /mcp/warm-start', 'PUT /mcp/warm-start/uploads/<up>/parts/0', ABORT]);
     assert.deepEqual([m.aborted.length, m.open()], [1, 0], 'aborted, nothing left open');
     // Final answers: one abort each, and the part's failure is the answer.
@@ -854,7 +854,7 @@ test('an upload that fails for good is aborted once, best-effort: a busy or drop
         route.startsWith('PUT') ? refusePart : route === ABORT && count >= 1 ? { status: final, body: { error: `e${final}` } } : undefined;
       before = m.requests.length;
       r = await put();
-      assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409 } }, `${final}: ${r.text}`);
+      assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409, message: r.text } }, `${final}: ${r.text}`);
       assert.equal(m.requests.slice(before).filter((x) => x === ABORT).length, 1, `${final}: not sent again`);
     }
     // Busy (503) or a dropped connection: once more, then quiet.
@@ -869,7 +869,7 @@ test('an upload that fails for good is aborted once, best-effort: a busy or drop
       before = m.requests.length;
       const t0 = Date.now();
       r = await put();
-      assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409 } }, `${label}: ${r.text}`);
+      assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409, message: r.text } }, `${label}: ${r.text}`);
       assert.equal(m.requests.slice(before).filter((x) => x === ABORT).length, sends, label);
       assert.ok(Date.now() - t0 < 20_000, `${label}: bounded`);
     }
@@ -879,7 +879,7 @@ test('an upload that fails for good is aborted once, best-effort: a busy or drop
     // The uploads whose aborts this test answered itself above are still open at the endpoint: count from here.
     const open = m.open();
     r = await put();
-    assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409 } }, r.text);
+    assert.deepEqual(r.structured, { error: { code: 'snapshot_superseded', status: 409, message: r.text } }, r.text);
     assert.equal(m.requests.slice(before).at(-1), ABORT);
     assert.equal(m.open(), open, 'the upload this put began is not left open');
     m.hook = () => undefined;

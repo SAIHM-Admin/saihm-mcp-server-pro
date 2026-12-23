@@ -236,6 +236,73 @@ test('an answer refused as a whole does not consume the record of an own erasure
   } finally { t.done(); }
 });
 
+test('a report whose line is in stands in for the forget it reports: by its anchor alone, once, and within the window', () => {
+  const t = setup();
+  const report = (cellId: string, destructionAnchor: string) => erased(cellId, { complete: true, destructionAnchor });
+  try {
+    t.w.lead();
+    t.w.writeAnswer(answer([report('a', 'k1'), report('b', 'k2'), report('c', 'old'), report('c', 'new'), erased('d')]));
+    assert.equal(t.w.takeReported('a', 'k2'), false, 'another anchor names another erasure');
+    assert.equal(t.w.takeReported('a', null), false, 'without an anchor nothing names it');
+    assert.equal(t.w.takeReported('d', null), false);
+    assert.equal(t.w.takeReported('x', 'k1'), false, 'an id no report named');
+    assert.equal(t.w.takeReported('c', 'new'), true, 'the newest erasure of an id');
+    // The file may have moved on: the line is in its predecessor, which a reader takes first.
+    renameSync(t.w.erasuresPath, `${t.w.erasuresPath}${PREDECESSOR_SUFFIX}`);
+    assert.equal(t.w.takeReported('a', 'k1'), true);
+    assert.equal(t.w.takeReported('a', 'k1'), false, 'one report, one forget');
+    // Used up, it swallows nothing later: another report under the same anchor is written, and stands in once more.
+    t.w.writeAnswer(answer([report('a', 'k1')]));
+    assert.deepEqual(t.erasures().map((l) => l.cellId), ['a']);
+    assert.equal(t.w.takeReported('a', 'k1'), true);
+    t.advance(604_800_001);
+    assert.equal(t.w.takeReported('b', 'k2'), false, 'past the event window');
+    // This process's own line came first: its report was recognised and left no line, so there is none to take.
+    t.w.noteOwnErasure('e', 'k5');
+    t.w.writeAnswer(answer([report('e', 'k5')]));
+    assert.equal(t.w.takeReported('e', 'k5'), false);
+  } finally { t.done(); }
+});
+
+test('a report whose line did not go in, or came in an answer refused as a whole, stands in for nothing', () => {
+  let fail: 'erasures' | 'everything' | null = null;
+  const t = setup({
+    append: (p, lines) => {
+      if (lines.length === 0) return;
+      if (fail === 'everything' ? !p.endsWith('erasures.ndjson') : fail === 'erasures' && p.endsWith('erasures.ndjson')) throw new Error('disk full');
+      writeFileSync(p, lines.join(''), { flag: 'a' });
+    },
+  });
+  const report = erased('a', { complete: true, destructionAnchor: ANCHOR });
+  try {
+    t.w.lead();
+    fail = 'erasures';   // the erasure line fails; a gap marker covers it, so the answer counts as written
+    assert.equal(t.w.writeAnswer(answer([report])), 'written');
+    assert.equal(t.w.takeReported('a', ANCHOR), false);
+    fail = 'everything'; // the erasure line goes in, but no marker does: the same answer is asked for again
+    assert.equal(t.w.writeAnswer(answer([report])), 'refused');
+    assert.equal(t.w.takeReported('a', ANCHOR), false);
+    fail = null;
+    assert.equal(t.w.writeAnswer(answer([report])), 'written');
+    assert.equal(t.w.takeReported('a', ANCHOR), true);
+  } finally { t.done(); }
+});
+
+test('both memories are bounded: past 4,096 ids the oldest is forgotten, and its erasure is then written twice rather than never', () => {
+  const t = setup();
+  const report = (i: number) => erased(`c${i}`, { complete: true, destructionAnchor: `k${i}` });
+  try {
+    t.w.lead();
+    for (let i = 0; i <= 4_096; i++) t.w.noteOwnErasure(`c${i}`, `k${i}`);
+    t.w.writeAnswer(answer([report(0), report(1), report(4_096)]));
+    assert.deepEqual(t.erasures().map((l) => l.cellId), ['c0']);
+    for (let i = 5_000; i <= 9_096; i += 256) t.w.writeAnswer(answer(Array.from({ length: Math.min(256, 9_097 - i) }, (_, j) => report(i + j))));
+    assert.equal(t.w.takeReported('c5000', 'k5000'), false);
+    assert.equal(t.w.takeReported('c5001', 'k5001'), true);
+    assert.equal(t.w.takeReported('c9096', 'k9096'), true);
+  } finally { t.done(); }
+});
+
 test('complete:true without an anchor of the agreed shape is written as complete:false, with no anchor', () => {
   const t = setup();
   try {

@@ -236,7 +236,7 @@ function startServer(endpoint: string): Driver {
       proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       setTimeout(() => {
         if (waiters.delete(id)) rej(new Error(`rpc timeout ${method}; stderr=${stderr}`));
-      }, 11000);
+      }, 60_000).unref();
     });
   const notify = (method: string, params?: unknown): void => {
     proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');

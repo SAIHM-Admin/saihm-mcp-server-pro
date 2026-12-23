@@ -5,7 +5,7 @@
 # DELIBERATELY ZERO-SECRET. This client seals every cell in-process, so its master secret is the one
 # value that must never reach a third party — including this directory's config store. It is not
 # collected here and never should be: the client generates it locally (32 bytes CSPRNG, mode 600)
-# on first run when unset. `SAIHM_AUTH_HEADER` is likewise omitted because the client self-onboards
+# when the user joins. `SAIHM_AUTH_HEADER` is likewise omitted because the client self-onboards
 # by minting and refreshing its own short-lived token from that local identity.
 
 startCommand:

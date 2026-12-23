@@ -7,12 +7,12 @@
     "url": "https://github.com/SAIHM-Admin/saihm-mcp-server-pro",
     "source": "github"
   },
-  "version": "0.16.0",
+  "version": "0.17.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@saihm/mcp-server-pro",
-      "version": "0.16.0",
+      "version": "0.17.0",
       "transport": {
         "type": "stdio"
       },
@@ -32,7 +32,7 @@
         },
         {
           "name": "SAIHM_MASTER_SECRET_FILE",
-          "description": "Path to a mode-600 file holding a 64+ hex-char master secret. Only needed if you opt out of self-join, are restoring an existing identity, or keep your key file outside SAIHM_HOME. Never transmitted.",
+          "description": "Full path (no ~) to a mode-600 file holding a 64+ hex-char master secret. Only needed if you opt out of self-join, are restoring an existing identity, or keep your key file outside SAIHM_HOME. Never transmitted.",
           "isRequired": false,
           "format": "filepath",
           "isSecret": true
@@ -53,7 +53,7 @@
         },
         {
           "name": "SAIHM_TIER",
-          "description": "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). A plan paid by card (from 0.15.0) or a slot in a company Enterprise plan needs no setting: the client finds it at sign-in. Set it for a stablecoin plan, and with SAIHM_SELF_JOIN=0 for every plan: FREE for the free plan, a plan paid by card or an Enterprise slot, which the client then finds at sign-in. An export-identity token carries its own, which a non-empty value here overrides.",
+          "description": "The plan this identity onboards with (FREE, PRO, PRO_FAST, ENTERPRISE, ENTERPRISE_FAST). Defaults to FREE while self-join is on (the default). A plan paid by card or M-PESA (from 0.15.0) or a slot in a company Enterprise plan needs no setting: the client finds it at sign-in. With SAIHM_SELF_JOIN=0, set it for every plan: FREE for the free plan, a plan paid by card or M-PESA or an Enterprise slot, which the client then finds at sign-in. For a plan paid in stablecoin, email ops@saihm.net to connect it. An export-identity token carries its own, which a non-empty value here overrides.",
           "isRequired": false,
           "format": "string"
         },
@@ -65,7 +65,7 @@
         },
         {
           "name": "SAIHM_EPHEMERAL_HOME",
-          "description": "Set it (e.g. 1) where the home directory is discarded at session end, or is a CI runner's home that later jobs can reach: the join then refuses to create a key, and SAIHM keeps no recall copy and no sign-in there. A copy or sign-in already written there stays until you delete it: the recall.* and session.* files in SAIHM_HOME (~/.saihm by default), except an unencrypted copy from a version before 0.16.0, which SAIHM deletes at each start. 0 declares a home that is kept and that only you use, and overrides the host's own signal. Unset: detected where the host or CI runner says so (the REFERENCE lists the markers).",
+          "description": "Set it (e.g. 1) where the home directory is discarded at session end, or is a CI runner's home that later jobs can reach: the join then refuses to create a key, and SAIHM keeps no recall copy and no sign-in there. A copy or sign-in already written there stays until you delete it: the recall.* and session.* files in SAIHM_HOME (~/.saihm by default). 0 declares a home that is kept and that only you use, and overrides the host's own signal. Unset: detected where the host or CI runner says so (the REFERENCE lists the markers).",
           "isRequired": false,
           "format": "string"
         },

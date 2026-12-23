@@ -1,6 +1,6 @@
 # Case study: an example of regulated work with three agent roles, SAIHM + SHM
 
-The company is fictional. The staffing comparison is a worked scenario. SHM works with a paid SAIHM plan.
+The company is fictional. The staffing comparison is a worked scenario.
 
 ## The short version
 
@@ -76,8 +76,8 @@ need no coordinator, no handoff agents and no retrieval agent.
 | Coordinator and 2 handoff agents | SAIHM memory persists across sessions, tools and machines. SHM's warm start resumes its own state in a new session or on another device. Agents pass each other exactly the memories they need through scoped shares, and SHM follows share states to stay in step. |
 | Retrieval agent | SHM's hybrid ranking, with an optional reranker on your own machine, runs beside each agent and puts the relevant memories in front of it as the work begins, before it asks. |
 | Incident commander and scribe | The Lead saves each decision as it is made, naming the memories it drew on, and SHM shows why each of those was brought forward. The postmortem is written from those records. |
-| 3 deletion agents | One SAIHM erasure destroys the memory's key, so the stored copy is permanently unreadable. Each computer's local copy drops it at its next recall, a backup of a computer keeps that copy as it was then, and SHM removes the memory from its index, its caches and everything it derived from it. |
-| Partner liaison | A read or read-write SAIHM share pinned to the bank agent's identity, with an expiry on the contract date. Revoking it ends access at once; what the bank already read stays with the bank. |
+| 3 deletion agents | One SAIHM erasure destroys the memory's key, so the stored copy is permanently unreadable. Each computer's local copy drops it at its next list or search, a backup of a computer keeps that copy as it was then, and SHM removes the memory from its index, its caches and everything it derived from it. |
+| Partner liaison | A SAIHM share pinned to the bank agent's identity, with an expiry on the contract date. Revoking it ends access at once; what the bank already read stays with the bank. |
 | Compliance and CI rules agents | The team's rules live as SAIHM memories. The Guard recalls them in every review and every CI run, and a correction is saved once and recalled in every later review. In CI, a resident SHM service keeps the index warm, so each job asks a running service instead of rebuilding it. |
 
 ## What it saves
@@ -120,10 +120,10 @@ provider's caching discounts change both columns.
 ## One erasure, followed through SAIHM and SHM
 
 ```
- request --> Guard finds the memories --> you confirm --> SAIHM destroys each memory's key
-                                                              |
+ request --> each agent finds its memories --> you confirm --> SAIHM destroys each memory's key
+                                                                   |
       erasure feed --> each agent's SHM drops the memory and everything it derived
-      each computer's local copy drops it at its next recall
+      each computer's local copy drops it at its next list or search
 ```
 
 ## The prompts that run the example (adapt the names and rules)
@@ -139,8 +139,10 @@ provider's caching discounts change both columns.
 
 **Guard**
 - In this CI job, recall the team's SAIHM memory "release rules" and fail the job if the changelog breaks any of them.
-- A customer asked us to erase their data. Find every SAIHM memory that mentions them, show me each one, and erase them after I confirm.
 - Recall the SAIHM decision records the incident drew on and draft the postmortem timeline from them.
+
+**Every agent**
+- A customer asked us to erase their data. Find every SAIHM memory of yours that mentions them, show me each one, and erase them after I confirm.
 
 For CI, start the SAIHM MCP server once before the job (its first start after an install takes longer), and let SHM's
 local models download once, or provide them, where the network blocks downloads.

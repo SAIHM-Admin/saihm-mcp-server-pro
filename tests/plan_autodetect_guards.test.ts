@@ -175,10 +175,17 @@ const refusal = async (fn: () => Promise<unknown>): Promise<SaihmEndpointError> 
   assert.fail('expected a refusal');
 };
 
-const lapseNote = (plan: string): string =>
-  `SAIHM found no active subscription for this key's ${plan} plan at sign-in, so this client now signs in on the free plan. Once a plan is active, this client switches to it within the hour. Renew: ops@saihm.net; Enterprise plan: its owner.`;
-const inactiveSaid = (plan: string): string =>
-  `found no active subscription for this key's ${plan} plan, and no free plan. An active plan is taken within the hour, or at the first sign-in after a restart. Renew: ops@saihm.net; Enterprise plan: its owner.`;
+/** What 0.17.0 says of a plan that ended: the command that renews it, and the owner's route (pinned in client_renewal.test.ts). */
+const ended = (plan: string, c: SaihmProClient): string =>
+  plan.startsWith('ENTERPRISE')
+    ? "this key's company Enterprise plan ended or was not found. Its owner renews it: ask them, or email ops@saihm.net."
+    : `this key's ${plan} plan ended or was not found. To renew, run npx -y @saihm/mcp-server-pro upgrade ${plan} ${c.agentIdHash.slice(0, 16)} for a checkout link, or email ops@saihm.net. Enterprise plan: ask its owner.`;
+const lapseNote = (plan: string, c: SaihmProClient): string => `SAIHM uses the free plan: ${ended(plan, c)} Renewed? Wait an hour.`;
+const inactiveText = (plan: string, c: SaihmProClient): string => `SAIHM cannot sign in: ${ended(plan, c)} Just renewed? Restart.`;
+/** What 0.17.0 says where no answer names which plan the key has (pinned in client_renewal.test.ts). */
+const NOT_KNOWN = /^SAIHM cannot sign in \(no_active_subscription\): the plan set here was refused, and which plan this key has could not be checked\./;
+/** A plan the endpoint names on this key and then refuses has not ended: nothing says to renew it (0.17.0). */
+const REPORTED = 'the service reports the PRO plan on this key but refused to sign in on it. Try again in a few minutes; if it goes on, email ops@saihm.net. Enterprise plan: ask its owner.';
 const FREE_JOIN_WORDS = /[Ff]ree join (may still be )?waiting/; // 0.16.0: "Free join waiting?"
 
 // ---- F1: the hold is by plan and payment method, and shorter than the free sign-in's first refresh ----
@@ -214,7 +221,7 @@ test('F1 a renewal gap: the plan refused once is taken back at the free sign-in\
     const c = SaihmProClient.bootFromEnv();
     await quietly(() => c.status());
     assert.deepEqual(b.onboards, ['PRO', 'FREE']);
-    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: lapseNote('PRO') });
+    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: lapseNote('PRO', c) });
     b.sub = { tier: 'PRO', method: 'stripe' }; // the store catches up: the plan is active again
     advance(59.5); // past the FREE token's refresh (an hour, less a minute), which the hold must not outlast
     await quietly(() => c.status());
@@ -254,14 +261,15 @@ test('F2 no free plan: every sign-in until one succeeds is `plan_inactive`, a re
     const c = SaihmProClient.bootFromEnv();
     const first = await refusal(() => c.status());
     assert.equal(first.code, 'plan_inactive');
-    assert.equal(first.message, `SAIHM could not sign in: it ${inactiveSaid('PRO')}`);
-    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: `SAIHM ${inactiveSaid('PRO')}` });
+    assert.equal(first.message, inactiveText('PRO', c));
+    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: inactiveText('PRO', c) });
     assert.deepEqual(b.onboards, ['PRO', 'FREE']);
     b.sub = { tier: 'PRO', method: 'stripe' }; // renewed
     advance(1);
     const later = await refusal(() => c.status());
     assert.equal(later.code, 'plan_inactive', 'not the free join\'s refusal');
-    assert.equal(later.message, first.message);
+    // The free refusal names the plan now, held here: it is not said to have ended any more (0.17.0), and a restart takes it.
+    assert.equal(later.message, `SAIHM cannot sign in: ${REPORTED} Just renewed? Restart.`);
     assert.doesNotMatch(later.message, FREE_JOIN_WORDS);
     assert.deepEqual(b.onboards, ['PRO', 'FREE', 'FREE'], 'one FREE onboard per call during the hold, no paid one');
     assert.equal(sessionKept(home), false);
@@ -282,8 +290,8 @@ test('F5 a named plan refused on a key with no free plan: `plan_inactive`, not "
     const c = SaihmProClient.bootFromEnv();
     const e = await refusal(() => c.status());
     assert.equal(e.code, 'plan_inactive');
-    assert.equal(e.message, `SAIHM could not sign in: it ${inactiveSaid('PRO')}`);
-    assert.doesNotMatch(c.plan?.note ?? '', /stays on the free plan/);
+    assert.equal(e.message, `SAIHM cannot sign in: ${REPORTED} Just renewed? Restart.`);
+    assert.doesNotMatch(c.plan?.note ?? '', /stays on the free plan|uses the free plan/);
     assert.deepEqual(b.onboards, ['FREE', 'PRO']);
     const again = await refusal(() => c.status());
     assert.equal(again.code, 'plan_inactive');
@@ -307,7 +315,7 @@ test('F2 a free plan granted after `plan_inactive`: the next sign-in is FREE, an
     b.freeEntitled = true; // a free join approved since
     await quietly(() => c.status());
     assert.deepEqual(b.onboards, ['PRO_FAST', 'FREE', 'FREE']);
-    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: lapseNote('PRO_FAST') });
+    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: lapseNote('PRO_FAST', c) });
   });
 });
 
@@ -324,34 +332,34 @@ test('F3 (K1 adapted) settings name the plan the key has on another payment meth
     assert.deepEqual(b.onboards, ['PRO', 'FREE']);
     assert.deepEqual(c.plan, { tier: 'PRO', source: 'settings', note: said }, 'the settings are kept');
   });
-  // The probe names exactly the plan and method the settings name (a renewal gap, say): the refusal as it came.
+  // The probe names exactly the plan and method the settings name: said as reported and refused, never as ended (0.17.0).
   const same = await bridge({ sub: { tier: 'PRO', method: 'stripe' }, refusePaid: true });
   await withEnv(same, { SAIHM_MASTER_SECRET_HEX: HEX('b8'), SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' }, async () => {
     const c = SaihmProClient.bootFromEnv();
     const e = await refusal(() => c.status());
-    assert.match(e.message, /\(verification_failed: no_active_subscription\) Check that SAIHM_TIER names the plan this identity was bought on/);
-    assert.doesNotMatch(e.message, /your settings say|paid through/);
+    assert.equal(e.message, `SAIHM could not sign in (verification_failed: no_active_subscription). T${REPORTED.slice(1)}`);
+    assert.doesNotMatch(e.message, /your settings say|paid through|To renew/);
     assert.deepEqual(same.onboards, ['PRO', 'FREE']);
-    assert.equal(c.plan?.note, undefined);
   });
 });
 
 // ---- F4: an identity token's paid plan ----
 
-test('F4 an identity token carrying a paid plan, refused: the hint never says to leave settings unset (they are)', async () => {
+test('F4 an identity token carrying a paid plan, refused: the plan the key has, and never to leave settings unset (they are)', async () => {
   const b = await bridge({ sub: { tier: 'PRO_FAST', method: 'stripe' } });
   await withEnv(b, {}, async () => {
     const c = new SaihmProClient(b.base + '/mcp', undefined, new Uint8Array(32).fill(4), { tier: 'PRO', paymentMethod: 'stripe', tierSource: 'identity', detectPlan: true, persistPlan: true });
     const e = await refusal(() => c.status());
-    assert.match(e.message, /\(verification_failed: no_active_subscription\) Check that SAIHM_TIER names the plan this identity was bought on\. Enterprise plan\? Ask its owner for a slot\.$/);
-    assert.deepEqual(b.onboards, ['PRO']);
+    // Until 0.17.0's review this said that the plan ended, to a key with an active one.
+    assert.match(e.message, /\. This key's plan is PRO_FAST by stripe, not the one SAIHM_IDENTITY carries\. Set SAIHM_TIER=FREE beside it, and SAIHM finds the plan\.$/);
+    assert.deepEqual(b.onboards, ['PRO', 'FREE']);
   });
   // A token carrying FREE follows the plan: its refusals read as a following client's.
   const free = await bridge({ freeEntitled: false });
   await withEnv(free, {}, async () => {
     const c = new SaihmProClient(free.base + '/mcp', undefined, new Uint8Array(32).fill(5), { tier: 'FREE', tierSource: 'identity', detectPlan: true, persistPlan: true });
     const e = await refusal(() => c.status());
-    assert.match(e.message, / Stablecoin\? Set SAIHM_TIER and SAIHM_PAYMENT_METHOD\.$/);
+    assert.match(e.message, / Plan ended\? Run npx -y @saihm\/mcp-server-pro upgrade PRO [0-9a-f]{16}\. Enterprise plan\? Ask its owner\.$/);
   });
 });
 
@@ -376,8 +384,8 @@ test('the new plan messages render whole through the error fence and the status 
     seedPlan(home, 'ENTERPRISE_FAST', 'paystack');
     const c = SaihmProClient.bootFromEnv();
     await quietly(() => c.status());
-    assert.equal(c.plan?.note, lapseNote('ENTERPRISE_FAST'));
-    assert.equal(statusNote(lapseNote('ENTERPRISE_FAST')), lapseNote('ENTERPRISE_FAST'));
+    assert.equal(c.plan?.note, lapseNote('ENTERPRISE_FAST', c));
+    assert.equal(statusNote(lapseNote('ENTERPRISE_FAST', c)), lapseNote('ENTERPRISE_FAST', c));
   });
   const refused = await bridge({ sub: { tier: 'ENTERPRISE_FAST', method: 'paypal' }, refusePaid: true });
   await withEnv(refused, { SAIHM_MASTER_SECRET_HEX: HEX('c3') }, async () => {
@@ -429,7 +437,7 @@ test('F8 a link at the marker name is not a marker: it never holds a FREE sign-i
 
 // ---- the round-1 reviewer's kill tests (PRO-0150-R1-CODE-A), ported ----
 
-test('K2 an identity token whose paid plan is refused: one onboard, plan kept as the token gives it, nothing saved', async () => {
+test('K2 an identity token whose paid plan is refused: one FREE check, plan kept as the token gives it, nothing saved', async () => {
   const b = await bridge({ sub: null });
   await withEnv(b, {}, async (home) => {
     const c = new SaihmProClient(b.base + '/mcp', undefined, new Uint8Array(32).fill(9), {
@@ -437,7 +445,7 @@ test('K2 an identity token whose paid plan is refused: one onboard, plan kept as
     });
     const e = await refusal(() => c.status());
     assert.ok(e.code === 'verification_failed' && /no_active_subscription/.test(e.message), e.message);
-    assert.deepEqual(b.onboards, ['PRO'], 'no FREE onboard, no lapse');
+    assert.deepEqual(b.onboards, ['PRO', 'FREE'], 'which plan the key has is asked (0.17.0); no lapse');
     assert.deepEqual(c.plan, { tier: 'PRO', source: 'identity', note: undefined });
     assert.equal(existsSync(planPath(home, c)), false);
   });
@@ -537,17 +545,17 @@ test('K7 a FREE refusal for another reason that carries a plan is not followed',
   });
 });
 
-test('K11 a directly constructed client (no plan following) refused on a paid plan: one onboard, no probe, the old hint', async () => {
+test('K11 a directly constructed client (no plan following) refused on a paid plan: one onboard, no probe, and nothing says the plan ended', async () => {
   const b = await bridge({ sub: { tier: 'PRO_FAST', method: 'stripe' } });
   await withEnv(b, {}, async () => {
     const c = new SaihmProClient(b.base + '/mcp', undefined, new Uint8Array(32).fill(11), { tier: 'PRO', paymentMethod: 'stripe' });
     const e = await refusal(() => c.status());
-    assert.match(e.message, /Check that SAIHM_TIER names the plan this identity was bought on\. Enterprise plan\? Ask its owner for a slot\.$/);
+    assert.match(e.message, NOT_KNOWN);
     assert.deepEqual(b.onboards, ['PRO'], 'no FREE probe without plan following');
   });
 });
 
-test('K12 an identity token carrying a paid plan, booted from the environment: source identity, no probe on refusal', async () => {
+test('K12 an identity token carrying a paid plan, booted from the environment: source identity, one FREE check on refusal, never switched', async () => {
   const b = await bridge({ sub: { tier: 'PRO_FAST', method: 'stripe' } });
   const secretHex = HEX('f9');
   const passphrase = generatePassphrase();
@@ -558,7 +566,8 @@ test('K12 an identity token carrying a paid plan, booted from the environment: s
     const e = await refusal(() => c.status());
     assert.match(e.message, /no_active_subscription/);
     assert.doesNotMatch(e.message, /your settings say|unset so SAIHM finds the plan/);
-    assert.deepEqual(b.onboards, ['PRO'], 'an identity plan is never probed or switched');
+    assert.deepEqual(b.onboards, ['PRO', 'FREE'], 'checked (0.17.0), and never switched');
+    assert.equal(c.plan?.tier, 'PRO');
   });
 });
 
@@ -638,7 +647,7 @@ test('llms-install: with SAIHM_SELF_JOIN=0 every plan sets SAIHM_TIER, FREE for 
   const doc = readFileSync(new URL('../llms-install.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
   assert.ok(
     doc.includes(
-      'With `SAIHM_SELF_JOIN=0`, set `SAIHM_TIER` for every plan: `FREE` for a plan paid by card, which the client then finds at sign-in.',
+      'With `SAIHM_SELF_JOIN=0`, set `SAIHM_TIER` for every plan: `FREE` for a plan paid by card or M-PESA, which the client then finds at sign-in.',
     ),
     'llms-install states the rule',
   );
@@ -731,6 +740,6 @@ test('KX4 the sign-in that succeeds clears plan_inactive: a later lapse names th
     b.freeEntitled = true;
     b.refuseNextCall = true;
     await quietly(() => c.status());
-    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: lapseNote('PRO_FAST') });
+    assert.deepEqual(c.plan, { tier: 'FREE', source: 'default', note: lapseNote('PRO_FAST', c) });
   });
 });

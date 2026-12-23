@@ -149,7 +149,7 @@ test('a lock held by a live process past the wait: the forget writes the erasure
     const started = Date.now();
     const r = await client.forget('x');
     assert.ok(Date.now() - started < 8_000, 'one wait, not one per step');
-    assert.match(String(r.localCacheResidual), /recall cache lock could not be taken, so the local recall cache was not purged: the memory may remain in /);
+    assert.match(String(r.localCacheResidual), /^the copy on this device could not be cleaned: this memory may remain in /);
     assert.ok(readFileSync(join(dir, 'feed', 'tenants', client.agentIdHash, 'erasures.ndjson'), 'utf-8').includes('"x"'), 'the erasure line was written');
     await holder.exited;
     // Once the holder is gone, this session's next save drops the erased cell from disk.
