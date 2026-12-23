@@ -479,6 +479,35 @@ test('end to end: calls share one tunnel, kept alive like a direct connection', 
   }
 });
 
+test('end to end: a call is not lost when the endpoint answers before the call has its connection (Node since 24.24.0 and 26.15.0)', { skip: !haveOpenssl() && 'openssl not available', timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-b-'));
+  const r = await rig('saihm.test', dir);
+  try {
+    // The client is busy while the endpoint's handshake arrives: those Node versions then ended the call unsent.
+    const out = (
+      await runAlone(
+        dir,
+        `import tls from 'node:tls';\nimport { syncBuiltinESMExports } from 'node:module';\n` +
+          `const connect = tls.connect as (...a: unknown[]) => tls.TLSSocket;\n` +
+          `type Handle = { hasPendingRead?: unknown };\nconst checks: [Handle, unknown][] = [];\n` +
+          `(tls as { connect: unknown }).connect = (...a: unknown[]) => { const s = connect(...a); const h = (s as unknown as { _handle: Handle })._handle; checks.push([h, h.hasPendingRead]); const until = Date.now() + 60; while (Date.now() < until); return s; };\n` +
+          `syncBuiltinESMExports();\n` +
+          `const c = new SaihmProClient('https://saihm.test/mcp', 'Bearer t', new Uint8Array(32).fill(7), { tier: 'PRO', requestTimeoutMs: 8000 });\n` +
+          `for (let i = 0; i < 3; i++) try { await c.status(); console.log('CALL_OK'); } catch (e) { console.log('CALL_ERR ' + String(e && (e as Error).message)); }\n` +
+          `console.log('CHECK_BACK ' + checks.every(([h, own]) => h.hasPendingRead === own));\nprocess.exit(0);`,
+        { HTTPS_PROXY: `http://127.0.0.1:${r.proxyPort}`, NODE_EXTRA_CA_CERTS: r.ca },
+        30_000,
+      )
+    ).out;
+    assert.equal(out.match(/CALL_OK/g)?.length, 3, out);
+    assert.equal(r.connects.length, 1, 'and the later calls reuse that connection');
+    assert.match(out, /CHECK_BACK true/, "after the handshake, Node's own check for unread bytes is back on that connection");
+  } finally {
+    await r.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('end to end: the remedy follows the failure - an untrusted certificate, or a proxy that refuses', { skip: !haveOpenssl() && 'openssl not available' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-m-'));
   const ok = await rig('saihm.test', dir);
@@ -661,6 +690,24 @@ test('a call queued behind busy tunnels is not failed by another call\'s abort',
     const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, QUEUE_CALLS(2000, 'await new Promise((r) => setTimeout(r, 1000));\n') + 'process.exit(0);');
     assert.match(out, /R9 OK/, out);
     for (let i = 1; i <= 8; i++) assert.match(out, new RegExp(`R${i} ERR .*timed out after 2000ms`), out);
+  } finally {
+    await q.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** For the child: busy for `ms` right after each tunnel's TLS has started, so that the endpoint's answer is there before the call has its connection. */
+const BUSY_AT_EACH_TUNNEL = (ms: number): string =>
+  `import tls from 'node:tls';\nimport { syncBuiltinESMExports } from 'node:module';\nconst connect = tls.connect;\n` +
+  `tls.connect = (...a) => { const s = connect(...a); const until = Date.now() + ${ms}; while (Date.now() < until); return s; };\nsyncBuiltinESMExports();\n`;
+
+test('a call that waited in the queue is not lost when the endpoint answers before it has its connection', { skip: !haveOpenssl() && 'openssl not available', timeout: 60_000 }, async () => {
+  // Eight calls hold the eight sockets, and the endpoint closes each of them after its answer: the ninth gets a new tunnel.
+  const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-qb-'));
+  const q = await queueRig(dir, { holdFirst: 8, holdMs: 500, close: true });
+  try {
+    const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, BUSY_AT_EACH_TUNNEL(25) + QUEUE_CALLS(20_000, UNTIL_HELD(dir)) + 'process.exit(0);');
+    assert.equal(out.match(/R\d+ OK/g)?.length, 9, out);
   } finally {
     await q.close();
     rmSync(dir, { recursive: true, force: true });

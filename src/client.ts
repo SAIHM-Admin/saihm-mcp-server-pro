@@ -69,7 +69,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, hkdfSync, randomBytes } from 'node:crypto';
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
-import { connect as tlsConnect } from 'node:tls';
+import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { isIP } from 'node:net';
 import type { Duplex, Transform } from 'node:stream';
 import { Readable } from 'node:stream';
@@ -1205,6 +1205,19 @@ export function unusableProxy(reason: string): boolean {
   return /(?:https_proxy|HTTPS_PROXY)_NOT_(?:A_URL|AN_HTTP_PROXY)\b/.test(reason);
 }
 
+/**
+ * Since 24.24.0 and 26.15.0 Node ends a request with ECONNRESET when its socket holds unread bytes. That is meant for
+ * reused sockets; on a new TLS socket over an open tunnel those bytes are the endpoint's own handshake, and the
+ * request is lost unsent (nodejs/node#68144). The answer to that check is "none" until the handshake is done;
+ * from then on, and for every later request on this socket, Node's own check holds.
+ */
+function allowHandshake(tls: TLSSocket): void {
+  const handle = (tls as unknown as { _handle?: { hasPendingRead?: () => boolean } | null })._handle;
+  if (typeof handle?.hasPendingRead !== 'function') return;
+  Object.defineProperty(handle, 'hasPendingRead', { value: () => false, configurable: true });
+  tls.once('secureConnect', () => delete handle.hasPendingRead);
+}
+
 /** An https agent whose sockets are TLS tunnels through one proxy, pooled and kept alive like the direct one. */
 class ProxyTunnelAgent extends HttpsAgent {
   readonly #proxy: URL;
@@ -1313,6 +1326,7 @@ class ProxyTunnelAgent extends HttpsAgent {
       // NODE_EXTRA_CA_CERTS), the endpoint's own name for SNI and the certificate check, and
       // nothing taken from the request options that could loosen either.
       const tls = tlsConnect({ socket, ...(isIP(host) === 0 ? { servername: host } : { host }) });
+      allowHandshake(tls);
       done(null, tls);
     });
     connect.on('error', (e) => {

@@ -82,6 +82,10 @@ encrypted.
   `npx skills add SAIHM-Admin/saihm-workforce --skill saihm-configure -g`.
 
 ### Fixed
+- **Calls through a proxy on the newest Node.js.** Where the network sends traffic through a
+  proxy (`HTTPS_PROXY`), Node.js 24.24.0, 26.15.0 and 26.15.1 could end a call or a sign-in
+  before it was sent, with `ECONNRESET` or *could not be reached through the proxy*. SAIHM
+  now avoids this.
 - **A plan that was not paid through Stripe.** When a key already has a plan, `upgrade` and
   `join` name ops@saihm.net beside Stripe's billing page: a plan paid another way is changed or
   canceled by email.
