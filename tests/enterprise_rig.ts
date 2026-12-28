@@ -19,6 +19,9 @@ export interface Rig {
   /** What /api/stripe/config names as portalLoginUrl; undefined omits it; 'fail' answers 500. */
   portal: string | undefined | 'fail';
   checkout409: Checkout409;
+  /** How a plan bought with the key is paid (`retail`), as a FREE refusal and a 409 name it, and the 409's reason. */
+  paidThrough: string;
+  heldReason: string;
   /** The pool claim's period end, as the bridge writes it (epoch seconds). */
   periodEndS: number;
   /** Every request, as `METHOD path`. */
@@ -34,7 +37,7 @@ export interface Rig {
 const b64url = (o: unknown): string => Buffer.from(JSON.stringify(o)).toString('base64url');
 
 export async function enterpriseRig(state: RigState): Promise<Rig> {
-  const r = { state, portal: undefined, checkout409: 'none', periodEndS: 1798761600, log: [], onboards: [], sent: [] } as unknown as Rig;
+  const r = { state, portal: undefined, checkout409: 'none', paidThrough: 'stripe', heldReason: 'This key already has a plan.', periodEndS: 1798761600, log: [], onboards: [], sent: [] } as unknown as Rig;
   const token = (tier: string, pool: boolean): string => {
     const iat = Math.floor(Date.now() / 1000);
     const claims: Record<string, unknown> = { tier, iat, exp: iat + 3600 };
@@ -42,7 +45,7 @@ export async function enterpriseRig(state: RigState): Promise<Rig> {
     return `${b64url({ alg: 'EdDSA' })}.${b64url(claims)}.${randomBytes(8).toString('base64url')}`;
   };
   const server: Server = createServer((req, res) => {
-    const url = (req.url ?? '').split('?')[0]!;
+    const url = req.url ?? '';
     r.log.push(`${req.method} ${url}`);
     const send = (status: number, body: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -58,7 +61,7 @@ export async function enterpriseRig(state: RigState): Promise<Rig> {
         /* not JSON */
       }
       if (url.startsWith('/api/free-onboard/')) return send(503, { error: 'not_in_this_rig' });
-      if (req.method === 'GET' && url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       if (req.method === 'POST' && url === '/api/onboard') {
         const tier = String(b.tier);
         r.onboards.push(tier);
@@ -68,7 +71,7 @@ export async function enterpriseRig(state: RigState): Promise<Rig> {
         if (tier === 'FREE') {
           if (r.state === 'pre-slot') return refuse('no_free_entitlement');
           if (r.state === 'slot') return refuse('no_free_entitlement', { tier: 'ENTERPRISE', paymentMethod: 'stripe' });
-          return refuse('no_free_entitlement', { tier: 'PRO', paymentMethod: 'stripe' });
+          return refuse('no_free_entitlement', { tier: 'PRO', paymentMethod: r.paidThrough });
         }
         if (r.state === 'slot' && tier === 'ENTERPRISE') return send(201, { jwt: token('ENTERPRISE', true) });
         if (r.state === 'retail' && tier === 'PRO') return send(201, { jwt: token('PRO', false) });
@@ -79,7 +82,7 @@ export async function enterpriseRig(state: RigState): Promise<Rig> {
         return send(200, { publishableKey: 'pk_rig', ...(r.portal === undefined ? {} : { portalLoginUrl: r.portal }) });
       }
       if (req.method === 'POST' && url === '/api/stripe/checkout') {
-        if (r.checkout409 === 'retail') return send(409, { error: 'already_subscribed', reason: 'This key already has a plan.', tier: 'PRO', paymentMethod: 'stripe' });
+        if (r.checkout409 === 'retail') return send(409, { error: 'already_subscribed', reason: r.heldReason, tier: 'PRO', paymentMethod: r.paidThrough });
         if (r.checkout409 === 'assigned') return send(409, { error: 'already_subscribed', reason: 'This key is an agent in a company plan.' });
         if (r.checkout409 === 'owner') return send(409, { error: 'already_subscribed', reason: 'This key manages a company plan.' });
         return send(200, { url: `https://checkout.stripe.test/session/${String(b.tier)}` });

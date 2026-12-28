@@ -14,7 +14,6 @@ import { dirname, join, resolve } from 'node:path';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import {
   decodeShareEnvelope,
   deriveIdentity,
@@ -26,6 +25,7 @@ import {
   toHex,
   unwrapSharedDek,
 } from '@saihm/client-pro';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, '../src/server.ts');
@@ -63,9 +63,9 @@ function startMock(cellId: string, wire: unknown): Mock {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      if (req.method === 'GET' && url === '/api/onboard/challenge') {
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
         lastNonce = randomBytes(32).toString('hex');
-        return send(200, { nonce: lastNonce });
+        return send(200, { v: 2, nonce: lastNonce });
       }
       let j: Record<string, any> = {};
       try {
@@ -74,12 +74,7 @@ function startMock(cellId: string, wire: unknown): Mock {
         /* not JSON */
       }
       if (req.method === 'POST' && url === '/api/onboard') {
-        let ok = false;
-        try {
-          ok = j.nonce === lastNonce && ml_dsa65.verify(fromHex(j.signature ?? ''), fromHex(j.nonce ?? ''), fromHex(j.pubkey ?? ''));
-        } catch {
-          ok = false;
-        }
+        const ok = signedHere(j, req, 'sign-in', lastNonce);
         if (!ok) return send(401, { error: 'bad_signature' });
         return send(201, { jwt: `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: j.pubkey, tier: 'PRO', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig` });
       }
@@ -297,7 +292,7 @@ test('every refusal is made before anything is asked of the endpoint, with a fix
         'a pin that is not the file\'s',
         { cellId: s.cellId, recipientRecordFile: s.recordFile, recipientPinnedAgentIdHashHex: toHex(s.sharer.agentIdHash) },
         'recipient_mismatch',
-        /^SAIHM error \[recipient_mismatch\] \(status 0\): Nothing was shared: the agent ID in recipientRecordFile is not recipientPinnedAgentIdHashHex\./,
+        /^SAIHM error \[recipient_mismatch\]: Nothing was shared: the agent ID in recipientRecordFile is not recipientPinnedAgentIdHashHex\./,
       ],
       [
         'a file beside an inline record',
@@ -311,7 +306,7 @@ test('every refusal is made before anything is asked of the endpoint, with a fix
           `a malformed pin ${JSON.stringify(pin.slice(0, 4))}`,
           { cellId: s.cellId, recipientRecordFile: s.recordFile, recipientPinnedAgentIdHashHex: pin },
           'bad_recipient',
-          /^SAIHM error \[bad_recipient\] \(status 0\): Nothing was shared: recipientPinnedAgentIdHashHex is not an agent ID, which is 64 hex characters with no spaces and no 0x\.$/,
+          /^SAIHM error \[bad_recipient\]: Nothing was shared: recipientPinnedAgentIdHashHex is not an agent ID, which is 64 hex characters with no spaces and no 0x\.$/,
         ],
       ),
       ['no recipient', { cellId: s.cellId }, 'recipient_required', /name the recipient with recipientRecordFile/],

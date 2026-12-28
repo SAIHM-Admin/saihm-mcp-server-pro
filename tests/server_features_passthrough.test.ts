@@ -47,6 +47,9 @@ interface Answer {
 }
 type Route = (method: string, params: Record<string, unknown>) => Answer;
 
+/** The version listing of an identity without memories, which a search asks for first (0.18.0). */
+const NO_CELLS: Answer = { body: { mode: 'list', cells: [], next: null } };
+
 /** An endpoint whose answers the test swaps between calls: `route.current` answers each `/mcp` request. */
 function startMock(route: { current: Route }): Server {
   return createServer((req, res) => {
@@ -597,8 +600,9 @@ test('sharedKept names the end a cut shared list kept, only when the answer decl
   let added: unknown[] = rows;
   let array = false;
   const route = {
-    current: ((method: string): Answer => {
+    current: ((method: string, params: Record<string, unknown>): Answer => {
       if (method !== 'saihm_recall') return { status: 404, body: { error: 'unknown_method' } };
+      if (params.listOnly === true) return NO_CELLS;
       if (array) return { body: added };
       return {
         body: {
@@ -627,7 +631,10 @@ test('sharedKept names the end a cut shared list kept, only when the answer decl
         const r = await d.call('saihm_recall', { loadAll: true });
         assert.equal(r.isError, false, `${label}: ${r.text}`);
         assert.equal(r.structured.sharedTruncated, true, `${label}: setup, the list was cut`);
-        assert.equal(r.structured.shared.length, 131, `${label}: the cut keeps the front, and nothing after it`);
+        // The front, and nothing after it; of a list that is newest first, its 16 newest (0.18.0).
+        assert.equal(r.structured.shared.length, kept === 'newest' ? 16 : 131, label);
+        assert.equal(r.structured.shared[0].cellId, big[0]!.cellId, label);
+        assert.equal('sharedTotal' in r.structured, false, `${label}: how many there are is not known past what this client counts`);
         assert.equal(r.structured.shared.some((a: { cellId: string }) => a.cellId === 'small'), false, `${label}: no row after the cut`);
         assert.equal(r.structured.sharedKept, kept, label);
         assert.deepEqual([r.structured.servedBy, r.structured.asOf], ['eu-west-1', '2026-10-04T05:06:07.890Z'], `${label}: a delta answer is an object`);
@@ -640,6 +647,7 @@ test('sharedKept names the end a cut shared list kept, only when the answer decl
       const uncut = await d.call('saihm_recall', { loadAll: true });
       assert.equal(uncut.isError, false, uncut.text);
       assert.deepEqual([uncut.structured.sharedTruncated, uncut.structured.shared.length, 'sharedKept' in uncut.structured], [false, 3, false]);
+      assert.equal('sharedTotal' in uncut.structured, false, 'a whole list is its own count');
       added = rows;
     });
   } finally {
@@ -663,10 +671,12 @@ test('sharedKept is withheld when a row the client cannot carry was skipped befo
   const wired = { shared: true, sharer: 'ab'.repeat(32), cellId: 'w', scope: 'read', expiryEpoch: null, wire: null };
   let added: unknown[] = [];
   const route = {
-    current: ((method: string): Answer =>
+    current: ((method: string, params: Record<string, unknown>): Answer =>
       method !== 'saihm_recall'
         ? { status: 404, body: { error: 'unknown_method' } }
-        : { body: { mode: 'delta', added, liveCellIds: [], sharedOrder: 'newest-first' } }) as Route,
+        : params.listOnly === true
+          ? NO_CELLS
+          : { body: { mode: 'delta', added, liveCellIds: [], sharedOrder: 'newest-first' } }) as Route,
   };
   const home = mkdtempSync(join(tmpdir(), 'saihm-pass-cache-'));
   try {
@@ -682,10 +692,81 @@ test('sharedKept is withheld when a row the client cannot carry was skipped befo
         added = rows;
         const r = await d.call('saihm_recall', { loadAll: true });
         assert.equal(r.isError, false, `${label}: ${r.text}`);
-        assert.deepEqual([r.structured.sharedTruncated, r.structured.shared.length], [true, 131], `${label}: setup, the list was cut`);
+        assert.deepEqual([r.structured.sharedTruncated, r.structured.shared.length], [true, kept === 'newest' ? 16 : 131], `${label}: setup, the list was cut`);
         assert.equal(r.structured.sharedKept, kept, label);
         assert.equal('sharedKept' in r.structured, kept !== undefined, `${label}: never guessed`);
         assert.equal(r.text.includes('this list keeps the newest'), kept === 'newest', `${label}: the banner`);
+      }
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a search and loadAll carry the 16 newest pointers, say so in both channels, and how many there are; a shorter list, or one in no order this client knows, comes as it did', async () => {
+  let [order, n, total]: [string | undefined, number, unknown] = [undefined, 0, undefined];
+  const route = {
+    current: ((method: string, params: Record<string, unknown>): Answer =>
+      method !== 'saihm_recall'
+        ? { status: 404, body: { error: 'unknown_method' } }
+        : params.listOnly === true
+        ? { body: { mode: 'list', cells: [], next: null } }
+        : {
+            body: {
+              mode: 'delta',
+              added: Array.from({ length: n }, (_, i) => ({ shared: true, sharer: 'ab'.repeat(32), cellId: `c${i}`, scope: 'read', expiryEpoch: null })),
+              liveCellIds: [],
+              ...(order === undefined ? {} : { sharedOrder: order }),
+              ...(total === undefined ? {} : { sharedTotal: total }),
+            },
+          }) as Route,
+  };
+  const ids = (from: number, to: number): string[] => Array.from({ length: Math.abs(to - from) + 1 }, (_, i) => `c${from < to ? from + i : from - i}`);
+  const home = mkdtempSync(join(tmpdir(), 'saihm-pass-cache-'));
+  try {
+    await withServer(route, { SAIHM_RECALL_CACHE_PATH: join(home, 'recall-cache.json') }, async (d) => {
+      const cases: [string, string | undefined, number, { ids: string[]; cut: boolean; kept?: string; total?: number }][] = [
+        ['newest first: its front', 'newest-first', 40, { ids: ids(0, 15), cut: true, kept: 'newest', total: 40 }],
+        ['in the order of the grants: its end, the newest first', 'grant-order', 40, { ids: ids(39, 24), cut: true, kept: 'newest', total: 40 }],
+        ['one more than it carries', 'newest-first', 17, { ids: ids(0, 15), cut: true, kept: 'newest', total: 17 }],
+        ['as many as it carries', 'newest-first', 16, { ids: ids(0, 15), cut: false }],
+        ['as many as it carries, in the order of the grants', 'grant-order', 16, { ids: ids(0, 15), cut: false }],
+        ['none', 'newest-first', 0, { ids: [], cut: false }],
+        ['no order said: which are the newest is not known', undefined, 40, { ids: ids(0, 39), cut: false }],
+        ['more than this client counts', 'newest-first', 300, { ids: ids(0, 15), cut: true, kept: 'newest' }],
+        ['more than this client counts, the newest not among those it kept', 'grant-order', 300, { ids: ids(0, 255), cut: true, kept: 'oldest' }],
+      ];
+      for (const [label, said, count, want] of cases)
+        for (const args of [{ loadAll: true }, { query: 'kitchen' }]) {
+          [order, n] = [said, count];
+          const r = await d.call('saihm_recall', args);
+          const what = `${label} / ${JSON.stringify(args)}`;
+          assert.equal(r.isError, false, `${what}: ${r.text}`);
+          const s = r.structured;
+          assert.deepEqual(s.shared.map((a: { cellId: string }) => a.cellId), want.ids, what);
+          assert.deepEqual([s.sharedTruncated, s.sharedKept, s.sharedTotal], [want.cut, want.kept, want.total], what);
+          for (const k of ['sharedKept', 'sharedTotal']) assert.equal(k in s, want[k === 'sharedKept' ? 'kept' : 'total'] !== undefined, `${what}: ${k}`);
+          // The text names the same pointers in the same order, up to as many, and says how many more there are.
+          const lines = r.text.split('\n');
+          assert.deepEqual(lines.filter((l) => l.startsWith('  ! POINTER ')).map((l) => /cell=(\S+)/.exec(l)![1]), want.ids.slice(0, 16), what);
+          const banner = lines.find((l) => l.startsWith('SHARED WITH YOU: '));
+          assert.equal(banner !== undefined, want.ids.length > 0, what);
+          assert.equal(banner?.includes(`SHARED WITH YOU: 16 unverified pointer(s) — no content, nothing below is authenticated (the newest of ${count}) Where the endpoint offers it, saihm_recall with sharesOnly lists them all`) ?? false, want.kept === 'newest' && want.total !== undefined, `${what}: ${banner}`);
+          assert.equal(lines.some((l) => l.includes('more withheld from this list')), want.ids.length > 16, what);
+        }
+      // A total the answer states beside its pointers, for more than it sent or this client keeps; what is no count is none.
+      for (const [sent, count, says, want] of [
+        [300, 300, 300, 300],
+        [40, 200, 200, 200],
+        [40, 40, 39, 40],
+        [300, 300, -1, undefined],
+        [300, 300, '300', undefined],
+        [300, 300, 1e300, undefined],
+      ] as [number, number, unknown, number | undefined][]) {
+        [order, n, total] = ['newest-first', sent, says];
+        const r = await d.call('saihm_recall', { query: 'kitchen' });
+        assert.deepEqual([r.structured.shared.length, r.structured.sharedTruncated, r.structured.sharedKept, r.structured.sharedTotal], [16, true, 'newest', want], `${count}: ${String(says)}`);
+        assert.equal(r.text.includes(`(the newest of ${want})`), want !== undefined, String(says));
       }
     });
   } finally {

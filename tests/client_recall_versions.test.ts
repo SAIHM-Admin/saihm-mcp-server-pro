@@ -481,8 +481,8 @@ describe('PC-RECALL-VERSIONS: what a recall with the copy on reads', () => {
       await B.remember('a new memory from B', { cellId: w });
       await B.forget(z);
       const r = await measured(h, () => A.recall());
-      assert.deepEqual(r.requests, ['list', `delta(1)+${x},${w}`], 'Y alone is known; X and W are read');
-      assert.equal(r.charged, 3, 'one listing page and two cell reads');
+      assert.deepEqual(r.requests, ['list', 'list', `delta(1)+${x},${w}`], 'the list again, as Z is not on it; Y alone is known; X and W are read');
+      assert.equal(r.charged, 4, 'two listing pages and two cell reads');
       assert.equal(text(r.value, x), 'memory 0 v2, edited on B');
       assert.equal(text(r.value, y), 'memory 1 v1');
       assert.equal(text(r.value, w), 'a new memory from B');
@@ -555,14 +555,14 @@ describe('PC-RECALL-VERSIONS: what a recall with the copy on reads', () => {
     }
   });
 
-  it('an empty copy asks for everything without a listing', async () => {
+  it('an empty copy asks for the listing first (0.18.0), and then for what is on it', async () => {
     const h = await hosted();
     try {
       const { ids } = await twoComputers(h);
       const C = computer(h, copyPath('C'));
       const r = await measured(h, () => C.recall());
-      assert.deepEqual(r.requests, ['delta(0)+' + ids.join(',')]);
-      assert.equal(r.charged, 3);
+      assert.deepEqual(r.requests, ['list', 'delta(0)+' + ids.join(',')]);
+      assert.equal(r.charged, 4, 'one listing page and three cell reads');
     } finally {
       await h.close();
     }
@@ -739,8 +739,8 @@ describe('PC-RECALL-VERSIONS: a listing that cannot be read fails the recall, an
   });
 });
 
-/** What a tool shows for an error after its `SAIHM error [code] (status n): ` lead. */
-const shown = (e: unknown): string => failText(e).replace(/^SAIHM error \[[^\]]*\] \(status -?\d+\): /, '');
+/** What a tool shows for an error after its `SAIHM error [code] (status n): ` lead, or `SAIHM error [code]: ` with no answer behind it. */
+const shown = (e: unknown): string => failText(e).replace(/^SAIHM error \[[^\]]*\](?: \(status -?\d+\))?: /, '');
 const haveOpenssl = (): boolean => {
   try {
     execFileSync('openssl', ['version'], { stdio: 'ignore' });
@@ -1284,7 +1284,10 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
         await A.remember('another memory');
         await A.recall();
         h.unreadable.add(id); // the hosted service leaves a cell whose stored copy cannot be read out of a recall
-        assert.equal(text(await A.recall(), id), undefined, 'setup: left out of this recall, not erased');
+        const part = await A.recallWithShared(undefined, { parts: true });
+        assert.equal(text(part.cells, id), undefined, 'setup: left out of this recall, not erased');
+        // Where there is a listing, the answer says so (0.18.0); a recall-all does not show what it leaves out.
+        assert.deepEqual([part.complete, part.missing, part.reason], how === 'no copy' ? [false, 1, 'unreadable'] : [true, 0, undefined]);
         h.unreadable.delete(id);
         await editedOn(computer(h, undefined), id, 'list v2, edited on B');
         const e = await attempt(A, 'list v1 + added on A', id);
@@ -1567,8 +1570,8 @@ describe('PC-RECALL-VERSIONS: an edit of a memory erased elsewhere says so, and 
       writeFileSync(pathA, JSON.stringify(copy));
       const r2 = await measured(h, () => computer(h, pathA).recall());
       // From 0.16.0 the entry's number is sealed with it, so an entry altered to "01" does not open at all: the copy holds
-      // nothing, and the memory is read again, with no listing asked for an empty copy.
-      assert.deepEqual(r2.requests, [`delta(0)+${id}`], 'a copy entry at "01" is not the listed "1"');
+      // nothing, and the memory is read again.
+      assert.deepEqual(r2.requests, ['list', `delta(0)+${id}`], 'a copy entry at "01" is not the listed "1"');
       const marks = join(dir, `marks-${randomBytes(4).toString('hex')}`, 'seq.json');
       mkdirSync(join(marks, '..'), { recursive: true });
       writeFileSync(marks, JSON.stringify({ [id]: { seq: '007' } })); // the file is this identity's: keyed by cell id
@@ -1589,7 +1592,7 @@ describe('PC-RECALL-VERSIONS: the copy file, cells that cannot be read, and the 
       // The file as every release before 0.16.0 wrote it, {cellId: {cellId, plaintext, seq, commitmentHash}}, made here
       // from the sealed copy this release writes (`commitmentHash`, `sealed`, `seq`), opened with the key.
       const sealed = JSON.parse(readFileSync(pathA, 'utf-8')) as Record<string, { seq: string; commitmentHash: string }>;
-      assert.deepEqual(Object.keys(sealed[ids[0]!]!).sort(), ['commitmentHash', 'sealed', 'seq'], 'setup: the shape');
+      assert.deepEqual(Object.keys(sealed[ids[0]!]!).sort(), ['commitmentHash', 'savedAt', 'sealed', 'seq'], 'setup: the shape');
       const texts = openIndependently(pathA, MASTER);
       const file: Record<string, Record<string, unknown>> = Object.fromEntries(
         Object.entries(sealed).map(([id, e]) => [id, { cellId: id, plaintext: texts.get(id), seq: e.seq, commitmentHash: e.commitmentHash }]),
@@ -1615,11 +1618,13 @@ describe('PC-RECALL-VERSIONS: the copy file, cells that cannot be read, and the 
       const { A, B, pathA, ids } = await twoComputers(h);
       await B.remember('memory 0 v2, edited on B', { cellId: ids[0]! });
       h.unreadable.add(ids[0]!);
-      const r = await measured(h, () => A.recall());
+      const r = await measured(h, () => A.recallWithShared(undefined, { parts: true }));
       assert.deepEqual(r.requests, ['list', 'delta(2)+'], 'asked for, nothing came back');
-      assert.equal(text(r.value, ids[0]!), undefined, 'left out, as a full recall leaves it out');
-      assert.equal(text(await computer(h, undefined).recall(), ids[0]!), undefined, 'control: the full recall leaves it out');
-      assert.ok(!copyText(pathA, MASTER).includes('memory 0 v1'), 'the old version is not kept');
+      assert.equal(text(r.value.cells, ids[0]!), undefined, 'left out, as a full recall leaves it out');
+      assert.deepEqual([r.value.complete, r.value.missing, r.value.reason], [false, 1, 'unreadable'], 'and it says so (0.18.0)');
+      const all = await computer(h, undefined).recallWithShared(undefined, { parts: true });
+      assert.deepEqual([text(all.cells, ids[0]!), all.missing], [undefined, 1], 'control: so does one without a copy');
+      for (const c of [A, computer(h, undefined)]) await assert.rejects(c.recall(), (e: { code?: string }) => e.code === 'memories_unreadable', 'who did not ask for parts gets none');
       h.unreadable.clear();
       assert.equal(text(await A.recall(), ids[0]!), 'memory 0 v2, edited on B');
     } finally {
@@ -1627,14 +1632,14 @@ describe('PC-RECALL-VERSIONS: the copy file, cells that cannot be read, and the 
     }
   });
 
-  it('a cached cell the listing leaves out (no key held) is asked for and dropped, as from a full recall', async () => {
+  it('a cached cell the listing leaves out (no key held) is dropped, as from a full recall, once a second one leaves it out too', async () => {
     const h = await hosted();
     try {
       const { A, ids } = await twoComputers(h);
       h.unkeyed.add(ids[1]!);
       const r = await measured(h, () => A.recall());
-      assert.deepEqual(r.requests, ['list', 'delta(2)+']);
-      assert.equal(r.charged, 1, 'a read of a cell with no key held is not charged');
+      assert.deepEqual(r.requests, ['list', 'list', 'delta(2)+']);
+      assert.equal(r.charged, 2, 'two listing pages, and no cell read');
       assert.equal(text(r.value, ids[1]!), undefined);
       assert.equal(text(await computer(h, undefined).recall(), ids[1]!), undefined, 'control: the full recall');
     } finally {
@@ -1811,7 +1816,7 @@ describe('PC-RECALL-VERSIONS: a local write while the delta answer is in flight'
 });
 
 describe('PC-RECALL-VERSIONS: a seq mark moves only with the content this computer holds and answers', () => {
-  it('no copy: a recall-all refused part way moves no mark, so an edit built on older text is still refused', async () => {
+  it('no copy: an answer refused part way moves no mark, so an edit built on older text is still refused', async () => {
     const h = await hosted();
     try {
       const A = computer(h, undefined);
@@ -1820,7 +1825,7 @@ describe('PC-RECALL-VERSIONS: a seq mark moves only with the content this comput
       await A.remember('v1', { cellId: id });
       await B.recall();
       await B.remember('v2 from B', { cellId: id });
-      h.rowsFault = (kind, rows) => (kind === 'all' ? [...rows, rows[0]] : rows); // the cell twice: refused whole
+      h.rowsFault = (_kind, rows) => [...rows, rows[0]]; // the cell twice: refused whole
       const r = await A.recall().then(() => 'answered', (e: { code?: string }) => e.code);
       assert.equal(r, 'malformed_response', 'setup: the answer is refused after its first row was opened');
       h.rowsFault = undefined;
@@ -2413,18 +2418,18 @@ describe('PC-RECALL-VERSIONS R16: an edit of a memory this device knows erased i
     }
   });
 
-  it('copy off: a recall whose answer was on its way when this process erased the memory leaves it known erased', async () => {
+  it('copy off: a recall whose answer was on its way when this process erased the memory leaves it out, and known erased', async () => {
     const h = await hosted();
     try {
       const A = computer(h, undefined);
       const id = newId();
       await A.remember('index v1', { cellId: id });
-      const hold = holdNext((x) => (h.holdAll = x), 'the recall');
+      const hold = holdNext((x) => (h.holdDelta = x), 'the recall');
       const rec = A.recall();
       await hold.arrived; // its answer is computed: the memory as it was
       await withEnv('SAIHM_ERASURE_FEED', '0', () => A.forget(id));
       hold.release();
-      assert.equal(text(await rec, id), 'index v1', 'the recall answers what it found');
+      assert.equal(text(await rec, id), undefined, 'erased here by the time the recall answers (0.18.0)');
       const r = await measured(h, () => attempt(A, 'index v1 + added', id));
       assert.equal(failText(r.value), refusedHere(ERASED), 'an answer from before the erasure ends nothing');
       assert.equal(await truth(h, id), undefined, 'the erasure stands');

@@ -3,6 +3,8 @@
 // per cell id; a write at or below the cell's high-water sequence refused 409 BLIND_STALE_SEQ, and the high-water mark
 // kept after a forget, so a memory written again under an erased id is a newer version; a write whose commitment is not
 // sha256(ciphertext) refused; and, when a test asks, a paged version listing, none at all, and the paged share listing.
+// From 0.18.0 it answers a recall in steps (memories asked for by their ids, held to a size and to the plan's allowance)
+// and says so on its listing, as the hosted service does; with `steps = false` it knows none, as the service before.
 // Static auth only: the bearer is not checked. Not a test file: the tests that use it import it.
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -17,8 +19,32 @@ export interface StoredWire {
 
 export interface CopyEndpoint {
   url: string;
-  /** Each recall-shaped request, in order: `list`, `delta(<known>)+<ids read>`, `one:<id>`, `all:<n>`, `shares`. */
+  /**
+   * Each recall-shaped request, in order: `list`, `step(<asked>)+<ids read>`, `pointers` (a step that names no memory),
+   * `delta(<known>)+<ids read>`, `one:<id>`, `all:<n>`, `shares`.
+   */
   log: string[];
+  /** `false`: an endpoint that knows no steps. It takes a step for a listing. */
+  steps?: boolean | undefined;
+  /** The most bytes the listing says a step holds, and the most memories a step's answer holds: it then ends as at its time limit. */
+  stepBytes?: number | undefined;
+  stepRows?: number | undefined;
+  /** Each step's request, in order, as it came. */
+  asked: Array<{ cellIds: string[]; maxBytes: number; step: string; shares?: number }>;
+  /** The order a step says its pointers to shared memories come in, as the service does; left out, it says none. */
+  sharedOrder?: 'newest-first' | 'grant-order' | undefined;
+  /** The plan the listing names, and the reads left on it: no limit when left out. A repeated number counts nothing twice. */
+  tier?: string | undefined;
+  left?: number | undefined;
+  /** Reads counted against the allowance: a memory a step sent twice for one number is counted once. */
+  counted: () => number;
+  /** Memories the service holds and cannot read just now: named by a step, left out of any other recall. */
+  unreadable?: Set<string> | undefined;
+  /**
+   * Replaces a step's answer: a status and a body, or `cut` for a connection that ends, before anything is read; `lost` for
+   * one that ends once the memories are read and counted.
+   */
+  stepFault?: ((ids: readonly string[]) => { status: number; body: unknown } | 'cut' | 'lost' | undefined) | undefined;
   /** Cells read and returned with content (a delta's or a recall-all's rows, a read by id). */
   reads: () => number;
   /** Every JSON-RPC request of any method. */
@@ -33,10 +59,14 @@ export interface CopyEndpoint {
   holdOne?: (() => Promise<void>) | undefined;
   /** Awaited once the answer to a recall of many memories is computed and before it is sent. */
   holdMany?: (() => Promise<void>) | undefined;
+  /** Awaited once the answer to a step that names no memory is computed and before it is sent: what a search asks for shares with. */
+  holdPointers?: (() => Promise<void>) | undefined;
   /** Awaited before a status is answered. */
   holdStatus?: (() => Promise<void>) | undefined;
   /** Awaited once a write is stored and before its answer is sent. */
   holdWrite?: (() => Promise<void>) | undefined;
+  /** What the version listing, a step and a delta say of memories only a newer client reads; nothing when left out. */
+  needNewer?: unknown;
   /** The most rows a page of the version listing holds; every row on one page when left out. */
   listPage?: number | undefined;
   /** `false`: an endpoint without the version listing. It ignores `listOnly` and answers, and reads, every cell. */
@@ -59,6 +89,9 @@ export interface CopyEndpoint {
 const commitmentOf = (w: StoredWire): string => createHash('sha256').update(Buffer.from(w.ciphertext, 'hex')).digest('hex');
 
 export async function copyEndpoint(): Promise<CopyEndpoint> {
+  const kept = new Set<string>();
+  const asked: CopyEndpoint['asked'] = [];
+  let counted = 0;
   const store = new Map<string, StoredWire>();
   const hwm = new Map<string, bigint>();
   const log: string[] = [];
@@ -69,7 +102,14 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
   const ep = {} as CopyEndpoint;
   const row = (id: string): Record<string, unknown> => {
     reads++;
+    counted++;
+    if (ep.left !== undefined) ep.left--;
     return { cellId: id, found: true, wire: store.get(id) };
+  };
+  const readable = (id: string): boolean => ep.unreadable?.has(id) !== true;
+  const newer = (): object => {
+    const n = ep.needNewer;
+    return n === undefined ? {} : { needNewer: n };
   };
   const handle = (method: string, params: Record<string, unknown>): { status: number; body: unknown } => {
     if (method === 'saihm_remember') {
@@ -105,6 +145,57 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
     }
     const ids = [...store.keys()];
     if (ep.rowsAsWritten !== true) ids.sort();
+    if (params.listOnly === true && params.cellIds !== undefined && ep.steps !== false && ep.listing !== false) {
+      const { cellIds, maxBytes, step, shares: most } = params as unknown as CopyEndpoint['asked'][number];
+      asked.push({ cellIds, maxBytes, step, ...(most !== undefined ? { shares: most } : {}) });
+      const [cells, gone, unreadable]: [unknown[], string[], string[]] = [[], [], []];
+      let stopped = 'end';
+      let bytes = 0;
+      for (const id of cellIds) {
+        if (!store.has(id)) {
+          gone.push(id);
+          continue;
+        }
+        const version = `${step} ${id} ${store.get(id)!.publicMeta.commitmentHash}`;
+        if (ep.left !== undefined && ep.left <= 0 && !kept.has(version)) {
+          stopped = 'allowance';
+          break;
+        }
+        if (ep.unreadable?.has(id)) {
+          unreadable.push(id);
+          continue;
+        }
+        const cell = { cellId: id, found: true, wire: store.get(id), commitmentHash: store.get(id)!.publicMeta.commitmentHash };
+        const size = JSON.stringify(cell).length + 1;
+        if (cells.length > 0 && bytes + size > maxBytes) {
+          stopped = 'size';
+          break;
+        }
+        if (cells.length === ep.stepRows) {
+          stopped = 'time';
+          break;
+        }
+        bytes += size;
+        cells.push(cell);
+        reads++;
+        if (!kept.has(version)) {
+          kept.add(version);
+          counted++;
+          if (ep.left !== undefined) ep.left--;
+        }
+      }
+      log.push(cellIds.length === 0 ? 'pointers' : `step(${cellIds.length})+${cells.map((c) => (c as { cellId: string }).cellId).join(',')}`);
+      const sent = most === undefined ? undefined : shares.slice(0, most).map((x) => ({ shared: true, ...x }));
+      return {
+        status: 200,
+        body: {
+          mode: 'step', cells, gone, unreadable, stopped, left: ep.left === undefined ? null : String(ep.left),
+          quota: { used: String(counted), limit: ep.left === undefined ? null : String(counted + ep.left) },
+          ...newer(),
+          ...(sent === undefined ? {} : { shared: sent, sharedTotal: shares.length, ...(ep.sharedOrder === undefined ? {} : { sharedOrder: ep.sharedOrder }) }),
+        },
+      };
+    }
     if (params.listOnly === true && ep.listing !== false) {
       log.push('list');
       const after = typeof params.after === 'string' ? params.after : undefined;
@@ -116,9 +207,14 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
         status: 200,
         body: {
           mode: 'list',
-          cells: page.map((id) => ({ cellId: id, seq: String(hwm.get(id)), commitment: store.get(id)!.publicMeta.commitmentHash.toLowerCase() })),
+          cells: page.map((id) => ({
+            cellId: id, seq: String(hwm.get(id)), commitment: store.get(id)!.publicMeta.commitmentHash.toLowerCase(),
+            ...(ep.steps === false ? {} : { n: [...store.keys()].indexOf(id) }),
+          })),
           next: page.length < rest.length ? page[page.length - 1]! : null,
           asOf: new Date().toISOString(),
+          ...newer(),
+          ...(ep.steps === false ? {} : { steps: { v: [1], maxBytes: ep.stepBytes ?? 8_388_608, tier: ep.tier ?? 'PRO', left: ep.left === undefined ? null : String(ep.left) } }),
         },
       };
     }
@@ -131,12 +227,12 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
     }
     if (Array.isArray(params.knownCellIds)) {
       const known = new Set(params.knownCellIds as string[]);
-      const added = ids.filter((id) => !known.has(id)).map(row);
+      const added = ids.filter((id) => !known.has(id) && readable(id)).map(row);
       log.push(`delta(${known.size})+${added.map((a) => a.cellId).join(',')}`);
-      return { status: 200, body: { mode: 'delta', added: [...added, ...announced], liveCellIds: ids } };
+      return { status: 200, body: { mode: 'delta', added: [...added, ...announced], liveCellIds: ids, ...newer() } };
     }
     log.push(`all:${ids.length}`);
-    return { status: 200, body: [...ids.map(row), ...announced] };
+    return { status: 200, body: [...ids.filter(readable).map(row), ...announced] };
   };
   const server: Server = createServer((req, res) => {
     void (async () => {
@@ -146,13 +242,19 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
       let a: { status: number; body: unknown };
       try {
         const { method, params = {} } = JSON.parse(body) as { method: string; params?: Record<string, unknown> };
-        a = handle(method, params);
+        const step = params.listOnly === true && Array.isArray(params.cellIds) && ep.steps !== false && ep.listing !== false;
+        const many = step && (params.cellIds as string[]).length > 0;
+        const fault = many ? ep.stepFault?.(params.cellIds as string[]) : undefined;
+        if (fault === 'cut') return void req.socket.destroy();
+        a = fault === 'lost' || fault === undefined ? handle(method, params) : fault;
+        if (fault === 'lost') return void req.socket.destroy();
         if (method === 'saihm_remember' && a.status === 200 && lose) {
           lose = false;
           return void req.socket.destroy();
         }
-        if (method === 'saihm_recall' && params.listOnly !== true) await (typeof params.cellId === 'string' ? ep.holdOne : ep.holdMany)?.();
-        if (method === 'saihm_recall' && params.listOnly === true) await ep.holdList?.();
+        if (method === 'saihm_recall' && (params.listOnly !== true || many)) await (typeof params.cellId === 'string' ? ep.holdOne : ep.holdMany)?.();
+        if (step && !many) await ep.holdPointers?.();
+        if (method === 'saihm_recall' && params.listOnly === true && !step) await ep.holdList?.();
         if (method === 'saihm_status') await ep.holdStatus?.();
         if (method === 'saihm_remember') await ep.holdWrite?.();
       } catch {
@@ -162,10 +264,13 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
       res.writeHead(a.status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(t)) }).end(t);
     })();
   });
+  server.keepAliveTimeout = 0; // on a busy machine, a connection idle for Node's 5 seconds was closed just as it was used again
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   return Object.assign(ep, {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
     log,
+    asked,
+    counted: () => counted,
     writes,
     loseNextAnswer: () => void (lose = true),
     reads: () => reads,
@@ -183,7 +288,7 @@ export async function copyEndpoint(): Promise<CopyEndpoint> {
  * has a limit, so a request that never comes fails the test that waits for it; without one its open stand-in kept the
  * whole file from ending.
  */
-export function holdNext(ep: CopyEndpoint, kind: 'holdOne' | 'holdMany' | 'holdStatus' | 'holdWrite'): { arrived: Promise<void>; release: () => void } {
+export function holdNext(ep: CopyEndpoint, kind: 'holdOne' | 'holdMany' | 'holdList' | 'holdStatus' | 'holdWrite'): { arrived: Promise<void>; release: () => void } {
   let release = (): void => undefined;
   const arrived = new Promise<void>((ready, never) => {
     const limit = setTimeout(() => never(new Error(`${kind}: no such request came within 20 seconds`)), 20_000);

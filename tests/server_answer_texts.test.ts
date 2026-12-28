@@ -44,8 +44,8 @@ async function stub(mcp: Stub['mcp'] = () => ({ status: 200, body: {} })): Promi
       const url = req.url ?? '';
       const b = JSON.parse(raw || '{}') as { method?: string; tier?: string };
       const send = (status: number, body: unknown): void => void res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
-      if (url !== '/api/onboard/challenge') s.sent.push(url === '/mcp' ? String(b.method) : `${url} ${b.tier ?? ''}`.trim());
-      if (url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (url !== '/api/onboard/challenge?v=2') s.sent.push(url === '/mcp' ? String(b.method) : `${url} ${b.tier ?? ''}`.trim());
+      if (url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       if (url === '/api/onboard') return send(401, { error: 'verification_failed', reason: 'no_free_entitlement' });
       if (url === '/api/free-onboard/start') return send(200, { flowId: 'f', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device', expiresIn: 900, interval: 1 });
       if (url === '/api/free-onboard/claim') return send(200, { status: 'denied', error: 'already_granted', message: 'used' });
@@ -263,6 +263,11 @@ for (const [what, env, opening] of [
         assert.equal(r.isError, true, name);
         assert.ok(r.text.startsWith(opening), `${name}: ${r.text}`);
         assert.deepEqual(r.structured, { error: { code: 'no_identity', status: 0, message: r.text } }, name);
+        if (env.SAIHM_SELF_JOIN === '0') continue;
+        // The new customer's one step first (0.18.0), then the way of whoever has a memory already, then a company's, and
+        // what was checked last.
+        const at = ["New to SAIHM? Say 'Add SAIHM' to start a new, empty memory.", 'Already have a SAIHM identity? Do not join:', 'Joining a company Enterprise plan? Do not join:', 'Checked SAIHM_IDENTITY, '].map((x) => r.text.indexOf(x));
+        assert.ok(at[0]! > 0 && at[0]! < 130 && at.every((n, i) => i === 0 || n > at[i - 1]!), `${name}: ${at.join(', ')}`);
       }
     });
     assert.deepEqual(s.sent, [], 'no request');

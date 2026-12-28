@@ -25,9 +25,9 @@
  * failure here is silent.
  */
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname } from 'node:path';
-import { withFileLock } from './file-lock.js';
+import { replaceFile, withFileLock } from './file-lock.js';
 
 const POSIX_MODES = process.platform !== 'win32';
 /** Above this the file is not one this package wrote: refused unread. */
@@ -176,7 +176,7 @@ export class PlanFile {
         const tmp = `${this.path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
         writeFileSync(tmp, doc, { mode: 0o600, flag: 'wx' });
         try {
-          renameSync(tmp, this.path);
+          replaceFile(tmp, this.path);
         } catch (e) {
           try {
             unlinkSync(tmp);

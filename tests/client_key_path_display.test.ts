@@ -146,7 +146,7 @@ test('a key file under a key-shaped SAIHM_HOME is named by its folder at every r
     writeFileSync(join(home, KEY), 'not hex', { mode: 0o600 });
     r = message(() => withEnv({ SAIHM_HOME: home }, () => resolveIdentityFromEnv()));
     withheld(r.m, REGROUPED);
-    assert.equal(r.m, 'the self-join identity file under SAIHM_HOME must hold canonical lowercase hex.');
+    assert.equal(r.m, 'the self-join identity file under SAIHM_HOME must hold a SAIHM key: an even number of the characters 0-9 and a-f, 64 or more, and nothing else.');
 
     // SAIHM_MASTER_SECRET_FILE naming a file in such a folder: empty, then not a key.
     const named = join(home, 'k');
@@ -157,7 +157,7 @@ test('a key file under a key-shaped SAIHM_HOME is named by its folder at every r
     writeFileSync(named, 'zz', { mode: 0o600 });
     r = message(() => withEnv({ SAIHM_HOME: join(base, 'plain'), SAIHM_MASTER_SECRET_FILE: named }, () => resolveIdentityFromEnv()));
     withheld(r.m, REGROUPED);
-    assert.equal(r.m, 'the file SAIHM_MASTER_SECRET_FILE names must hold canonical lowercase hex.');
+    assert.equal(r.m, 'the file SAIHM_MASTER_SECRET_FILE names must hold a SAIHM key: an even number of the characters 0-9 and a-f, 64 or more, and nothing else.');
 
     // A setting that is itself shaped like a key, and names no readable file: refused without echoing it, and told
     // what to do either way, since a real path under such a folder lands here too.
@@ -173,7 +173,7 @@ test('a key file under a key-shaped SAIHM_HOME is named by its folder at every r
     rmSync(join(plain, KEY), { recursive: true });
     writeFileSync(join(plain, KEY), 'not hex', { mode: 0o600 });
     r = message(() => withEnv({ SAIHM_HOME: plain }, () => resolveIdentityFromEnv()));
-    assert.equal(r.m, `the self-join identity file ${join(plain, KEY)} must hold canonical lowercase hex.`);
+    assert.equal(r.m, `the self-join identity file ${join(plain, KEY)} must hold a SAIHM key: an even number of the characters 0-9 and a-f, 64 or more, and nothing else.`);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -367,7 +367,7 @@ test('a failed free-join names a key file in a key-shaped folder by its setting,
   const server = createServer((req, res) => {
     req.resume();
     req.on('end', () => {
-      if (req.url === '/api/onboard/challenge') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ nonce: '55'.repeat(32) }));
+      if (req.url === '/api/onboard/challenge?v=2') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ v: 2, nonce: '55'.repeat(32) }));
       res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'start_failed' }));
     });
   });

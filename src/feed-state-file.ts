@@ -11,10 +11,10 @@
  * `undefined`, and the feed takes the cold path it would have taken anyway.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join as pathJoin } from 'node:path';
 import { ErasureFeedError, FEED_STATE_FILENAME, resolveFeedRoot, tenantDirIsOurs } from './erasure-feed.js';
-import { withFileLock } from './file-lock.js';
+import { replaceFile, withFileLock } from './file-lock.js';
 import type { FeedStore, PersistedFeed, ShareStateEntry } from './share-events.js';
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -90,7 +90,7 @@ export function writeFeedState(path: string, state: PersistedFeed): void {
     const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
     writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
     try {
-      renameSync(tmp, path);
+      replaceFile(tmp, path);
     } catch (e) {
       try { unlinkSync(tmp); } catch { /* already gone */ }
       throw e;

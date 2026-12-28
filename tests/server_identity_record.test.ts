@@ -11,7 +11,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -281,5 +281,51 @@ test('a share made to the record grants that identity: the grantee opens it with
   } finally {
     await s.close();
     rmSync(s.home, { recursive: true, force: true });
+  }
+});
+
+test('identity-record FOLDER names the file after the agent ID, so the records of two colleagues never share a name', async () => {
+  const [one, two] = [await setup(), await setup()];
+  const box = mkdtempSync(join(tmpdir(), 'saihm-idrec-box-'));
+  try {
+    const nameOf = (secretHex: string): string => `saihm-identity-${toHex(deriveIdentity(fromHex(secretHex)).agentIdHash).slice(0, 16)}.json`;
+    for (const s of [one, two]) {
+      const r = await runCli(['identity-record', box], s.env, s.home);
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(r.stdout.includes(`\nSAIHM identity record written: ${join(box, nameOf(s.secretHex))}\n`), r.stdout);
+      assertRecordOf(JSON.parse(readFileSync(join(box, nameOf(s.secretHex)), 'utf8')) as RecordDoc, s.secretHex);
+    }
+    assert.deepEqual(readdirSync(box).sort(), [nameOf(one.secretHex), nameOf(two.secretHex)].sort(), 'both are there, and nothing else');
+    // The record that is there already is this agent's own: it stays, and the refusal names it.
+    const text = readFileSync(join(box, nameOf(one.secretHex)), 'utf8');
+    const again = await runCli(['identity-record', '.'], one.env, box);
+    assert.equal(again.code, 1);
+    assert.equal(again.stderr, `saihm: no identity record written - this agent's record is there already: ${nameOf(one.secretHex)}\n`);
+    assert.equal(readFileSync(join(box, nameOf(one.secretHex)), 'utf8'), text);
+    // --create, whose key is not there yet: the same name, and nothing left of the trial in the folder.
+    const home = join(box, 'new');
+    const made = await runCli(['identity-record', '--create', box], { HOME: home, SAIHM_HOME: home, SAIHM_ENDPOINT_URL: one.env.SAIHM_ENDPOINT_URL! }, box);
+    assert.equal(made.code, 0, made.stderr);
+    const third = nameOf(readFileSync(join(home, 'free-identity.key'), 'utf8').trim());
+    assert.deepEqual(readdirSync(box).sort(), ['new', nameOf(one.secretHex), nameOf(two.secretHex), third].sort());
+  } finally {
+    await one.close();
+    await two.close();
+    for (const d of [one.home, two.home, box]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('identity-record --create into a folder that cannot be written in is refused before any key is made', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const box = mkdtempSync(join(tmpdir(), 'saihm-idrec-shut-'));
+  const [home, shut] = [join(box, 'home'), join(box, 'shut')];
+  try {
+    mkdirSync(shut, { mode: 0o500 });
+    const r = await runCli(['identity-record', '--create', shut], { HOME: home, SAIHM_HOME: home, SAIHM_ENDPOINT_URL: 'http://127.0.0.1:9/mcp' }, box);
+    assert.equal(r.code, 1);
+    assert.equal(r.stderr, 'saihm: no key created - no file can be written in that folder: EACCES. Name a folder that you can write in, a new file, or - for stdout.\n');
+    assert.ok(!existsSync(home), 'no key and no mark');
+  } finally {
+    chmodSync(shut, 0o700);
+    rmSync(box, { recursive: true, force: true });
   }
 });

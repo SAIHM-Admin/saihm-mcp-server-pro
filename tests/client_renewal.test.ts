@@ -20,7 +20,7 @@ import { execFile } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,7 +62,7 @@ interface Service {
 async function service(init: Partial<Service> = {}): Promise<Service> {
   const s = { active: [], freeEntitled: true, slot: false, refusing: false, usedUp: false, sent: [], checkoutKeys: [], ...init } as unknown as Service;
   const server: Server = createServer((req, res) => {
-    const url = (req.url ?? '').split('?')[0]!;
+    const url = req.url ?? '';
     const send = (status: number, body: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
@@ -73,7 +73,7 @@ async function service(init: Partial<Service> = {}): Promise<Service> {
       const b = JSON.parse(raw || '{}') as Record<string, string>;
       const refuse = (reason: string, extra = {}): void => send(401, { error: 'verification_failed', reason, ...extra });
       const paid = s.active[0];
-      if (url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       if (url === '/api/onboard') {
         s.sent.push(`onboard ${b.tier}/${b.paymentMethod ?? '-'}`);
         const how = s.fail?.tier === b.tier ? s.fail.how : undefined;
@@ -179,7 +179,7 @@ for (const freeEntitled of [true, false]) {
       await at(s, env, async () => {
         assert.equal(await upgrader().requestUpgradeUrl('PRO'), 'https://checkout.stripe.test/PRO', what);
         assert.deepEqual(s.sent, [`onboard ${own}`, 'onboard FREE/-', 'checkout PRO'], what);
-        assert.deepEqual(s.checkoutKeys, [['mldsaPubKey', 'nonce', 'signature', 'tier', 'uiMode']], `${what}: the same checkout request as ever`);
+        assert.deepEqual(s.checkoutKeys, [['aud', 'key', 'mldsaPubKey', 'nonce', 'signature', 'tier', 'uiMode', 'v']], `${what}: the same checkout request as ever`);
       });
     }
   });
@@ -198,7 +198,7 @@ test('a plan carried by an identity token, renewed by another payment method: th
   await at(s, tokenOf('PRO', 'paystack'), async () => {
     const r = await run(['upgrade', 'PRO']);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, / {2}Your SAIHM_IDENTITY carries a plan too: set SAIHM_TIER=FREE beside it instead\.\n/);
+    assert.match(r.stdout, / {2}Your SAIHM_IDENTITY carries a plan too: set SAIHM_TIER to FREE beside it\.\n/);
     s.active = [{ tier: 'PRO', paymentMethod: 'stripe' }]; // paid with the card link
     s.sent.length = 0;
     const c = SaihmProClient.bootFromEnv();
@@ -243,7 +243,9 @@ test('an active plan is never bought twice: the plan in the settings, another pl
     await at(s, env, async () => {
       const e = await refusal(upgrader().requestUpgradeUrl('PRO'));
       assert.deepEqual([e.code, e.status], ['already_subscribed', 409], what);
-      assert.equal(e.message, `This key already has ${tier}, so no checkout was created. Bought with this key: change it at ${PORTAL}, or email ops@saihm.net. Company plan: ask its owner.`);
+      // The billing portal is Stripe's (0.18.0): a plan paid another way is changed by email.
+      const where = paymentMethod === 'stripe' ? `at ${PORTAL}, or email ops@saihm.net` : 'by email to ops@saihm.net';
+      assert.equal(e.message, `This key already has ${tier}, so no checkout was created. Bought with this key: change it ${where}. Company plan: ask its owner.`);
       assert.deepEqual(s.sent, [`onboard ${own}`], `${what}: no checkout`);
     });
   }
@@ -525,11 +527,16 @@ test("a slot the service still reports and refuses, then drops: it stays the own
   });
 });
 
-test("a slot an older client saved without saying so: the sign-in it kept, run out since, still says whose plan it was", async () => {
+for (const by of ['0.17.0 or older', 'this version']) test(`a slot saved without saying so: the sign-in ${by} kept, run out since, still says whose plan it was`, async () => {
   const s = await service({ slot: true, active: [{ tier: 'PRO', paymentMethod: 'stripe' }] });
   await at(s, {}, async (home) => {
     await SaihmProClient.bootFromEnv().status();
     savePlan(home, 'PRO'); // as 0.16.0 writes it
+    if (by !== 'this version') {
+      const kept = readdirSync(home).find((n) => n.startsWith('signin.'))!;
+      writeFileSync(join(home, kept.replace('signin.', 'session.')), JSON.stringify({ ...JSON.parse(readFileSync(join(home, kept), 'utf8')), version: 1 }), { mode: 0o600 });
+      rmSync(join(home, kept));
+    }
     s.active = [];
     const c = SaihmProClient.bootFromEnv();
     await later(61, () => c.status());
@@ -665,8 +672,8 @@ test('a plan that ended is said in every later session, in the status and at the
     assert.equal((await refusal(c.status())).message, USED_UP);
     assert.match(c.plan?.note ?? '', /^SAIHM found this key's PRO plan but could not switch to it just now\./);
   });
-  // A key that never had a plan hears that refusal as it always was.
-  await at(await service({ usedUp: true }), {}, async () => assert.equal((await refusal(SaihmProClient.bootFromEnv().status())).message, USED_UP));
+  // A key that never had a plan hears nothing of one that ended: how to go on, from 0.18.0 (see the end of this file).
+  await at(await service({ usedUp: true }), {}, async () => assert.equal((await refusal(SaihmProClient.bootFromEnv().status())).message, USED_UP + NEXT('this')));
 });
 
 test('the session after, on a key with no free plan: the same, by one FREE sign-in; with nothing kept here, the renewal beside the free join', async () => {
@@ -933,4 +940,97 @@ test('join with stablecoin settings: pay by card, then FREE finds the plan, as i
       assert.deepEqual([c.plan?.tier, c.plan?.source], ['PRO', 'server']);
     });
   }
+});
+
+test('the upgrade command takes the plan by its name, however it is written, in the command or in SAIHM_UPGRADE_TIER; another name is refused as typed', { timeout: 60_000 }, async () => {
+  for (const [args, env, tier] of [
+    [['pro'], {}, 'PRO'],
+    [['Pro Fast'], {}, 'PRO_FAST'],
+    [[], { SAIHM_UPGRADE_TIER: 'pro-fast' }, 'PRO_FAST'],
+    [[''], {}, 'PRO'],
+  ] as [string[], Record<string, string>, string][]) {
+    const s = await service();
+    await at(s, env, async () => {
+      const r = await run(['upgrade', ...args]);
+      assert.equal(r.code, 0, `${args[0]}: ${r.stderr}`);
+      assert.equal(s.sent.at(-1), `checkout ${tier}`, String(args[0]));
+    });
+  }
+  await at(await service(), {}, async () => {
+    const r = await run(['upgrade', 'gold']);
+    assert.deepEqual([r.code, r.stdout], [1, '']);
+    assert.match(r.stderr, /bad_upgrade_tier.*got 'gold'/);
+  });
+});
+
+// ---- 0.18.0: the end of the free allowance on a key that never had a plan ----
+
+const NEXT = (kind: string): string => ` The free allowance for ${kind} is used up. To go on with a paid plan on this key, run ${COMMAND('PRO')}. Just got one? Wait an hour.`;
+
+test('the end of the free allowance names the way to a paid plan on this key, by the kind of call that is used up, whole within the budget', async () => {
+  const s = await service({ usedUp: true });
+  await at(s, {}, async () => {
+    const c = SaihmProClient.bootFromEnv();
+    for (const [method, kind, call] of [
+      ['saihm_remember', 'saves', () => c.remember('x')],
+      ['saihm_recall', 'reads', () => c.recallOne('1')],
+      ['saihm_share', 'shares', () => (c as unknown as { call: (m: string, p: unknown) => Promise<unknown> }).call('saihm_share', {})],
+    ] as const) {
+      const e = await refusal(call());
+      assert.equal(e.message, `SAIHM endpoint ${method} failed: 429 Too Many Requests (quota_hard_cap)${NEXT(kind)}`);
+      assert.deepEqual([e.status, e.code], [429, 'quota_hard_cap']);
+      assert.ok(e.message.length <= MAX_ERROR_MESSAGE_CHARS && failText(e).endsWith(e.message), `rendered whole: ${e.message.length}`);
+    }
+    // Another refusal of a call says nothing of money.
+    s.usedUp = 'rate_limited';
+    assert.equal((await refusal(c.recallOne('1'))).message, 'SAIHM endpoint saihm_recall failed: 429 Too Many Requests (rate_limited)');
+  });
+});
+
+test('who may just have paid is told to restart, not to buy: a checkout link printed on this computer waits for its plan, and the next session finds it', async () => {
+  const s = await service({ usedUp: true });
+  await at(s, {}, async () => {
+    const c = SaihmProClient.bootFromEnv();
+    await refusal(c.recallOne('1'));
+    c.markUpgradePending();
+    const e = await refusal(c.recallOne('1'));
+    assert.equal(
+      e.message,
+      `SAIHM endpoint saihm_recall failed: 429 Too Many Requests (quota_hard_cap) The free allowance for reads is used up. Paid for a plan already? Restart this app. Otherwise run ${COMMAND('PRO')} for a checkout link.`,
+    );
+    const longest = e.message.replaceAll('saihm_recall', 'saihm_remember').replace('for reads', 'for saves');
+    assert.ok(longest.length <= MAX_ERROR_MESSAGE_CHARS, `${longest.length}`);
+    // What it says is so: the restarted app signs in afresh, and is on the plan.
+    s.active = [{ tier: 'PRO', paymentMethod: 'stripe' }];
+    s.usedUp = false;
+    const next = SaihmProClient.bootFromEnv();
+    await next.status();
+    assert.deepEqual([next.plan?.tier, next.plan?.source], ['PRO', 'server']);
+  });
+});
+
+test('no plan is offered where the key has, had or waits for one: a static sign-in, a paid plan, a plan the answer named and this program does not follow, a company key', async () => {
+  const bare = 'SAIHM endpoint saihm_recall failed: 429 Too Many Requests (quota_hard_cap)';
+  const said = async (opts: SaihmProClientOpts, init: Partial<Service> = {}, auth?: string): Promise<string> => {
+    const s = await service({ usedUp: true, ...init });
+    let message = '';
+    await at(s, {}, async () => {
+      message = (await refusal(new SaihmProClient(s.base + '/mcp', auth, Buffer.from(KEY, 'hex'), opts).recallOne('1'))).message;
+    });
+    return message;
+  };
+  const PRO = { tier: 'PRO', paymentMethod: 'stripe' };
+  assert.equal(await said({}, {}, 'Bearer mine'), bare, 'a static sign-in: its plan is not known here');
+  assert.equal(await said({ tier: 'FREE' }, {}, 'Bearer mine'), bare, 'nor by what the settings say beside it');
+  assert.equal(await said(PRO, { active: [PRO] }), bare, 'a paid plan at its monthly limit');
+  assert.equal(await said({ tier: 'FREE' }, { active: [PRO] }), bare, 'the free sign-in named a plan, which this program does not follow');
+  assert.equal(await said({ tier: 'FREE' }), bare + NEXT('reads'), 'control');
+  const s = await service({ usedUp: true });
+  await at(s, {}, async () => {
+    writeEnterpriseMark(ID);
+    assert.equal(
+      (await refusal(SaihmProClient.bootFromEnv().recallOne('1'))).message,
+      `${bare} The free allowance for reads is used up. This key is set up for a company Enterprise plan: ask its owner. In a slot already? Wait an hour.`,
+    );
+  });
 });

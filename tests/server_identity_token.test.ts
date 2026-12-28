@@ -6,17 +6,17 @@
 // Runner: npx tsx --test tests/server_identity_token.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join } from 'node:path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { generatePassphrase, sealIdentityToken } from '../src/identity-token.js';
+import { generatePassphrase, openIdentityToken, sealIdentityToken } from '../src/identity-token.js';
 import { tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { deriveIdentity, toHex, fromHex } from '@saihm/client-pro';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, '../src/server.ts');
@@ -64,19 +64,10 @@ function startMock(opts: { onboardReject?: Record<string, string>; onboardStatus
         }
       });
     };
-    const signed = (b: Record<string, string>): boolean => {
-      try {
-        return (
-          b.nonce === lastNonce &&
-          ml_dsa65.verify(fromHex(b.signature ?? ''), fromHex(b.nonce ?? ''), fromHex(b.pubkey ?? ''))
-        );
-      } catch {
-        return false;
-      }
-    };
-    if (req.method === 'GET' && url === '/api/onboard/challenge') {
+    const signed = (b: Record<string, string>): boolean => signedHere(b, req, url === '/api/onboard' ? 'sign-in' : 'free-start', lastNonce);
+    if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
       lastNonce = randomBytes(32).toString('hex');
-      return send(200, { nonce: lastNonce });
+      return send(200, { v: 2, nonce: lastNonce });
     }
     if (req.method === 'POST' && url === '/api/free-onboard/start')
       return read(() => {
@@ -365,8 +356,7 @@ test('0.14.3: newIdentity: true on the first call is answered with the question 
       try {
         const asked = await d.call('saihm_join', { newIdentity: true });
         assert.equal(asked.isError, false);
-        assert.match(asked.text, /^Not joining yet\. A join creates a NEW, EMPTY memory, so first ask the operator:/);
-        assert.match(asked.text, /If they have none and this home is kept and theirs alone: call saihm_join again with newIdentity: true\.\nIf this agent joins a company Enterprise plan: do not join\. Run\n  npx -y @saihm\/mcp-server-pro identity-record --create\nand give the full agent ID it prints to the plan owner, who adds it to a slot\.$/);
+        assertJoinQuestion(asked.text, process.platform);
         assert.ok(!existsSync(join(home, KEY)), 'the first call mints nothing');
         assert.equal(m.joinStarts(), 0, 'and starts no approval');
         // Without newIdentity, still nothing.
@@ -1121,24 +1111,23 @@ test('an unexpanded token reference is not "the identity in SAIHM_IDENTITY"; a k
   }
 });
 
-test('FREE written in another case is not a paid plan, and a paid plan without its payment method is told what is missing', async () => {
+test('FREE is taken however it is written, by the tools, the join and the verb; a paid plan without its payment method is told what is missing', async () => {
   const home = tempHome('pc');
   try {
     const hex = identity().secretHex;
     for (const tier of ['free', 'Free', ' ', ' FREE ']) {
       const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: tier });
       try {
-        const r = await d.call('saihm_join', {});
-        assert.match(r.text, /not to a plan name: for the free plan set it to FREE exactly, or leave it unset/, r.text);
-        assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
-        assert.doesNotMatch(r.text, /paid plan|nothing to join/);
+        // The memory tools asked for SAIHM_PAYMENT_METHOD (0.17.0); now they get as far as the closed endpoint.
+        const r = await d.call('saihm_recall', {});
+        assert.match(r.text, /SAIHM onboard transport error: the SAIHM endpoint could not be reached\./, `${JSON.stringify(tier)}: ${r.text}`);
+        assert.doesNotMatch(r.text, /SAIHM_PAYMENT_METHOD|SAIHM_TIER/);
       } finally {
         d.proc.kill();
       }
       const f = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: tier });
-      assert.equal(f.code, 1, 'not a success');
-      assert.match(f.stderr, /set it to FREE exactly/);
-      assert.doesNotMatch(f.stdout + f.stderr, /paid plan|nothing to join/);
+      assert.match(f.stdout, /SAIHM: starting your free join/, `${JSON.stringify(tier)}: ${f.stderr}`);
+      assert.doesNotMatch(f.stdout + f.stderr, /SAIHM_TIER|nothing to join/);
     }
     const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'PRO' });
     try {
@@ -1211,6 +1200,60 @@ test('a SAIHM_HOME with the shape of a key is never joined into, not even where 
   }
 });
 
+/**
+ * What a join asks first. On macOS and Windows one question for the person, the rest for the agent; everywhere else, where hosted sessions
+ * and CI runners live, both: of the home, the go-ahead needs two things (0.14.3 review 4), kept, and theirs alone.
+ */
+function assertJoinQuestion(text: string, platform: string): void {
+  const plan = /\nIf this agent joins a company Enterprise plan: do not join\. Run\n {2}npx -y @saihm\/mcp-server-pro identity-record --create\nand give the full agent ID it prints to the plan owner, who adds it to a slot\.$/;
+  assert.match(text, plan, text);
+  if (platform === 'darwin' || platform === 'win32') {
+    assert.match(text, /^Not joining yet\. A join creates a NEW, EMPTY memory, so first ask the operator this one short question:\n {2}"Do you already have a SAIHM identity, on another machine or from an earlier session\? If not, I start a new, empty memory for you\."\n\nThe rest is for you, the agent: tell them only the part that applies\.\nIf they have none, and this home directory is kept between sessions and used only by them, as on their own computer: call saihm_join again with newIdentity: true\.\nOnly if you cannot tell that about the home directory, ask it, too\.\nIf it is not kept, or not theirs alone - a hosted or cloud session that starts fresh, or a CI runner whose home later jobs can reach - do not\njoin here: join on their own computer, /, text);
+    assert.equal(text.match(/\?/g)?.length, 1, 'one question');
+  } else {
+    assert.match(text, /^Not joining yet\. A join creates a NEW, EMPTY memory, so first ask the operator:\n {2}"Do you already have a SAIHM identity - on another machine, or from an earlier session\?"\n\nAnd: "Is this environment's home directory kept between sessions, and used only by you\?" If not - a\nhosted or cloud session that starts fresh, or a CI runner whose home later jobs can reach - do not\njoin here: join on your own computer, /, text);
+    assert.match(text, /\nIf they have none and this home is kept and theirs alone: call saihm_join again with newIdentity: true\.\nIf this agent joins/, text);
+  }
+}
+
+test('the program, not the agent, chooses what a join asks first: one question on macOS, both on Linux and on a system it does not know', { skip: process.platform === 'win32' }, async () => {
+  for (const platform of ['darwin', 'win32', 'linux', 'freebsd']) {
+    const home = tempHome('pf');
+    try {
+      await withMock({}, async (m) => {
+        const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: m.base() + '/mcp', NODE_OPTIONS: `--import=data:text/javascript,if(/server.ts$/.test(process.argv[1]))Object.defineProperty(process,'platform',{value:'${platform}'})` });
+        try {
+          assertJoinQuestion((await d.call('saihm_join', { newIdentity: true })).text, platform);
+          assert.ok(!existsSync(join(home, 'free-identity.key')), 'no key');
+        } finally {
+          d.proc.kill();
+        }
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('on Windows, identity-record --create and export-identity say that every user can read a key outside the home folder', { skip: process.platform === 'win32' }, () => {
+  const base = mkdtempSync(join(tmpdir(), 'saihm-readby-'));
+  try {
+    mkdirSync(join(base, 'home'));
+    for (const [platform, dir, every] of [['win32', 'outside-w', true], ['win32', 'home/inside', false], ['linux', 'outside-l', false]] as const)
+      for (const verb of [['identity-record', '--create'], ['export-identity']]) {
+        const r = spawnSync(resolve(HERE, '../node_modules/.bin/tsx'), [resolve(HERE, '../src/server.ts'), ...verb], {
+          encoding: 'utf8',
+          env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: join(base, 'home'), SAIHM_HOME: join(base, dir), SAIHM_EPHEMERAL_HOME: '0', SAIHM_ENDPOINT_URL: 'http://127.0.0.1:9/mcp',
+            NODE_OPTIONS: `--import=data:text/javascript,if(/server.ts$/.test(process.argv[1]))Object.defineProperty(process,'platform',{value:'${platform}'})` },
+        });
+        const said = r.stdout + r.stderr;
+        assert.deepEqual([said.includes('which every user of this computer can read: keep SAIHM_HOME inside your own user folder'), said.includes('readable only by you')], [every, !every], `${platform} ${dir} ${verb[0]}: ${said}`);
+      }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('saihm_join with newIdentity false asks the question and creates nothing', async () => {
   const home = tempHome('nf');
   try {
@@ -1218,12 +1261,7 @@ test('saihm_join with newIdentity false asks the question and creates nothing', 
       const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: m.base() + '/mcp' });
       try {
         const r = await d.call('saihm_join', { newIdentity: false });
-        // Both things the go-ahead needs, in the one question (0.14.3 review 4): kept, and theirs alone.
-        assert.match(
-          r.text,
-          /"Is this environment's home directory kept between sessions, and used only by you\?"/,
-          r.text,
-        );
+        assertJoinQuestion(r.text, process.platform);
         assert.ok(!existsSync(join(home, 'free-identity.key')), 'no key');
         assert.equal(m.joinStarts(), 0, 'no device flow');
       } finally {
@@ -1235,28 +1273,27 @@ test('saihm_join with newIdentity false asks the question and creates nothing', 
   }
 });
 
-test('a plan name written in another case or with spaces is a slip, and an unknown name is not said to work', async () => {
+test('a plan is taken by its name, whatever the case, the spaces or the hyphens, and an unknown name is not said to work', async () => {
   const home = tempHome('sl');
   try {
     const hex = identity().secretHex;
-    for (const tier of ['pro', 'Pro', ' PRO']) {
+    for (const [tier, plan] of [['pro', 'PRO'], [' PRO', 'PRO'], ['Pro Fast', 'PRO_FAST'], ['enterprise-fast', 'ENTERPRISE_FAST']] as const) {
       const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: tier, SAIHM_PAYMENT_METHOD: 'stripe' });
       try {
         const r = await d.call('saihm_join', {});
-        assert.match(r.text, /not exactly to a plan name: set it to PRO, as plan names are written\. There is nothing to join\./, r.text);
-        assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
-        assert.doesNotMatch(r.text, /the memory tools use it/);
+        assert.equal(r.text, `This environment has a SAIHM identity, configured for the ${plan} plan. There is nothing to join: the memory tools use it, and say what to do if it has ended.`);
+        assert.equal(r.isError, false);
       } finally {
         d.proc.kill();
       }
-      const f = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: tier, SAIHM_PAYMENT_METHOD: 'stripe' });
-      assert.equal(f.code, 1, 'a slip is not a success');
-      assert.match(f.stderr, /set it to PRO/);
     }
+    const f = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'pro', SAIHM_PAYMENT_METHOD: 'stripe' });
+    assert.equal(f.code, 0, f.stderr);
+    assert.match(f.stdout, /configured for the PRO plan\./);
     const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'PR0', SAIHM_PAYMENT_METHOD: 'stripe' });
     try {
       const r = await d.call('saihm_join', {});
-      assert.match(r.text, /SAIHM_TIER is not a plan name this version knows\. For the free plan set it to FREE, or leave it unset, then join again; if it names a plan you were given, there is nothing to join\./, r.text);
+      assert.match(r.text, /SAIHM_TIER is not a plan name this version knows\. For the free plan set it to FREE, then join again; if it names a plan you were given, there is nothing to join\./, r.text);
       assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
       assert.doesNotMatch(r.text, /use it as it is|PR0/);
     } finally {
@@ -1268,24 +1305,32 @@ test('a plan name written in another case or with spaces is a slip, and an unkno
       assert.match(f.stderr, /not a plan name this version knows/);
       assert.doesNotMatch(f.stdout + f.stderr, new RegExp(`\\b${tier}\\b`), 'the value is not repeated');
     }
+    // The memory tools name the plan setting too, where they asked for a payment method that would not have helped.
+    const m = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'PR0' });
+    try {
+      const r = await m.call('saihm_recall', {});
+      assert.equal(r.text, 'SAIHM_TIER is not a plan name this version knows. Set it to FREE, and SAIHM finds a plan paid by card.');
+    } finally {
+      m.proc.kill();
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('export-identity refuses a tier slip before sealing it, naming the plan meant and not the value', async () => {
+test('export-identity seals the plan by its name, however SAIHM_TIER is written; blank is the default', async () => {
   const home = tempHome('es');
   try {
     const hex = identity().secretHex;
-    for (const [tier, said] of [['free', /the tier is not exactly a plan name: set SAIHM_TIER to FREE, then export again/], ['Pro', /set SAIHM_TIER to PRO/], [' ', /the tier is blank/], ['enterprise-fast', /set SAIHM_TIER to ENTERPRISE_FAST/]] as const) {
+    for (const [tier, plan] of [['free', 'FREE'], ['Pro', 'PRO'], [' ', 'FREE'], ['enterprise-fast', 'ENTERPRISE_FAST'], ['PRO', 'PRO']] as const) {
       const ex = await runCli(['export-identity'], { SAIHM_HOME: home, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: tier, SAIHM_PAYMENT_METHOD: 'stripe' });
-      assert.equal(ex.code, 1, JSON.stringify(tier));
-      assert.match(ex.stderr, said);
-      assert.ok(!existsSync(join(home, 'exports')), 'nothing is sealed or written');
+      assert.equal(ex.code, 0, `${JSON.stringify(tier)}: ${ex.stderr}`);
+      const [name] = readdirSync(join(home, 'exports'));
+      const [token, passphrase] = readFileSync(join(home, 'exports', name!), 'utf8').split('\n').map((l) => l.slice(l.indexOf('=') + 1));
+      assert.equal(openIdentityToken(token!, passphrase!).tier, plan, JSON.stringify(tier));
+      assert.match(ex.stdout, new RegExp(`, tier ${plan}\\.`));
+      rmSync(join(home, 'exports'), { recursive: true });
     }
-    // Positive control: the exact plan name exports.
-    const ok = await runCli(['export-identity'], { SAIHM_HOME: home, SAIHM_MASTER_SECRET_HEX: hex, SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' });
-    assert.equal(ok.code, 0, ok.stderr);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1309,7 +1354,7 @@ test('a folder that only looks like a passphrase is not refused: export works un
     const d = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_MASTER_SECRET_HEX: identity().secretHex, SAIHM_TIER: 'ENTERPRISE-FAST', SAIHM_PAYMENT_METHOD: 'stripe' });
     try {
       const r = await d.call('saihm_join', {});
-      assert.match(r.text, /set it to ENTERPRISE_FAST, as plan names are written/, r.text);
+      assert.match(r.text, /configured for the ENTERPRISE_FAST plan\./, r.text);
       assert.equal(r.isError, false, 'the tier answer is a normal result, not a tool error');
     } finally {
       d.proc.kill();
@@ -1458,41 +1503,19 @@ test('a paid SAIHM_TIER with no identity here is not joined free: nothing is min
     } finally {
       d.proc.kill();
     }
-    // FREE written in another case is named as such, on both.
-    const slip = 'SAIHM_TIER is set, but not to FREE exactly: set it to FREE, or leave it unset, then join again.';
-    const g = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: 'free' });
-    assert.equal(g.code, 1);
-    assert.equal(g.stderr, `saihm: not joined - ${slip}\n`);
-    const d2 = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: 'free' });
-    try {
-      const r = await d2.call('saihm_join', { newIdentity: true });
-      assert.equal(r.text, slip);
-      assert.equal(r.isError, false);
-    } finally {
-      d2.proc.kill();
-    }
-    assert.ok(!existsSync(join(home, KEY)), 'no key is minted');
-    // Padded FREE, or spaces only, is not FREE exactly either: the gate trimmed it, minted, and the client then
-    // failed it as a paid tier with no payment method (security R7 B2).
-    for (const padded of [' FREE ', 'FREE ', '  ']) {
-      const gp = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: padded });
-      assert.equal(gp.code, 1);
-      assert.equal(gp.stderr, `saihm: not joined - ${slip}\n`);
-      const dp = await startServer({ SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: padded });
+    // FREE is joined however it is written, and blank is the default (0.18.0): the key is minted, and only the closed
+    // endpoint fails it, never the plan's name: the gate once took a padded FREE that the client then refused (R7 B2).
+    for (const tier of ['FREE', 'free', ' FREE ', '  ']) {
+      const own = tempHome('mt-free');
       try {
-        const r = await dp.call('saihm_join', { newIdentity: true });
-        assert.equal(r.text, slip);
-        assert.equal(r.isError, false);
+        const h = await runCli(['free-join'], { SAIHM_HOME: own, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: tier });
+        assert.equal(h.code, 1);
+        assert.doesNotMatch(h.stderr, /not joined|SAIHM_TIER|SAIHM_PAYMENT_METHOD/, JSON.stringify(tier));
+        assert.ok(existsSync(join(own, KEY)), `${JSON.stringify(tier)} mints, then fails on the closed endpoint`);
       } finally {
-        dp.proc.kill();
+        rmSync(own, { recursive: true, force: true });
       }
-      assert.ok(!existsSync(join(home, KEY)), `a padded FREE (${JSON.stringify(padded)}) mints nothing`);
     }
-    // Positive control: FREE exactly is joined - the key is minted, and only the closed endpoint fails it.
-    const h = await runCli(['free-join'], { SAIHM_HOME: home, SAIHM_ENDPOINT_URL: CLOSED, SAIHM_TIER: 'FREE' });
-    assert.equal(h.code, 1);
-    assert.doesNotMatch(h.stderr, /not joined/);
-    assert.ok(existsSync(join(home, KEY)), 'FREE mints, then fails on the closed endpoint');
     // EMPTY is the default, as the client reads it: the README's hosted .mcp.json passes "${SAIHM_TIER:-}", empty
     // wherever SAIHM_TIER is not set, so the gate that refuses a padded FREE must still let it join free.
     const empty = tempHome('mt-empty');

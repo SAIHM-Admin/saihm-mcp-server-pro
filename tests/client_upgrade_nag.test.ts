@@ -46,6 +46,7 @@ import { fromHex } from '@saihm/client-pro';
 import { SaihmProClient, SaihmEndpointError, type QuotaNag } from '../src/client.js';
 import { PlanFile, PAID_PLAN_TIERS } from '../src/plan-file.js';
 import { failText, MAX_ERROR_MESSAGE_CHARS } from '../src/render_fence.js';
+import { signedHere } from './sign_in_stand_in.js';
 
 // The erasure feed's root derives from the IDENTITY's directory - `SAIHM_ERASURE_FEED_DIR`, then
 // `SAIHM_HOME`, then `~/.saihm` - so a `forget()` in an unpinned test appends a REAL erasure line to
@@ -157,7 +158,7 @@ async function withMock(
 
   const server: Server = createServer((req, res) => {
     requests += 1;
-    const url = (req.url ?? '').split('?')[0];
+    const url = req.url ?? '';
     const send = (status: number, body: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
@@ -177,25 +178,17 @@ async function withMock(
     const verifySig = (b: Record<string, unknown>, pubField: string): boolean => {
       const nonce = String(b.nonce ?? '');
       if (!issuedNonces.has(nonce)) return false;
-      try {
-        return ml_dsa65.verify(
-          fromHex(String(b.signature ?? '')),
-          fromHex(nonce),
-          fromHex(String(b[pubField] ?? '')),
-        );
-      } catch {
-        return false;
-      }
+      return typeof b[pubField] === 'string' && signedHere(b, req, pubField === 'mldsaPubKey' ? 'checkout' : 'sign-in');
     };
 
-    if (req.method === 'GET' && url === '/api/onboard/challenge') {
+    if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
       challenges += 1;
-      if (opts.challengeMode === 'no_nonce') return send(200, {});
-      if (opts.challengeMode === 'bad_hex') return send(200, { nonce: 'zzzz' });
-      if (opts.challengeMode) return send(200, opts.challengeMode);
+      if (opts.challengeMode === 'no_nonce') return send(200, { v: 2 });
+      if (opts.challengeMode === 'bad_hex') return send(200, { v: 2, nonce: 'zzzz' });
+      if (opts.challengeMode) return send(200, { v: 2, ...opts.challengeMode });
       const nonce = randomBytes(32).toString('hex');
       issuedNonces.add(nonce);
-      return send(200, { nonce });
+      return send(200, { v: 2, nonce });
     }
 
     if (req.method === 'POST' && url === '/api/stripe/checkout') {
@@ -327,7 +320,7 @@ describe('UN1: FREE->PRO upgrade returns a checkout URL bound to THIS same key',
       // Exact request shape — no extra fields leak, target tier + THIS sovereign key are carried.
       assert.deepEqual(
         Object.keys(body).sort(),
-        ['mldsaPubKey', 'nonce', 'signature', 'tier', 'uiMode'],
+        ['aud', 'key', 'mldsaPubKey', 'nonce', 'signature', 'tier', 'uiMode', 'v'],
       );
       assert.equal(body.tier, 'PRO', 'the TARGET tier (not FREE) drives checkout');
       assert.equal(body.uiMode, 'hosted');
@@ -580,7 +573,7 @@ describe('UN6: the checkoutUrlForTier extraction did NOT change requestCheckoutU
       const body = m.checkoutBodies()[0];
       assert.deepEqual(
         Object.keys(body).sort(),
-        ['mldsaPubKey', 'nonce', 'signature', 'tier', 'uiMode'],
+        ['aud', 'key', 'mldsaPubKey', 'nonce', 'signature', 'tier', 'uiMode', 'v'],
       );
       assert.equal(body.tier, 'PRO');
       assert.equal(body.uiMode, 'hosted');
@@ -1288,10 +1281,10 @@ describe('UN20: the `upgrade`/`free-join` CLI subcommands execute end-to-end (sp
       for (const step of ['"SAIHM_TIER":', '"SAIHM_PAYMENT_METHOD"', 'env = {', 'SAIHM_TIER = ', 'A paid plan needs both'])
         assert.ok(!stdout.includes(step), `no settings step: ${step}\n${stdout}`);
       assert.match(stdout, /After you pay, there is nothing to change: every AI client that uses this key switches to\n  PRO on its own within the hour, once it runs SAIHM 0\.15\.0 or later\. To switch one on\n  this computer now, restart it, then say "Show my SAIHM status"\./);
-      assert.match(stdout, /A client whose settings name a paid SAIHM_TIER keeps those settings: remove SAIHM_TIER\n  and SAIHM_PAYMENT_METHOD there to let SAIHM pick the plan\./);
+      assert.match(stdout, /A client whose settings name a paid SAIHM_TIER keeps that plan: set SAIHM_TIER to FREE there,\n  and SAIHM finds the plan\./);
       const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
       const tomlLine = readme.split('\n').find((l) => l.startsWith('env = { SAIHM_ENDPOINT_URL'))!;
-      assert.equal(tomlLine, 'env = { SAIHM_ENDPOINT_URL = "https://saihm.net/mcp" }', "the README's env line holds only the endpoint");
+      assert.equal(tomlLine, 'env = { SAIHM_ENDPOINT_URL = "https://saihm.net/mcp", SAIHM_ERASE_CONFIRM = "1", SAIHM_AUTO_SAVE = "1" }', "the README's env line holds no plan");
       // The printed identity is the one derived from the SAME master secret the child booted from.
       const ref = new SaihmProClient(m.base + '/mcp', undefined, masterOf(70), { tier: 'FREE' });
       assert.ok(stdout.includes(ref.agentIdHash), 'CLI prints the derived agentIdHash');

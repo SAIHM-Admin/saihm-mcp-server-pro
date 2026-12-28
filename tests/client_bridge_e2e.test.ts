@@ -102,6 +102,7 @@ async function withBridge(run: (base: string) => Promise<void>): Promise<void> {
   const server = createServer(handler);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  process.env.SAIHM_PUBLIC_ORIGINS = base; // the address the client calls and signs for (0.18.0)
   try {
     await run(base);
   } finally {

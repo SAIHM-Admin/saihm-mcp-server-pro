@@ -156,6 +156,45 @@ describe("RM3: declared environment variables are real", () => {
     }
   });
 
+  // 0.18.0: a new set-up has SAIHM ask before it erases, and an update changes nothing for one that is there. The registry's
+  // default is proposed when a client sets SAIHM up; an extension's own file is read at each start, updated or not.
+  it("the question before an erase is on for a new set-up, and in no file that an update brings to an earlier one", () => {
+    const ask = manifest.packages.flatMap((p: any) => p.environmentVariables ?? []).find((v: any) => v.name === "SAIHM_ERASE_CONFIRM");
+    assert.deepEqual([ask?.default, ask?.choices, ask?.isRequired], ["1", ["1", "0"], false]);
+    for (const file of ["../gemini-extension.json", "../smithery.yaml", "../scripts/build-mcpb.mjs"])
+      assert.ok(!readFileSync(new URL(file, import.meta.url), "utf8").includes("SAIHM_ERASE_CONFIRM"), file);
+    // So the list of capabilities names the set-ups that have it, and promises it for no other.
+    const rows = readFileSync(new URL("../CAPABILITIES.md", import.meta.url), "utf8").split("\n");
+    assert.match(rows.find((l) => l.startsWith("| setting | `SAIHM_ERASE_CONFIRM` |"))!, /, as a set-up made by `add-client` or with the README's blocks has it\. /);
+    assert.deepEqual(rows.filter((l) => /every new set-up/.test(l)), []);
+  });
+
+  // The same for saving as the user goes (0.18.0): an update never has somebody's agent start to save.
+  it("saving as the user goes is on for a new set-up, in no file that an update brings, and in no block that others decide by", () => {
+    const save = manifest.packages.flatMap((p: any) => p.environmentVariables ?? []).find((v: any) => v.name === "SAIHM_AUTO_SAVE");
+    assert.deepEqual([save?.default, save?.choices, save?.isRequired], ["1", ["1", "ask", "0"], false]);
+    const read = (file: string): string => readFileSync(new URL(file, import.meta.url), "utf8");
+    for (const file of ["../gemini-extension.json", "../smithery.yaml", "../scripts/build-mcpb.mjs", "../Dockerfile"]) assert.ok(!read(file).includes("SAIHM_AUTO_SAVE"), file);
+    // What each block that sets SAIHM up says of it, in the order they stand.
+    const said = (file: string): (string | undefined)[] =>
+      [...read(file).matchAll(/^ *```\w+\n([\s\S]*?)^ *```$/gm)]
+        .map((m) => m[1]!)
+        .filter((block) => /SAIHM_ENDPOINT_URL"? ?[:=]/.test(block))
+        .map((block) => /SAIHM_AUTO_SAVE"? ?[:=] ?"?([^"\s]+)/.exec(block)?.[1]);
+    // The last two are for hosts: a file that a repository shares leaves it to each person's own environment, and Copilot's
+    // cloud agent, which takes its tasks from others, too, has none.
+    assert.deepEqual(said("../README.md"), [...Array(10).fill("1"), "${SAIHM_AUTO_SAVE:-}", undefined]);
+    assert.deepEqual(said("../llms-install.md"), ["1"]);
+    assert.match(read("../llms-install.md"), /`claude mcp add [^`]* --env SAIHM_AUTO_SAVE=1 [^`]*`/);
+    // A block can go into a project's own file, which others open with a key of their own: each place that offers one says to leave it out.
+    const plain = (file: string): string => read(file).replace(/\s+/g, " ");
+    assert.match(plain("../README.md"), /Where a block can go into a project's own settings file, leave `SAIHM_AUTO_SAVE` out of that file/);
+    assert.match(plain("../REFERENCE.md"), /`--scope project` writes it to the repository's `\.mcp\.json` instead, shared with everyone who uses the repository: leave `--env SAIHM_AUTO_SAVE=1` out there/);
+    assert.match(plain("../llms-install.md"), /In a project's settings file that others use, too, leave the setting out\./);
+    // Nobody is promised saving where the app keeps a server's instructions from its agent.
+    for (const file of ["../README.md", "../REFERENCE.md", "../llms-install.md"]) assert.match(plain(file), /Cline and the OpenAI Agents SDK do not/, file);
+  });
+
   it("SAIHM_TIER says a plan paid by card or an Enterprise slot needs no setting, and self-join off needs it for every plan (0.15.0; slot 0.16.0)", () => {
     const tier = manifest.packages.flatMap((p: any) => p.environmentVariables ?? []).find((v: any) => v.name === "SAIHM_TIER");
     assert.equal(

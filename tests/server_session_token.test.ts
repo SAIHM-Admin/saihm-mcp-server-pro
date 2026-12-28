@@ -15,10 +15,10 @@ import { dirname, join, resolve } from 'node:path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { deriveIdentity, fromHex, toHex } from '@saihm/client-pro';
 import { SessionTokenFile } from '../src/session-token-file.js';
 import { PlanFile } from '../src/plan-file.js';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, '../src/server.ts');
@@ -51,7 +51,6 @@ interface Mock {
 
 /** A bridge that verifies each sign-in, issues a distinct token each time, and answers saihm_status. */
 function startMock(): Mock {
-  let lastNonce = '';
   let signIns = 0;
   const issued: string[] = [];
   const used: string[] = [];
@@ -67,9 +66,8 @@ function startMock(): Mock {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      if (req.method === 'GET' && url === '/api/onboard/challenge') {
-        lastNonce = randomBytes(32).toString('hex');
-        return send(200, { nonce: lastNonce });
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
+        return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       }
       let j: Record<string, any> = {};
       try {
@@ -78,12 +76,7 @@ function startMock(): Mock {
         /* not JSON */
       }
       if (req.method === 'POST' && url === '/api/onboard') {
-        let ok = false;
-        try {
-          ok = ml_dsa65.verify(fromHex(j.signature ?? ''), fromHex(j.nonce ?? ''), fromHex(j.pubkey ?? ''));
-        } catch {
-          ok = false;
-        }
+        const ok = signedHere(j, req, 'sign-in');
         if (!ok) return send(401, { error: 'bad_signature' });
         signIns++;
         const token = `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: j.pubkey, tier: j.tier, exp: Math.floor(Date.now() / 1000) + ttlS.value, jti: randomBytes(8).toString('hex') })}.${randomBytes(24).toString('base64url')}`;
@@ -199,7 +192,7 @@ function device(): Device {
     dir,
     home,
     agentIdHash,
-    keptPath: join(home, `session.${agentIdHash.slice(0, 16)}.json`),
+    keptPath: join(home, `signin.${agentIdHash.slice(0, 16)}.json`),
     env: (mock, extra = {}) => ({ HOME: home, SAIHM_HOME: home, SAIHM_ENDPOINT_URL: mock.url(), ...extra }),
     shown: [],
   };
@@ -276,8 +269,8 @@ test('SAIHM_SESSION_CACHE=0 keeps the sign-in in memory only: nothing is written
     assert.equal(m.signIns(), 3);
     assert.equal(keptToken(d.keptPath), m.issued[2]);
     const key = readFileSync(join(d.home, 'free-identity.key'));
-    const otherKept = join(d.home, `session.${'cd'.repeat(8)}.json`);
-    const otherDoc = JSON.stringify({ kind: 'saihm-session-token', version: 1, endpoint: m.url(), agentIdHash: 'cd'.repeat(32), tier: 'FREE', paymentMethod: null, token: 'a.b.c' });
+    const otherKept = join(d.home, `signin.${'cd'.repeat(8)}.json`);
+    const otherDoc = JSON.stringify({ kind: 'saihm-session-token', version: 2, endpoint: m.url(), agentIdHash: 'cd'.repeat(32), tier: 'FREE', paymentMethod: null, token: 'a.b.c' });
     writeFileSync(otherKept, otherDoc, { mode: 0o600 });
     const before = readdirSync(d.home).sort();
     await oneSession(d, d.env(m, { SAIHM_SESSION_CACHE: '0' }));
@@ -315,7 +308,7 @@ test('an expired or nearly expired kept sign-in is not used, and the new sign-in
     assert.deepEqual(m.used, [m.issued[0], m.issued[1]]);
     // One that has expired, written as this package writes it.
     const expired = `${b64url({ alg: 'EdDSA' })}.${b64url({ exp: Math.floor(Date.now() / 1000) - 10 })}.x`;
-    new SessionTokenFile(d.keptPath, () => ({ endpoint: m.url(), agentIdHash: d.agentIdHash, tier: 'FREE', paymentMethod: undefined })).keep(expired);
+    new SessionTokenFile(d.keptPath, () => ({ signIn: 2, endpoint: m.url(), agentIdHash: d.agentIdHash, tier: 'FREE', paymentMethod: undefined })).keep(expired);
     assert.equal(keptToken(d.keptPath), expired);
     await oneSession(d, d.env(m));
     assert.equal(m.signIns(), 3);
@@ -364,7 +357,7 @@ test('a sign-in kept for another plan, another endpoint or another identity is n
     for (const t of [freeToken, proToken, ...m.issued]) assert.ok(!other.used.includes(t), 'no token of the first endpoint reaches the other');
     assert.deepEqual(other.used, [other.issued[0]]);
     // Another identity: a kept sign-in naming another agent ID, at this identity's file, is not used.
-    new SessionTokenFile(d.keptPath, () => ({ endpoint: m.url(), agentIdHash: 'cd'.repeat(32), tier: 'FREE', paymentMethod: undefined })).keep(m.issued[0]!);
+    new SessionTokenFile(d.keptPath, () => ({ signIn: 2, endpoint: m.url(), agentIdHash: 'cd'.repeat(32), tier: 'FREE', paymentMethod: undefined })).keep(m.issued[0]!);
     const before = m.signIns();
     await oneSession(d, d.env(m));
     assert.equal(m.signIns(), before + 1, 'a file naming another agent ID is not used');
@@ -422,7 +415,7 @@ test('a session whose token is refused signs in afresh, even when another sessio
       const newer = m.issued.length;
       await oneSession(d, d.env(m, { SAIHM_SESSION_CACHE: '0' }));
       const other = m.issued[newer]!;
-      new SessionTokenFile(d.keptPath, () => ({ endpoint: m.url(), agentIdHash: d.agentIdHash, tier: 'FREE', paymentMethod: undefined })).keep(other);
+      new SessionTokenFile(d.keptPath, () => ({ signIn: 2, endpoint: m.url(), agentIdHash: d.agentIdHash, tier: 'FREE', paymentMethod: undefined })).keep(other);
       m.refuse.add(first);
       const r2 = await s.status();
       d.shown.push(r2.text, r2.raw);
@@ -460,10 +453,10 @@ test('an inline secret or a key file outside SAIHM_HOME signs in each session, a
     await oneSession(d, elsewhere);
     await oneSession(d, elsewhere);
     assert.equal(m.signIns(), 4);
-    assert.deepEqual(readdirSync(d.home).filter((n) => n.startsWith('session.')), [], 'nothing kept for either');
+    assert.deepEqual(readdirSync(d.home).filter((n) => /^(signin|session)\./.test(n)), [], 'nothing kept for either');
     // Positive control: the default key file in the same home keeps its sign-in.
     await oneSession(d, d.env(m));
-    assert.deepEqual(readdirSync(d.home).filter((n) => n.startsWith('session.')), [`session.${d.agentIdHash.slice(0, 16)}.json`]);
+    assert.deepEqual(readdirSync(d.home).filter((n) => /^(signin|session)\./.test(n)), [`signin.${d.agentIdHash.slice(0, 16)}.json`]);
     assertNoTokenShown(d, m);
   } finally {
     await close(m);

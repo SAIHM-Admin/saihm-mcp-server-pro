@@ -154,7 +154,7 @@ test('nothing set: the list of first lines, with no memory read, copy on and cop
       );
       assert.deepEqual([on.structured.total, on.structured.notLoaded, on.structured.next], [2, 0, null], what);
       const none = await off.call('saihm_recall', args);
-      assert.deepEqual(none.structured.firstLines, [lunch, plan].sort().map((cellId) => ({ cellId, seq: '1', copy: 'none' })), `${what}, no copy`);
+      assert.deepEqual(none.structured.firstLines, [lunch, plan].map((cellId) => ({ cellId, seq: '1', copy: 'none' })), `${what}, no copy: the last one saved first, too`);
       assert.deepEqual([none.structured.total, none.structured.notLoaded], [2, 2], `${what}, no copy`);
       assert.deepEqual(ep.log, ['list', 'list'], `${what}, no copy: the listing is all that was asked`);
     }
@@ -181,7 +181,7 @@ test('the list in both channels: rows, counts, the way to read more, and nothing
     const r = await A.call('saihm_recall', {});
     const why =
       `First lines only; no memory was read. ${GATE} This device has not loaded the current version of 2 of them (no first line): ` +
-      "a search or loadAll reads those as well, and each read counts toward your plan's allowance.";
+      "loadAll reads those as well, and so does a search unless they are too many for your plan. Each read counts toward your plan's allowance.";
     assert.equal(
       r.text,
       [
@@ -194,6 +194,10 @@ test('the list in both channels: rows, counts, the way to read more, and nothing
     );
     assert.deepEqual(Object.keys(r.structured), ['mode', 'note', 'total', 'notLoaded', 'firstLines', 'next', 'asOf']);
     assert.equal(r.structured.note, r.text.split('\n').at(-1), 'the same words where a host gives its model one channel only');
+    // A service that does not say how many reads are left: there a search reads them all, however many, and nothing says otherwise.
+    ep.steps = false;
+    assert.equal((await A.call('saihm_recall', {})).structured.note, r.structured.note.replace(' unless they are too many for your plan', ''));
+    ep.steps = undefined;
     assert.deepEqual([r.structured.total, r.structured.notLoaded, r.structured.next], [3, 2, null]);
     assert.ok(!('memories' in r.structured) && !('count' in r.structured), 'no empty list of memories: it would read as an empty store');
     // Nor does any row of the text read as a memory: what a recall's rows look like, which programs read, is not there.
@@ -208,6 +212,31 @@ test('the list in both channels: rows, counts, the way to read more, and nothing
     assert.deepEqual(p.structured.firstLines[0], { cellId: mine, seq: '2', copy: 'older', profile: true });
     assert.match(p.structured.note, / A SAIHM-PROFILE among them changed elsewhere \(profile: true\): read it by its cellId\./);
     assert.ok(p.text.includes(`\n  ! NOT LOADED cell=${mine} seq=2 (this device holds an older version of a SAIHM-PROFILE)\n`) && p.text.includes(p.structured.note), p.text);
+  } finally {
+    await A.stop();
+    await B.stop();
+    await ep.close();
+  }
+});
+
+test('more memories to load than reads left: the list does not send to loadAll, which would use those up and end short', async () => {
+  const ep = await copyEndpoint();
+  const [A, B] = [await startHost(ep, newHome()), await startHost(ep, newHome())];
+  try {
+    for (const t of ['one', 'two', 'three']) await A.call('saihm_remember', { content: t });
+    const said = async (left: number | undefined): Promise<string> => {
+      ep.left = left;
+      const r = await B.call('saihm_recall', {});
+      assert.ok(r.text.includes(r.structured.note), r.text);
+      return r.structured.note.replace(/ Memories shared with you.*$/, '');
+    };
+    const list = 'First lines only; no memory was read. To read one, as an edit of it needs first, pass its cellId; to search';
+    const lacks = 'This device has not loaded the current version of 3 of them (no first line)';
+    const all = `${list} them all, pass query; to load them all, pass loadAll: true. ${lacks}: loadAll reads those as well, and so does a search unless they are too many for your plan. Each read counts toward your plan's allowance.`;
+    assert.equal(await said(undefined), all);
+    assert.equal(await said(3), all, 'as many as are left');
+    assert.equal(await said(2), `${list}, pass query. ${lacks}, more than the 2 your plan has left to read: read the ones you need by cellId. loadAll would use up what is left and not reach them all.`);
+    assert.equal(await said(0), `${list}, pass query. ${lacks}, and no reads are left: a search says how to get more.`);
   } finally {
     await A.stop();
     await B.stop();
@@ -235,6 +264,8 @@ test('loadAll: true answers as a call with nothing set did before; it goes with 
         { ...r.structured, memories: byId(r.structured.memories) },
         {
           count: 2,
+          complete: true, // and these two (0.18.0)
+          missing: 0,
           memories: byId(memories as never),
           shared: [{ sharer: 'ab'.repeat(32), cellId: 'theirs', scope: 'read', expiryEpoch: null, verified: false }],
           sharedTruncated: false,
@@ -278,7 +309,7 @@ test('a search says how many memories it searched, in the structured result too;
     assert.deepEqual([hit.structured.count, hit.structured.searched], [2, 3]);
     const miss = await A.call('saihm_recall', { query: 'zulu' });
     assert.deepEqual([miss.structured.count, miss.structured.memories, miss.structured.searched], [0, [], 3]);
-    assert.equal(miss.text, 'No memory matched the query; it was matched against 3 memories.');
+    assert.equal(miss.text, 'No memory matched the query; it was matched against 3 memories.\nTry another word.');
     for (const args of [{ loadAll: true }, { cellId }]) assert.ok(!('searched' in (await A.call('saihm_recall', args)).structured), JSON.stringify(args));
   } finally {
     await A.stop();
@@ -528,6 +559,8 @@ test('an endpoint without the version listing: answered as before, every memory 
       assert.deepEqual(r.structured, {
         note: 'This endpoint cannot list memories without reading them, so all of them were read.',
         count: 1,
+        complete: true,
+        missing: 0,
         memories: [{ cellId, seq: '1', plaintext: 'mine', commitment }],
         shared: [],
         sharedTruncated: false,

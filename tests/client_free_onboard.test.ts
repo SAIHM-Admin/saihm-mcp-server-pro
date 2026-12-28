@@ -27,6 +27,7 @@ import { fromHex } from '@saihm/client-pro';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { SaihmProClient, SaihmEndpointError, MAX_ERROR_CODE_CHARS, SIGN_IN_LIMITED } from '../src/client.js';
+import { signedHere } from './sign_in_stand_in.js';
 
 const masterOf = (n: number): Uint8Array => new Uint8Array(32).fill(n & 0xff);
 const sha256Hex = (hex: string): string =>
@@ -119,7 +120,7 @@ async function withFreeMock(
   let grantedAgentId: string | null = null;
 
   const server: Server = createServer((req, res) => {
-    const url = (req.url ?? '').split('?')[0];
+    const url = req.url ?? '';
     const send = (status: number, body: unknown, statusText?: string): void => {
       // A reason phrase is only ever passed by the hostile arms; Node derives the standard one
       // otherwise. The branch is for READERS, not for Node: measured, `writeHead(s, undefined, h)`
@@ -143,25 +144,17 @@ async function withFreeMock(
     const verifySig = (b: Record<string, unknown>): boolean => {
       const nonce = String(b.nonce ?? '');
       if (!issuedNonces.has(nonce)) return false;
-      try {
-        return ml_dsa65.verify(
-          fromHex(String(b.signature ?? '')),
-          fromHex(nonce),
-          fromHex(String(b.pubkey ?? '')),
-        );
-      } catch {
-        return false;
-      }
+      return signedHere(b, req, url === '/api/onboard' ? 'sign-in' : 'free-start');
     };
 
-    if (req.method === 'GET' && url === '/api/onboard/challenge') {
+    if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
       challenges += 1;
-      if (opts.challengeMode === 'no_nonce') return send(200, {});
-      if (opts.challengeMode === 'bad_hex') return send(200, { nonce: 'zzzz' });
-      if (opts.challengeMode) return send(200, opts.challengeMode);
+      if (opts.challengeMode === 'no_nonce') return send(200, { v: 2 });
+      if (opts.challengeMode === 'bad_hex') return send(200, { v: 2, nonce: 'zzzz' });
+      if (opts.challengeMode) return send(200, { v: 2, ...opts.challengeMode });
       const nonce = randomBytes(32).toString('hex');
       issuedNonces.add(nonce);
-      return send(200, { nonce });
+      return send(200, { v: 2, nonce });
     }
 
     if (req.method === 'POST' && url === '/api/free-onboard/start') {
@@ -374,7 +367,7 @@ describe('FF1: acquireFreeEntitlement drives the device flow to a bound grant', 
         for (const b of m.claimBodies()) {
           assert.deepEqual(
             Object.keys(b).sort(),
-            ['flowId', 'nonce', 'pubkey', 'signature'],
+            ['aud', 'flowId', 'key', 'nonce', 'pubkey', 'signature', 'v'],
           );
         }
       },
@@ -991,10 +984,10 @@ describe('FF18: no endpoint-chosen value reaches a message the JOIN STATE will r
       .replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length));
 
     // The join path is DERIVED, not delimited. A cut of this sliced the file positionally, from
-    // `acquireFreeEntitlement` to where the authenticated call path begins — and `fetchChallengeNonce`
+    // `acquireFreeEntitlement` to where the authenticated call path begins — and `signedNumber`
     // is declared ABOVE that start while the join path calls it twice, so a third of the path sat
     // outside the sweep. MEASURED against a mint interpolating an endpoint value: placed inside the
-    // slice it went red; placed in `fetchChallengeNonce`, the identical mint left the suite green.
+    // slice it went red; placed in `signedNumber`, the identical mint left the suite green.
     // Same detector, same shape, only the location differed. That is the seventh time this module has
     // certified a conclusion with a control that could not reach all of it, and the second time inside
     // this very test — the first was the detector below, this was the input it ran on.
@@ -1103,7 +1096,7 @@ describe('FF18: no endpoint-chosen value reaches a message the JOIN STATE will r
     assert.deepEqual(unresolved, [], `the walk could not resolve a method the join path calls`);
     for (const required of [
       'acquireFreeEntitlement',
-      'fetchChallengeNonce',
+      'signedNumber',
       'onboardFetch',
       'readBodyCapped',
     ]) {
@@ -1212,6 +1205,9 @@ describe('FF18: no endpoint-chosen value reaches a message the JOIN STATE will r
         // Interpolates `this.requestTimeoutMs` — the client's OWN configured timeout. Nothing the
         // endpoint chose reaches it, so there is nothing here for a fence to cut.
         'SAIHM onboard timed out after ',
+        // The address this client calls, as its own settings give it, named where that address does not take the sign-in
+        // (0.18.0). Of the answer nothing is in it: its status picks the text.
+        'The address ',
         // A 429 with no body: the reason phrase, endpoint-chosen and sliced at `MAX_ERROR_CODE_CHARS` like the mint
         // above, and the wait, a count of seconds or minutes from 1 to 5 digits, or fixed text. Driven below at two
         // magnitudes. "sign in", not "onboard", from 0.14.3.

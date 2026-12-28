@@ -161,9 +161,10 @@ describe('two devices with one key: A was shown version 5 and B saved version 6'
           const again = await measured(ep, () => attempt(A, 'rollout plan v5 + added on A', id));
           refusedAs(again.value, UNSHOWN, 'the same edit again');
           assert.deepEqual([again.requests, again.writes], [[], []], 'which asks nothing, however often it is tried');
-          // The way out the refusals name, and what it costs: one read, with the copy on or off.
+          // The way out the refusals name, and what it costs: one read without a copy; none where the copy has it by then, since a
+          // search came before and the list, which is free, says that it is still the newest.
           const seen = await measured(ep, () => A.recallOne(id));
-          assert.deepEqual([seen.value?.seq, seen.value?.plaintext, seen.reads], ['6', 'rollout plan v6, with the date B added', 1]);
+          assert.deepEqual([seen.value?.seq, seen.value?.plaintext, seen.reads], ['6', 'rollout plan v6, with the date B added', kept === 'on' ? 0 : 1]);
           const edit = await measured(ep, () => attempt(A, `${seen.value!.plaintext} + added on A`, id));
           assert.deepEqual([edit.value, edit.reads], ['stored', 0]);
           assert.deepEqual([await numberOf(ep, id), await truth(ep, id)], ['7', 'rollout plan v6, with the date B added + added on A']);
@@ -657,16 +658,29 @@ describe('what counts as shown is what the caller was given, when it was given i
     it(`copy ${kept}: a read whose caller stopped waiting shows it nothing; the same read again does`, async () => {
       const ep = await copyEndpoint();
       try {
-        const { A, id } = await twoDevices(ep, kept === 'on' ? newPath('copy') : undefined);
         const gone = new AbortController();
         gone.abort();
-        for (const [what, read] of Object.entries({
-          'a recall of everything': () => A.recallWithShared(undefined, { signal: gone.signal }),
-          'a read by id': () => A.recallOne(id, { signal: gone.signal }),
-        })) {
-          await read();
-          refusedAs(await attempt(A, 'rollout plan v5 + added on A', id), UNSHOWN, what);
+        // A search ends with its caller's reason (0.18.0): before it asks for anything, or while its answer is on its way. What
+        // that answer brings is kept where there is a copy, and is not shown either.
+        for (const when of ['before it began', 'on its way'] as const) {
+          const { A, id } = await twoDevices(ep, kept === 'on' ? newPath('copy') : undefined);
+          const leaving = new AbortController();
+          const reads = ep.reads();
+          ep.holdMany = async () => {
+            ep.holdMany = undefined;
+            leaving.abort();
+          };
+          await assert.rejects(A.recallWithShared(undefined, { signal: when === 'on its way' ? leaving.signal : gone.signal }), { name: 'AbortError' });
+          ep.holdMany = undefined;
+          assert.equal(ep.reads() > reads, when === 'on its way', 'setup: it had asked, or not');
+          const seen = (): string => String((A as unknown as { seq: { current: (id: string) => bigint | undefined } }).seq.current(id));
+          for (let i = 0; i < (when === 'on its way' ? 1_000 : 20) && seen() !== '6'; i++) await new Promise((r) => setTimeout(r, 10));
+          assert.equal(seen(), when === 'on its way' ? '6' : '5');
+          refusedAs(await attempt(A, 'rollout plan v5 + added on A', id), when === 'on its way' ? UNSHOWN : CHANGED + SERVICE_SAYS, `a search cancelled ${when}`);
         }
+        const { A, id } = await twoDevices(ep, kept === 'on' ? newPath('copy') : undefined);
+        await A.recallOne(id, { signal: gone.signal });
+        refusedAs(await attempt(A, 'rollout plan v5 + added on A', id), UNSHOWN, 'a read by id');
         assert.equal(await numberOf(ep, id), '6');
         await A.recallWithShared(undefined, { signal: new AbortController().signal });
         assert.equal(await attempt(A, 'rollout plan v6 + added on A', id), 'stored');

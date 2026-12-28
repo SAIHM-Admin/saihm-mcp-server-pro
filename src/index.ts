@@ -18,6 +18,7 @@ export type {
   SharedReadGrant,
   SharedAnnouncement,
   RecallWithShared,
+  Unsearched,
   SaihmProClientOpts,
   ShareReissueReport,
   ShareReissueSkip,
@@ -30,6 +31,7 @@ export type {
   SharesPage,
   SharesPageRow,
 } from './client.js';
+export type { TooManyReads } from './recall-steps.js';
 export type { WarmStartSnapshot } from './warm-start.js';
 // The paged share listing's whole pass (`listAllShares`): its result, why one is incomplete, and its entries.
 export type { SharesPass, SharesPassEnd, ListingEntry } from './share-events.js';

@@ -29,7 +29,7 @@ test('a 401 from the events route renews the token once, then not again within t
     req.on('data', (c) => (buf += c));
     req.on('end', () => {
       const send = (status: number, body: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-      if (req.method === 'GET' && req.url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (req.method === 'GET' && req.url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       if (req.method === 'POST' && req.url === '/api/onboard') {
         onboards++;
         return send(201, { jwt: `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: '00'.repeat(32), tier: 'PRO', exp: Math.floor(Date.now() / 1000) + 3600 })}.s${onboards}` });

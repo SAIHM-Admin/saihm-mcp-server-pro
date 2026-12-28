@@ -1,6 +1,6 @@
 /**
- * The sign-in kept between sessions (0.14.3): `$SAIHM_HOME/session.<first 16 of the agent ID>.json`, beside the default
- * key file. A session that starts on this device while an earlier session's sign-in is still good uses it instead of
+ * The sign-in kept between sessions (0.14.3): `$SAIHM_HOME/signin.<first 16 of the agent ID>.json` (0.18.0; `session.` for a
+ * sign-in of the kind before, which older versions keep there), beside the default key file. A session that starts on this device while an earlier session's sign-in is still good uses it instead of
  * signing in again: one sign-in per device per hour, instead of one per session, for a team behind one office address.
  *
  * Kept for the default key only, which is why it may sit here: that key can mint any number of these tokens, so reading
@@ -16,8 +16,8 @@
  * is never printed, logged or put in a result: every failure here is silent and costs one sign-in.
  */
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
-import { withFileLock } from './file-lock.js';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { replaceFile, withFileLock } from './file-lock.js';
 
 const POSIX_MODES = process.platform !== 'win32';
 /** A token longer than this is not one this package keeps. */
@@ -30,8 +30,13 @@ const KIND = 'saihm-session-token';
 /** A compact JWS, as the endpoint signs one: three base64url parts. Anything else is not kept or used. */
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
+/** Which sign-in a token is from: 2, the one that names its address (0.18.0), or 1, the kind before. */
+export type SignInKind = 1 | 2;
+
 /** What a kept sign-in is for. A file kept for anything else is not used. */
 export interface SessionBinding {
+  /** Written as the file's `version`. */
+  signIn: SignInKind;
   endpoint: string;
   agentIdHash: string;
   tier: string | undefined;
@@ -106,7 +111,7 @@ export class SessionTokenFile {
     const own = Object.keys(d);
     if (own.length !== KEYS.length || !KEYS.every((k) => Object.prototype.hasOwnProperty.call(d, k))) return undefined;
     const b = this.binding();
-    if (d.kind !== KIND || d.version !== 1) return undefined;
+    if (d.kind !== KIND || d.version !== b.signIn) return undefined;
     if (d.endpoint !== b.endpoint || d.agentIdHash !== b.agentIdHash) return undefined;
     if (d.tier !== (b.tier ?? null) || d.paymentMethod !== (b.paymentMethod ?? null)) return undefined;
     const t = d.token;
@@ -119,7 +124,7 @@ export class SessionTokenFile {
     const b = this.binding();
     const doc = JSON.stringify({
       kind: KIND,
-      version: 1,
+      version: b.signIn,
       endpoint: b.endpoint,
       agentIdHash: b.agentIdHash,
       tier: b.tier ?? null,
@@ -133,7 +138,7 @@ export class SessionTokenFile {
         const tmp = `${this.path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
         writeFileSync(tmp, doc, { mode: 0o600, flag: 'wx' });
         try {
-          renameSync(tmp, this.path);
+          replaceFile(tmp, this.path);
         } catch (e) {
           try {
             unlinkSync(tmp);
@@ -169,7 +174,7 @@ export class SessionTokenFile {
         const d = this.parsed((st) => this.removable(st));
         if (typeof d !== 'object' || d === null || Array.isArray(d)) return;
         const doc = d as Record<string, unknown>;
-        if (doc.kind !== KIND || doc.version !== 1 || doc.agentIdHash !== this.binding().agentIdHash) return;
+        if (doc.kind !== KIND || doc.version !== this.binding().signIn || doc.agentIdHash !== this.binding().agentIdHash) return;
         unlinkSync(this.path);
         removed = true;
       });

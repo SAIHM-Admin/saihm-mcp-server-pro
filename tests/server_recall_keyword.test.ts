@@ -46,6 +46,42 @@ test('the matcher: every word in any order, case-insensitive; a quoted part as a
   assert.equal(m('"'), undefined, 'a quote alone has no words');
 });
 
+test('the matcher: a letter with a mark saved as one character, or as the letter and its mark, is the same letter, both ways', () => {
+  const [one, two] = ['M\u00fcller', 'Mu\u0308ller']; // as most keyboards type it, and as macOS and some editors write it
+  assert.notEqual(one, two);
+  for (const text of [`Jana ${one} calls before ten`, `Jana ${two} calls before ten`])
+    for (const q of [one, two, one.toUpperCase(), two.toUpperCase(), `calls ${two}`, `"${one} calls"`, `"${two} calls"`]) assert.equal(recallQueryMatcher(q)!(text), true, JSON.stringify([q, text]));
+  assert.equal(recallQueryMatcher('Muller')!(`Jana ${one}`), false, 'a letter without the mark is another one');
+  // Hangul, as macOS names files with it.
+  assert.equal(recallQueryMatcher('\ud55c\uae00')!('\u1112\u1161\u11ab\u1100\u1173\u11af'), true);
+});
+
+test('recall: when no memory holds all of the words, how many hold each one; nothing of it for one word, a match or an empty store', async () => {
+  const ep = await copyEndpoint();
+  try {
+    const c = new SaihmProClient(ep.url, 'Bearer test', new Uint8Array(32).fill(0x62), { tier: 'PRO' });
+    assert.equal('words' in (await c.recallWithShared('branch naming')), false, 'no memories');
+    await c.remember('Branches are called lk/398-mail-footer');
+    await c.remember('The branch office is closed on Mu\u0308ller street');
+    await c.remember('neither word here');
+    const words = async (q?: string) => (await c.recallWithShared(q)).words;
+    assert.deepEqual(await words('Branch naming'), [{ word: 'branch', memories: 2 }, { word: 'naming', memories: 0 }]);
+    assert.deepEqual(await words('naming "branch office" M\u00fcller NAMING zulu'), [
+      { word: 'naming', memories: 0 },
+      { word: 'branch office', memories: 1 },
+      { word: 'm\u00fcller', memories: 1 },
+      { word: 'zulu', memories: 0 },
+    ]);
+    for (const q of [undefined, '', 'zulu', '"no such phrase"', 'branch office']) assert.equal(await words(q), undefined, JSON.stringify(q));
+    // A pasted text is not a search: its first words, each on one line and cut where it is long.
+    const pasted = await words(`"two\nlines" ${'x'.repeat(500)} ${Array.from({ length: 40 }, (_, i) => `w${i}`).join(' ')}`);
+    assert.equal(pasted?.length, 16);
+    assert.deepEqual(pasted?.slice(0, 3).map((w) => w.word), ['two\u2026', `${'x'.repeat(120)}\u2026`, 'w0']);
+  } finally {
+    await ep.close();
+  }
+});
+
 test('recall: "b a" finds a memory holding "a ... b"; a quoted phrase needs the exact phrase', async () => {
   const ep = await copyEndpoint();
   try {
@@ -63,9 +99,13 @@ test('recall: "b a" finds a memory holding "a ... b"; a quoted phrase needs the 
 });
 
 /** One server process over stdio: `call` sends a tools/call and returns its text. */
-function server(env: NodeJS.ProcessEnv): { call: (name: string, args: Record<string, unknown>) => Promise<string>; stop: () => void } {
+function server(env: NodeJS.ProcessEnv): {
+  call: (name: string, args: Record<string, unknown>) => Promise<string>;
+  data: (name: string, args: Record<string, unknown>) => Promise<Record<string, any>>;
+  stop: () => void;
+} {
   const proc = spawn(TSX, [SERVER], { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
-  const waiters = new Map<number, (m: { result?: { content?: Array<{ text?: string }> } }) => void>();
+  const waiters = new Map<number, (m: { result?: { content?: Array<{ text?: string }>; structuredContent?: Record<string, any> } }) => void>();
   let buf = '';
   let id = 0;
   proc.stdout.on('data', (d) => {
@@ -82,22 +122,23 @@ function server(env: NodeJS.ProcessEnv): { call: (name: string, args: Record<str
       }
     }
   });
-  const rpc = (method: string, params: unknown): Promise<{ result?: { content?: Array<{ text?: string }> } }> =>
+  const rpc = (method: string, params: unknown): Promise<{ result?: { content?: Array<{ text?: string }>; structuredContent?: Record<string, any> } }> =>
     new Promise((r) => {
       const n = ++id;
       waiters.set(n, r);
       proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: n, method, params }) + '\n');
     });
   let ready: Promise<unknown> | undefined;
+  const tool = async (name: string, args: Record<string, unknown>) => {
+    ready ??= rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } }).then(() =>
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'),
+    );
+    await ready;
+    return (await rpc('tools/call', { name, arguments: args })).result;
+  };
   return {
-    call: async (name, args) => {
-      ready ??= rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } }).then(() =>
-        proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'),
-      );
-      await ready;
-      const r = await rpc('tools/call', { name, arguments: args });
-      return r.result?.content?.[0]?.text ?? '';
-    },
+    call: async (name, args) => (await tool(name, args))?.content?.[0]?.text ?? '',
+    data: async (name, args) => (await tool(name, args))?.structuredContent ?? {},
     stop: () => proc.kill(),
   };
 }
@@ -123,8 +164,22 @@ test('saihm_recall: a query that matches nothing says so with the count searched
   try {
     await full.call('saihm_remember', { content: 'charlie delta echo' });
     await full.call('saihm_remember', { content: 'foxtrot golf' });
-    assert.equal(await full.call('saihm_recall', { query: 'zulu' }), 'No memory matched the query; it was matched against 2 memories.');
+    assert.equal(await full.call('saihm_recall', { query: 'zulu' }), 'No memory matched the query; it was matched against 2 memories.\nTry another word.');
     assert.match(await full.call('saihm_recall', { query: 'echo charlie' }), /^RECALL 1 memories/);
+    // Two words that no memory holds together (0.18.0): how many hold each one, in the text and in the structured result,
+    // since most hosts give their model only one of them.
+    const said = 'How many memories hold each word: "charlie" 1, "golf" 1, "zulu" 0. Search for one of them alone.';
+    assert.equal(await full.call('saihm_recall', { query: 'Charlie golf zulu' }), `No memory matched the query; it was matched against 2 memories.\n${said}`);
+    const both = await full.data('saihm_recall', { query: 'Charlie golf zulu' });
+    assert.deepEqual([both.count, both.searched, both.note, both.words], [0, 2, said, [{ word: 'charlie', memories: 1 }, { word: 'golf', memories: 1 }, { word: 'zulu', memories: 0 }]]);
+    assert.equal((await full.data('saihm_recall', { query: 'zulu yankee' })).note, 'None of these words is in any of them: try another word.');
+    // The first 16 words are counted, and no more is said of the others.
+    const zulus = Array.from({ length: 16 }, (_, i) => `zulu${i}`).join(' ');
+    assert.equal((await full.data('saihm_recall', { query: `${zulus} golf` })).note, 'None of the first 16 words is in any of them: try another word.');
+    assert.match((await full.data('saihm_recall', { query: `golf ${zulus}` })).note, /^How many memories hold each of the first 16 words: "golf" 1, "zulu0" 0, .*"zulu14" 0\. Search for one of them alone\.$/);
+    const one = await full.data('saihm_recall', { query: 'zulu' });
+    assert.deepEqual([one.note, 'words' in one], ['Try another word.', false], 'one word: nothing to count');
+    assert.deepEqual(Object.keys(await full.data('saihm_recall', { query: 'golf' })).filter((k) => k === 'words' || k === 'note'), [], 'found: nothing to say');
     assert.equal(await empty.call('saihm_recall', { query: 'zulu' }), 'No memories stored.');
     assert.equal(await empty.call('saihm_recall', { loadAll: true }), 'No memories stored.');
   } finally {

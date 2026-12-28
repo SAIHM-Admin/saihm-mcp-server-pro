@@ -65,7 +65,7 @@ test('a 429 with no code is rate_limited, with the wait it asks for; a 429 with 
     [{ 'retry-after': '3599' }, '60 minutes'],
   ] as const) {
     const m = await listen((route, _b, res) => {
-      if (route === 'GET /api/onboard/challenge') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ nonce: '00'.repeat(32) }));
+      if (route === 'GET /api/onboard/challenge?v=2') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ v: 2, nonce: '00'.repeat(32) }));
       res.writeHead(429, { 'content-length': '0', ...headers }).end();
     });
     try {
@@ -80,7 +80,7 @@ test('a 429 with no code is rate_limited, with the wait it asks for; a 429 with 
   }
   // A coded 429 is the endpoint's own answer (the free tier's lifetime cap, for one), and keeps its code.
   const coded = await listen((route, _b, res) => {
-    if (route === 'GET /api/onboard/challenge') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ nonce: '00'.repeat(32) }));
+    if (route === 'GET /api/onboard/challenge?v=2') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ v: 2, nonce: '00'.repeat(32) }));
     res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '10' }).end(JSON.stringify({ error: 'quota_hard_cap' }));
   });
   try {
@@ -92,7 +92,7 @@ test('a 429 with no code is rate_limited, with the wait it asks for; a 429 with 
   }
   // The call path, after a good onboard: the same naming.
   const call = await listen((route, _b, res) => {
-    if (route === 'GET /api/onboard/challenge') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ nonce: '00'.repeat(32) }));
+    if (route === 'GET /api/onboard/challenge?v=2') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ v: 2, nonce: '00'.repeat(32) }));
     if (route === 'POST /api/onboard') return void res.writeHead(201, { 'content-type': 'application/json' }).end(JSON.stringify({ jwt: jwt() }));
     res.writeHead(429, { 'content-length': '0', 'retry-after': '7' }).end();
   });
@@ -154,7 +154,7 @@ test('while the join waits for approval, the memory tools give its steps and do 
   const m = await listen((route, body, res) => {
     seen.push(route);
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '11'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '11'.repeat(32) });
     if (route === 'POST /api/free-onboard/start')
       return send(200, { flowId: 'flow-1', userCode: 'WXYZ-9876', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 1 });
     if (route === 'POST /api/free-onboard/claim') {
@@ -199,7 +199,7 @@ async function joinAndRecall(onboardStatus: number, onboardBody: unknown): Promi
   let onboards = 0;
   const m = await listen((route, _body, res) => {
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '33'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '33'.repeat(32) });
     if (route === 'POST /api/free-onboard/start')
       return send(200, { flowId: 'flow-2', userCode: 'AGIN-2222', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 1 });
     if (route === 'POST /api/free-onboard/claim') return send(200, { status: 'pending' });
@@ -244,7 +244,7 @@ test('before the join has its steps, and after it has failed, the memory tools s
   let onboards = 0;
   const m = await listen((route, _body, res) => {
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '44'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '44'.repeat(32) });
     if (route === 'POST /api/free-onboard/start') {
       if (startDelayMs === 0) return send(500, { error: 'start_failed' });
       return void setTimeout(() => send(500, { error: 'start_failed' }), startDelayMs);
@@ -287,7 +287,7 @@ test('a join retried after its first attempt failed asks the endpoint once about
   let onboards = 0;
   const m = await listen((route, _body, res) => {
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '66'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '66'.repeat(32) });
     if (route === 'POST /api/free-onboard/start') {
       starts++;
       if (starts === 1) return send(500, { error: 'start_failed' });
@@ -340,7 +340,7 @@ async function joinThenCalls(
   let onboards = 0;
   const m = await listen((route, _body, res) => {
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '77'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '77'.repeat(32) });
     if (route === 'POST /api/free-onboard/start')
       return send(200, { flowId: 'flow-4', userCode: 'LATE-4444', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 1 });
     if (route === 'POST /api/free-onboard/claim') return send(200, { status: 'pending' });
@@ -431,7 +431,7 @@ async function earlierKeyJoin(
     if (route === 'POST /api/free-onboard/start') n.start++;
     const scripted = answer(route, n);
     if (scripted) return reply(scripted);
-    if (route === 'GET /api/onboard/challenge') return reply({ status: 200, body: { nonce: '88'.repeat(32) } });
+    if (route === 'GET /api/onboard/challenge?v=2') return reply({ status: 200, body: { v: 2, nonce: '88'.repeat(32) } });
     if (route === 'POST /api/free-onboard/start')
       return reply({ status: 200, body: { flowId: 'flow-5', userCode: 'NEXT-5555', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 1 } });
     if (route === 'POST /api/free-onboard/claim') {
@@ -524,7 +524,7 @@ test('the join finishes by itself: the first memory call after approval works wi
   const m = await listen((route, body, res) => {
     seen.push(route);
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '77'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '77'.repeat(32) });
     if (route === 'POST /api/free-onboard/start')
       return send(200, { flowId: 'flow-7', userCode: 'SELF-7777', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 2 });
     if (route === 'POST /api/free-onboard/claim') {
@@ -571,7 +571,7 @@ test('a key from a failed first join that was granted after all: on the retried 
   let starts = 0;
   const m = await listen((route, _body, res) => {
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '99'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '99'.repeat(32) });
     if (route === 'POST /api/free-onboard/start') {
       starts++;
       if (starts === 1) return send(500, { error: 'start_failed' });
@@ -611,7 +611,7 @@ test('a plan lapsed on a key with no free plan, then a free join in the same ses
   const freeJwt = (): string => `${seg({ alg: 'EdDSA' })}.${seg({ sub: 'x', tier: 'FREE', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
   const m = await listen((route, body, res) => {
     const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
-    if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '66'.repeat(32) });
+    if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '66'.repeat(32) });
     if (route === 'POST /api/free-onboard/start')
       return send(200, { flowId: 'flow-8', userCode: 'LAPS-8888', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 1 });
     if (route === 'POST /api/free-onboard/claim') {

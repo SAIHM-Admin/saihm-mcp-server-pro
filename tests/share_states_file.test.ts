@@ -5,16 +5,16 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shareStatesDocument, shareStatesPath, writeShareStates } from '../src/share-states-file.ts';
 import { assertTenantDirUnshared, emitErasureLine } from '../src/erasure-feed.ts';
 import type { ShareStates } from '../src/share-events.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const TSX = resolve(HERE, '../node_modules/.bin/tsx');
 const ID = 'ab'.repeat(32);
 const tmp = (): string => mkdtempSync(join(tmpdir(), 'saihm-share-map-'));
 const map = (asOf: string | null, extra: Partial<ShareStates> = {}): ShareStates => ({
@@ -73,6 +73,41 @@ test('only a map whose asOf is not older replaces the file, and a map without as
   }
 });
 
+test('on Windows, a map that another program holds for a moment is looked at again before it is replaced: a later one stays', () => {
+  const root = tmp();
+  const [here, real] = [Object.getOwnPropertyDescriptor(process, 'platform')!, fs.readFileSync];
+  try {
+    const p = shareStatesPath(ID, { SAIHM_ERASURE_FEED_DIR: root });
+    const held = (times: number, during: () => void): void => {
+      let n = 0;
+      const refusing = (at: unknown, ...how: unknown[]): unknown => {
+        if (at === p && n++ < times) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+        return (real as (...a: unknown[]) => unknown)(at, ...how);
+      };
+      Object.defineProperty(process, 'platform', { ...here, value: 'win32' });
+      Object.assign(fs, { readFileSync: refusing });
+      syncBuiltinESMExports();
+      try {
+        during();
+      } finally {
+        Object.assign(fs, { readFileSync: real });
+        syncBuiltinESMExports();
+        Object.defineProperty(process, 'platform', here);
+      }
+      assert.ok(n > Math.min(times, 3), 'it was held');
+    };
+    assert.equal(writeShareStates(p, map('2026-09-14T12:00:00.000Z')), 'written');
+    held(3, () => assert.equal(writeShareStates(p, map('2026-09-14T11:00:00.000Z')), 'kept'));
+    held(3, () => assert.equal(writeShareStates(p, map(null)), 'kept'));
+    held(Infinity, () => assert.throws(() => writeShareStates(p, map('2026-09-14T11:00:00.000Z')), /EBUSY/));
+    assert.equal(read(p).asOf, '2026-09-14T12:00:00.000Z');
+    held(3, () => assert.equal(writeShareStates(p, map('2026-09-14T13:00:00.000Z')), 'written'));
+    assert.deepEqual([read(p).asOf, readdirSync(dirname(p))], ['2026-09-14T13:00:00.000Z', ['share-states.json']]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a write that cannot rename leaves no temporary file and no lock', () => {
   const root = tmp();
   try {
@@ -118,24 +153,33 @@ test('several processes writing at once leave a whole file with the latest asOf,
   const root = tmp();
   try {
     const p = shareStatesPath(ID, { SAIHM_ERASURE_FEED_DIR: root });
-    const script = join(root, 'writer.ts');
+    const script = join(root, 'writer.mts');
     writeFileSync(script, [
-      `import { writeShareStates } from ${JSON.stringify(resolve(HERE, '../src/share-states-file.ts'))};`,
+      `import { writeShareStates } from ${JSON.stringify(pathToFileURL(resolve(HERE, '../src/share-states-file.ts')).href)};`,
       'const [p, k] = process.argv.slice(2);',
       'const base = Date.UTC(2026, 8, 14, 10);',
       'for (let i = 0; i < 150; i++) {',
       '  const asOf = new Date(base + i * 1000 + Number(k)).toISOString();',
-      '  writeShareStates(p, { since: asOf, complete: true, asOf, stopped: null, startedAt: asOf, counts: { live: 0, stale: 0, ended: 0, erased: 0 }, entries: [] });',
+      '  const map = { since: asOf, complete: true, asOf, stopped: null, startedAt: asOf, counts: { live: 0, stale: 0, ended: 0, erased: 0 }, entries: [] };',
+      '  // On a busy computer one may wait longer for the lock than a write does, and the next one says it all again.',
+      '  for (let tries = 1; ; tries++) try { writeShareStates(p, map); break; } catch (e) { if (tries === 40 || !/locked by process/.test(e.message)) throw e; }',
       '}',
     ].join('\n'));
-    const runs = [0, 1, 2, 3].map((k) => new Promise<number | null>((done) => spawn(TSX, [script, p, String(k)], { stdio: 'ignore' }).on('exit', done)));
+    const writer = (k: number) => new Promise<{ code: number | null; said: string }>((done) => {
+      let said = '';
+      const w = spawn(process.execPath, [`--import=${import.meta.resolve('tsx')}`, script, p, String(k)], { stdio: ['ignore', 'ignore', 'pipe'] });
+      w.stderr.on('data', (d) => (said += d));
+      w.on('error', (e) => done({ code: null, said: e.message })).on('close', (code) => done({ code, said }));
+    });
+    const runs = [0, 1, 2, 3].map(writer);
     let reads = 0, partial = 0;
     const reader = setInterval(() => {
-      try { JSON.parse(readFileSync(p, 'utf8')); reads++; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') partial++; }
+      // A read that fails has read no part of a file: there is none yet, or Windows refuses it while the file is being replaced.
+      try { JSON.parse(readFileSync(p, 'utf8')); reads++; } catch (e) { if (e instanceof SyntaxError) partial++; }
     }, 1);
-    const codes = await Promise.all(runs);
+    const ended = await Promise.all(runs);
     clearInterval(reader);
-    assert.deepEqual(codes, [0, 0, 0, 0], 'no writer gave up on the lock');
+    assert.deepEqual(ended.map((w) => w.code), [0, 0, 0, 0], `each writer came to its end; their last words: ${ended.map((w) => w.said.slice(-2_500)).join('\n')}`);
     assert.equal(partial, 0, `a reader saw a partial file (${reads} whole reads)`);
     assert.equal(read(p).asOf, new Date(Date.UTC(2026, 8, 14, 10) + 149_000 + 3).toISOString());
     assert.deepEqual(readdirSync(dirname(p)), ['share-states.json']);

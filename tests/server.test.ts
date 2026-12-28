@@ -32,7 +32,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import {
   deriveIdentity,
   sealCell,
@@ -47,6 +46,7 @@ import {
   MAX_JOIN_FIELD_CHARS,
   MAX_PATH_FIELD_CHARS,
 } from '../src/render_fence.js';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, '../src/server.ts');
@@ -102,11 +102,11 @@ function startMock(opts: MockOpts = {}): {
       req.on('data', (c) => (buf += c));
       req.on('end', () => cb(buf));
     };
-    if (req.method === 'GET' && url === '/api/onboard/challenge') {
+    if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
       lastNonce = Buffer.from(
         new Uint8Array(32).map(() => Math.floor(Math.random() * 256)),
       ).toString('hex');
-      return send(200, { nonce: lastNonce });
+      return send(200, { v: 2, nonce: lastNonce });
     }
     if (req.method === 'POST' && url === '/api/onboard') {
       return read((s) => {
@@ -116,18 +116,7 @@ function startMock(opts: MockOpts = {}): {
         } catch {
           return send(400, { error: 'bad_json' });
         }
-        let ok = false;
-        try {
-          ok =
-            b.nonce === lastNonce &&
-            ml_dsa65.verify(
-              fromHex(b.signature ?? ''),
-              fromHex(b.nonce ?? ''),
-              fromHex(b.pubkey ?? ''),
-            );
-        } catch {
-          ok = false;
-        }
+        const ok = signedHere(b, req, 'sign-in', lastNonce);
         if (!ok) return send(401, { error: 'bad_signature' });
         return send(201, {
           jwt: `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: b.pubkey, tier: 'PRO', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`,
@@ -156,18 +145,7 @@ function startMock(opts: MockOpts = {}): {
         } catch {
           return send(400, { error: 'bad_json' });
         }
-        let ok = false;
-        try {
-          ok =
-            b.nonce === lastNonce &&
-            ml_dsa65.verify(
-              fromHex(b.signature ?? ''),
-              fromHex(b.nonce ?? ''),
-              fromHex(b.pubkey ?? ''),
-            );
-        } catch {
-          ok = false;
-        }
+        const ok = signedHere(b, req, 'free-start', lastNonce);
         if (!ok) return send(401, { error: 'bad_signature' });
         // The client ignores a body-supplied agentIdHash and reports the one it derived, so this
         // value is deliberately not the real hash: a test that echoed it could not tell the two apart.
@@ -593,7 +571,7 @@ test('every result, success and error, conforms to its tool\'s published outputS
   const ALWAYS: Record<string, string[]> = {
     saihm_remember: ['cellId', 'seq', 'shardId', 'commitmentHash', 'commitment', 'at', 'sharesReissued', 'sharesNotReissued', 'sharesIncomplete'],
     saihm_recall: ['count', 'memories', 'shared', 'sharedTruncated'],
-    saihm_status: ['agentIdHash', 'tier', 'custody', 'activeShardCount', 'activeSharingContracts', 'bfsi', 'snapshotEpoch', 'seqStateDegraded', 'features'],
+    saihm_status: ['agentIdHash', 'tier', 'custody', 'activeShardCount', 'activeSharingContracts', 'bfsi', 'snapshotEpoch', 'erasesUnanswered', 'eraseQuestion', 'clientVersion', 'allowance', 'otherKey', 'seqStateDegraded', 'features'],
     saihm_forget: ['complete', 'sharesPurged', 'epoch', 'at'],
   };
   const mock = startMock();
@@ -635,7 +613,7 @@ test('every result, success and error, conforms to its tool\'s published outputS
     for (const [name, args] of calls) {
       const r = (await dead.callTool({ name, arguments: args })) as { isError?: boolean; structuredContent?: unknown; content: { text: string }[] };
       assert.equal(r.isError, true, name);
-      assert.match(r.content[0]?.text ?? '', /^SAIHM error \[network\] \(status 0\)/, name);
+      assert.match(r.content[0]?.text ?? '', /^SAIHM error \[network\]: /, name);
       assert.deepEqual(r.structuredContent, { error: { code: 'network', status: 0, message: r.content[0]?.text } }, name);
     }
   } finally {

@@ -24,11 +24,12 @@ const b64url = (o: unknown): string => Buffer.from(JSON.stringify(o)).toString('
 const jwt = (expS = Math.floor(Date.now() / 1000) + 3600): string =>
   `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: 'x', exp: expS, jti: randomBytes(8).toString('hex') })}.${randomBytes(16).toString('base64url')}`;
 
-const BINDING: SessionBinding = { endpoint: 'https://saihm.example/mcp', agentIdHash: 'ab'.repeat(32), tier: 'PRO', paymentMethod: 'stripe' };
+const FOR = { endpoint: 'https://saihm.example/mcp', agentIdHash: 'ab'.repeat(32), tier: 'PRO', paymentMethod: 'stripe' };
+const BINDING: SessionBinding = { signIn: 2, ...FOR };
 
 function scratch(): { dir: string; path: string } {
   const dir = mkdtempSync(join(tmpdir(), 'saihm-session-'));
-  return { dir, path: join(dir, `session.${'ab'.repeat(8)}.json`) };
+  return { dir, path: join(dir, `signin.${'ab'.repeat(8)}.json`) };
 }
 
 const fileFor = (path: string, b: Partial<SessionBinding> = {}, uid?: number): SessionTokenFile =>
@@ -44,8 +45,8 @@ test('a kept token is read back for the same binding, from a file of mode 600 ho
     assert.equal(f.read(), t);
     if (POSIX) assert.equal(statSync(path).mode & 0o777, 0o600);
     const doc = JSON.parse(readFileSync(path, 'utf8'));
-    assert.deepEqual(doc, { kind: 'saihm-session-token', version: 1, ...BINDING, token: t });
-    assert.deepEqual(readdirSync(dir), [`session.${'ab'.repeat(8)}.json`], 'no temporary or lock file is left');
+    assert.deepEqual(doc, { kind: 'saihm-session-token', version: 2, ...FOR, token: t });
+    assert.deepEqual(readdirSync(dir), [`signin.${'ab'.repeat(8)}.json`], 'no temporary or lock file is left');
     // A second keep replaces it.
     const t2 = jwt();
     f.keep(t2);
@@ -88,7 +89,7 @@ test('a corrupt, empty, oversized or foreign file is ignored, and the next keep 
   try {
     const f = fileFor(path);
     const t = jwt();
-    const good = { kind: 'saihm-session-token', version: 1, ...BINDING, token: t };
+    const good = { kind: 'saihm-session-token', version: 2, ...FOR, token: t };
     const bodies: [string, string][] = [
       ['empty', ''],
       ['not JSON', `token=${t}`],
@@ -97,9 +98,10 @@ test('a corrupt, empty, oversized or foreign file is ignored, and the next keep 
       ['null', 'null'],
       ['oversized', JSON.stringify(good) + ' '.repeat(MAX_SESSION_FILE_BYTES)],
       ['another kind', JSON.stringify({ ...good, kind: 'saihm-other' })],
-      ['version 2', JSON.stringify({ ...good, version: 2 })],
+      ['the kind of sign-in before', JSON.stringify({ ...good, version: 1 })],
+      ['version 3', JSON.stringify({ ...good, version: 3 })],
       ['an extra field', JSON.stringify({ ...good, exp: 1 })],
-      ['a field missing', JSON.stringify({ kind: good.kind, version: 1, endpoint: good.endpoint, agentIdHash: good.agentIdHash, tier: 'PRO', token: t })],
+      ['a field missing', JSON.stringify({ kind: good.kind, version: 2, endpoint: good.endpoint, agentIdHash: good.agentIdHash, tier: 'PRO', token: t })],
       ['not a token', JSON.stringify({ ...good, token: 'not a token' })],
       ['a token too long', JSON.stringify({ ...good, token: `${'a'.repeat(MAX_SESSION_TOKEN_CHARS)}.b.c` })],
       ['a token of another type', JSON.stringify({ ...good, token: 7 })],
@@ -226,11 +228,11 @@ test('discard (SAIHM_SESSION_CACHE=0) removes only a sign-in kept for this agent
     }
     // Left exactly as it is: anything at this name that is not this package's sign-in for this agent ID.
     for (const [label, body] of [
-      ['another agent ID', JSON.stringify({ kind: 'saihm-session-token', version: 1, ...BINDING, agentIdHash: 'cd'.repeat(32), token: jwt() })],
-      ['another kind of document', JSON.stringify({ kind: 'other', version: 1, ...BINDING, token: jwt() })],
-      ['another version', JSON.stringify({ kind: 'saihm-session-token', version: 2, ...BINDING, token: jwt() })],
+      ['another agent ID', JSON.stringify({ kind: 'saihm-session-token', version: 2, ...FOR, agentIdHash: 'cd'.repeat(32), token: jwt() })],
+      ['another kind of document', JSON.stringify({ kind: 'other', version: 2, ...FOR, token: jwt() })],
+      ['the other kind of sign-in', JSON.stringify({ kind: 'saihm-session-token', version: 1, ...FOR, token: jwt() })],
       ['key-shaped text', keyHex],
-      ['a file larger than a sign-in', JSON.stringify({ kind: 'saihm-session-token', version: 1, ...BINDING, token: 'x'.repeat(MAX_SESSION_FILE_BYTES) })],
+      ['a file larger than a sign-in', JSON.stringify({ kind: 'saihm-session-token', version: 2, ...FOR, token: 'x'.repeat(MAX_SESSION_FILE_BYTES) })],
     ] as const) {
       writeFileSync(path, body, { mode: 0o600 });
       assert.equal(f.discard(), false, label);
@@ -306,7 +308,7 @@ test('several processes keeping and reading at once: every read is a whole token
     const last = fileFor(path).read();
     assert.ok(last !== undefined && shape.test(last), 'the file left is whole');
     if (POSIX) assert.equal(statSync(path).mode & 0o777, 0o600);
-    assert.deepEqual(readdirSync(dir), [`session.${'ab'.repeat(8)}.json`], 'no temporary or lock file is left');
+    assert.deepEqual(readdirSync(dir), [`signin.${'ab'.repeat(8)}.json`], 'no temporary or lock file is left');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

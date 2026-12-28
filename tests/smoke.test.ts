@@ -58,9 +58,9 @@ describe("SC3: bootFromEnv validation", () => {
       process.env.SAIHM_ENDPOINT_URL = "https://saihm.net/mcp";
       process.env.SAIHM_AUTH_HEADER = "Bearer test";
       process.env.SAIHM_MASTER_SECRET_HEX = "00"; // 1 byte
-      assert.throws(() => SaihmProClient.bootFromEnv(), /decode to >= 32 bytes/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /must hold a whole SAIHM key: 64 or more of the characters 0-9 and a-f/);
       process.env.SAIHM_MASTER_SECRET_HEX = "zz".repeat(32); // non-hex
-      assert.throws(() => SaihmProClient.bootFromEnv(), /lowercase hex/);
+      assert.throws(() => SaihmProClient.bootFromEnv(), /must hold a SAIHM key: an even number of the characters 0-9 and a-f, 64 or more, and nothing else/);
       process.env.SAIHM_MASTER_SECRET_HEX = "ab".repeat(32); // valid 32 bytes
       const c = SaihmProClient.bootFromEnv();
       assert.equal(c.agentIdHash, toHex(deriveIdentity(fromHex("ab".repeat(32))).agentIdHash));

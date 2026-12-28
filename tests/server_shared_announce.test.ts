@@ -502,12 +502,12 @@ test("scope 'readwrite' is a real grant scope and renders whole", async () => {
   assert.equal(structured.shared[0].scope, 'readwrite');
 });
 
-test('no announcements: the pre-existing output is byte-identical', async () => {
+test('no announcements: the pre-existing output is byte-identical, but for the two fields a search has since 0.18.0', async () => {
   const { text, structured } = await recallWith([]);
   assert.equal(text, 'No memories stored.', 'gate-off text output must not have drifted');
   // `shared` IS emitted (empty) rather than omitted: it is declared on the outputSchema, and a key
   // the SDK strips is a key schema-driven hosts can never see.
-  assert.deepEqual(structured, { count: 0, memories: [], shared: [], sharedTruncated: false });
+  assert.deepEqual(structured, { count: 0, complete: true, missing: 0, memories: [], shared: [], sharedTruncated: false });
 });
 
 /**

@@ -11,9 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join as pathJoin } from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import type { WireEnvelope, WireShareEnvelope } from '@saihm/client-pro';
 import { decodeEnvelope, deriveIdentity, encodeIdentityRecord, encodeShareEnvelope, fromHex, shareCell, toHex } from '@saihm/client-pro';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HOME = mkdtempSync(pathJoin(tmpdir(), 'saihm-home-'));
 process.on('exit', () => rmSync(HOME, { recursive: true, force: true }));
@@ -42,13 +42,13 @@ function startMock(pageFor: (writes: WireEnvelope[]) => Page | undefined, rewrap
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       const url = req.url ?? '';
-      if (req.method === 'GET' && url === '/api/onboard/challenge') {
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
         lastNonce = '11'.repeat(32);
-        return send(200, { nonce: lastNonce });
+        return send(200, { v: 2, nonce: lastNonce });
       }
       if (req.method === 'POST' && url === '/api/onboard') {
         const b = JSON.parse(body) as { pubkey: string; nonce: string; signature: string };
-        const good = b.nonce === lastNonce && ml_dsa65.verify(fromHex(b.signature), fromHex(b.nonce), fromHex(b.pubkey));
+        const good = signedHere(b, req, 'sign-in', lastNonce);
         if (!good) return send(401, { error: 'bad_signature' });
         return send(201, { jwt: `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: b.pubkey, tier: 'PRO', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig` });
       }

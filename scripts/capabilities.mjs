@@ -24,24 +24,24 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 /** Functions whose errors carry a code this client did not choose: the service's own, or the one of the failure behind it. */
-const CODES_PASSED_ON = new Set(['withOpening', 'acquireFreeEntitlement', 'onboardFetch', 'doCall', 'warmStartRefusal']);
+const CODES_PASSED_ON = new Set(['withOpening', 'acquireFreeEntitlement', 'onboardFetch', 'doCall', 'warmStartRefusal', 'alone']);
 
 /** File names in the source that are not files this version writes in its home. */
 const OTHER_FILES = new Set([
   'package.json', // this package's own, read for its version
   'recall.<id>.json', // the copy versions before 0.16.0 wrote: this one only deletes it
   // The settings files of the AI clients add-client writes to.
-  '.claude.json', 'claude_desktop_config.json', 'mcp.json', 'config.toml', 'settings.json', 'mcp_config.json',
+  '.claude.json', '.config.json', 'claude_desktop_config.json', 'mcp.json', 'config.toml', 'settings.json', 'mcp_config.json', 'mcp-config.json', 'cline_mcp_settings.json',
 ]);
 
 /** Folder names the source joins into a path. */
 const FOLDERS = new Set([
   '..', '.saihm', 'exports', 'tenants', 'warm-start',
-  '.codex', '.config', '.cursor', '.gemini', 'AppData', 'Application Support', 'Claude', 'Code', 'Library', 'Roaming', 'User', 'config',
+  '.claude', '.cline', '.codex', '.config', '.copilot', '.cursor', '.gemini', 'AppData', 'Application Support', 'Claude', 'Code', 'Library', 'Roaming', 'User', 'config', 'data', 'settings',
 ]);
 
 /** Endings of a file beside another one: there while that one is written or loaded, its earlier lines, or add-client's copy of a settings file. */
-const BESIDE = new Set(['load', 'lock', 'tmp', 'saihm-tmp', '1', 'saihm-backup']);
+const BESIDE = new Set(['load', 'lock', 'tmp', 'saihm-lock', 'saihm-tmp', '1', 'saihm-backup']);
 
 const FILE_NAME = /^\.?[A-Za-z][\w-]*(?:[.-](?:<[a-z]+>|[\w-]+))*\.(?:bin|env|json|key|lock|ndjson|pending|toml|txt)(?:\.\d)?$/;
 

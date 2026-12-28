@@ -31,7 +31,6 @@ import {
   openSync,
   readdirSync,
   readSync,
-  renameSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
@@ -39,6 +38,7 @@ import { dirname, join as pathJoin } from 'node:path';
 import { concat, concatLP, fromHex, u32be, utf8 } from '@saihm/client-pro';
 import { WARM_START_FOLDER, assertTenantDirUnshared, ensureTenantDir, feedPathFor, resolveFeedRoot } from './erasure-feed.js';
 import { isoTime } from './change-feed.js';
+import { replaceFile } from './file-lock.js';
 
 /**
  * The statement this client adds to the offer it passes on in `saihm_status`: `features.warmStart.<member>` set to
@@ -569,7 +569,7 @@ export function writeLatestPayload(folder: WarmStartFolder, token: string, paylo
   }
   closeSync(tmpFd);
   try {
-    renameSync(tmp, pathJoin(folder.dir, name));
+    replaceFile(tmp, pathJoin(folder.dir, name));
   } catch (e) {
     try {
       unlinkSync(tmp);

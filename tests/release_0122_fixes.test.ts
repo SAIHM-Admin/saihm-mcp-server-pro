@@ -124,7 +124,7 @@ test('boot refuses a relative or space-led SAIHM_HOME or SAIHM_STATE_DIR, naming
           `under the working directory. Set ${name} to the full path of a directory (JSON settings do not expand ~), then ` +
           `start a new session. Any files an earlier version wrote under this setting are in the folder it names inside the working directory of the run that wrote them (a leading ~ there is a folder named ~)` +
           (name === 'SAIHM_HOME' ? ', your key among them' : '') +
-          `: move them into that directory first. This run's working directory: ${realpathSync(cwd)}`,
+          `: to go on with them, set ${name} to that folder's full path. This run's working directory: ${realpathSync(cwd)}`,
       );
       assert.deepEqual(readdirSync(cwd), [], `${JSON.stringify(env)}: nothing under the working directory`);
     }
@@ -146,7 +146,7 @@ test('a join never mints a key under a relative SAIHM_HOME', () => {
   try {
     const e = inDir(cwd, () => withEnv({ SAIHM_HOME: 'saihm-state' }, () => thrown(() => ensureSelfJoinIdentityEnv())));
     assert.ok(e instanceof SaihmConfigError, e.message);
-    assert.match(e.message, /^SAIHM_HOME is not a full path, so nothing is written there: .* then join again\. Any files an earlier version wrote under this setting are in the folder it names inside the working directory of the run that wrote them \(a leading ~ there is a folder named ~\), your key among them: move them into that directory first\. This run's working directory: .+$/);
+    assert.match(e.message, /^SAIHM_HOME is not a full path, so nothing is written there: .* then join again\. Any files an earlier version wrote under this setting are in the folder it names inside the working directory of the run that wrote them \(a leading ~ there is a folder named ~\), your key among them: to go on with them, set SAIHM_HOME to that folder's full path\. This run's working directory: .+$/);
     assert.deepEqual(readdirSync(cwd), [], 'no key, no folder, under the working directory');
     // Positive control: a full SAIHM_HOME mints there.
     const home = join(cwd, 'home');
@@ -189,7 +189,7 @@ test('export-identity refuses a relative SAIHM_HOME before writing the token and
       'saihm: not exported - SAIHM_HOME is not a full path, so nothing is written there: a relative path, or one that ' +
         'begins with a space, lands under the working directory. Set SAIHM_HOME to the full path of a directory (JSON ' +
         'settings do not expand ~), then export again. Any files an earlier version wrote under this setting are in the ' +
-        `folder it names inside the working directory of the run that wrote them (a leading ~ there is a folder named ~), your key among them: move them into that directory first. This run's working directory: ${realpathSync(cwd)}\n`,
+        `folder it names inside the working directory of the run that wrote them (a leading ~ there is a folder named ~), your key among them: to go on with them, set SAIHM_HOME to that folder's full path. This run's working directory: ${realpathSync(cwd)}\n`,
     );
     assert.deepEqual(readdirSync(cwd), [], 'nothing under the working directory');
     // Positive control: under a full SAIHM_HOME the same export is written there.

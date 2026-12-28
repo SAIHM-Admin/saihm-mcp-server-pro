@@ -106,6 +106,9 @@ async function rig(): Promise<Rig> {
       send(400, { error: 'unused' });
     })();
   });
+  // Server and client share this process, and a busy computer can hold it for longer than the 5 s after which a server closes a
+  // connection that is not used: the next call would then meet the closing.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const dir = mkdtempSync(join(tmpdir(), 'saihm-reissue-'));
   return {

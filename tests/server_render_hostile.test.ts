@@ -37,7 +37,6 @@ import { join as pathJoin } from 'node:path';
 const SEQ_ISOLATED_HOME = mkdtempSync(pathJoin(tmpdir(), 'saihm-home-'));
 process.on('exit', () => rmSync(SEQ_ISOLATED_HOME, { recursive: true, force: true }));
 
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import {
   deriveIdentity,
   encodeIdentityRecord,
@@ -48,6 +47,7 @@ import {
   encodeEnvelope,
 } from '@saihm/client-pro';
 import { MAX_SCALAR_CHARS, ABBREV_CHARS } from '../src/render_fence.js';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, '../src/server.ts');
@@ -150,9 +150,9 @@ function startMock(opts: MockOpts = {}): { server: Server; base: () => string } 
       req.on('data', (c) => (buf += c));
       req.on('end', () => cb(buf));
     };
-    if (req.method === 'GET' && url === '/api/onboard/challenge') {
+    if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
       lastNonce = Buffer.from(new Uint8Array(32).map((_, i) => (i * 7) & 0xff)).toString('hex');
-      return send(200, { nonce: lastNonce });
+      return send(200, { v: 2, nonce: lastNonce });
     }
     if (req.method === 'POST' && url === '/api/onboard') {
       return read((s) => {
@@ -162,14 +162,7 @@ function startMock(opts: MockOpts = {}): { server: Server; base: () => string } 
         } catch {
           return send(400, { error: 'bad_json' });
         }
-        let good = false;
-        try {
-          good =
-            b.nonce === lastNonce &&
-            ml_dsa65.verify(fromHex(b.signature ?? ''), fromHex(b.nonce ?? ''), fromHex(b.pubkey ?? ''));
-        } catch {
-          good = false;
-        }
+        const good = signedHere(b, req, 'sign-in', lastNonce);
         if (!good) return send(401, { error: 'bad_signature' });
         return send(201, {
           jwt: `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: b.pubkey, tier: 'PRO', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`,
@@ -368,8 +361,9 @@ test('a hostile field cannot forge a NEIGHBOUR LABEL on any receipt line', async
 
     const s = await callText(d, 5, 'saihm_status', {});
     assert.equal(s.isError, false, `status errored: ${s.text}`);
-    // 11 from 0.15.0: the local plan line, plan= and plan-from=.
-    assertLabelsIntact(s.text, 11, 'saihm_status');
+    // 10 from 0.18.0: agent, tier, custody, shards, sharing, epoch, this client's version, the local plan= and plan-from=, and
+    // erase-question=, which is this client's setting.
+    assertLabelsIntact(s.text, 10, 'saihm_status');
   });
 
   // AND AGAIN, SHORT — because the long fixture cannot reach every site it appears to test. `shardId`
@@ -387,7 +381,7 @@ test('a hostile field cannot forge a NEIGHBOUR LABEL on any receipt line', async
     assertLabelsIntact(m.text, 3, 'saihm_remember (short)');
 
     const s = await callText(d, 5, 'saihm_status', {});
-    assertLabelsIntact(s.text, 11, 'saihm_status (short)');
+    assertLabelsIntact(s.text, 10, 'saihm_status (short)');
   });
 });
 
@@ -413,8 +407,9 @@ test('saihm_status: hostile scalars cannot mint a line, and the identity is the 
   await withHostileServer({}, async (d) => {
     const r = await callText(d, 3, 'saihm_status', {});
     assert.equal(r.isError, false, `status errored: ${r.text}`);
-    // Four lines: the template composes `SAIHM Session`, an identity line, a metrics line and (0.15.0) the local plan line.
-    assertStructureIntact(r.text, { lines: 4, brackets: 0 }, 'saihm_status');
+    // Seven lines: the template composes `SAIHM Session`, an identity line, a metrics line, (0.18.0) this client's version,
+    // what the service said of the allowance and whether SAIHM asks before an erase, and (0.15.0) the local plan line.
+    assertStructureIntact(r.text, { lines: 7, brackets: 0 }, 'saihm_status');
     // The endpoint claimed the agent's identity hash was the payload. The agent's own identity is the
     // last value that should come from a party it does not trust — it is what others are told to pin.
     const me = deriveIdentity(fromHex(MASTER_HEX));
@@ -440,7 +435,7 @@ test('saihm_status: a non-numeric count degrades to a marker INSIDE a successful
     req.on('data', (c) => (buf += c));
     req.on('end', () => {
       const url = req.url ?? '';
-      if (url === '/api/onboard/challenge') return send(200, { nonce: '00'.repeat(32) });
+      if (url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '00'.repeat(32) });
       if (url === '/api/onboard') {
         const b = JSON.parse(buf) as { pubkey?: string };
         return send(201, {
@@ -489,7 +484,7 @@ test('saihm_status: a non-numeric count degrades to a marker INSIDE a successful
     assert.ok(!text.includes('-32602'), `the SDK replaced our text with a validation error: ${text}`);
     assert.match(text, /shards=\(malformed\)/);
     assert.match(text, /sharing=\(malformed\)/);
-    assert.match(text, /bfsi=\(malformed\)/);
+    assert.doesNotMatch(text, /bfsi/, 'a score no document explains is not in the text (0.18.0)');
     // A malformed value is reported as malformed on BOTH channels — never normalised into a
     // plausible one, and never disagreeing between the text and the structured output.
     assert.equal(r.result.structuredContent.activeShardCount, null);
@@ -527,7 +522,7 @@ test('saihm_status: a real ZERO is a count, and a fraction is not', async () => 
     req.on('data', (c) => (buf += c));
     req.on('end', () => {
       const url = req.url ?? '';
-      if (url === '/api/onboard/challenge') return send(200, { nonce: '00'.repeat(32) });
+      if (url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '00'.repeat(32) });
       if (url === '/api/onboard') {
         const b = JSON.parse(buf) as { pubkey?: string };
         return send(201, {
@@ -562,8 +557,8 @@ test('saihm_status: a real ZERO is a count, and a fraction is not', async () => 
     assert.ok(!/shards=\(malformed\)/.test(text), `zero is data, not absent data:\n${text}`);
     assert.match(text, /sharing=\(malformed\)/, `a fractional count must not render as a count:\n${text}`);
     assert.ok(!/sharing=2/.test(text), `2.5 must not be rendered, rounded or truncated:\n${text}`);
-    // bfsi is a ratio, not a count, so a zero there passes the looser `numOrNull` grammar and renders.
-    assert.match(text, /bfsi=0\.000/, `a zero ratio is still a ratio:\n${text}`);
+    // bfsi is a ratio, not a count, so a zero there passes the looser `numOrNull` grammar.
+    assert.equal(r.result.structuredContent.bfsi, 0, 'a zero ratio is still a ratio');
     assert.equal(r.result.structuredContent.activeShardCount, 0, 'both channels agree: zero');
     assert.equal(r.result.structuredContent.activeSharingContracts, null, 'both agree: not a count');
   } finally {
@@ -1065,7 +1060,7 @@ test('saihm_status: the numeric LENGTH guard is pinned at its boundary, in both 
     req.on('data', (c) => (buf += c));
     req.on('end', () => {
       const url = req.url ?? '';
-      if (url === '/api/onboard/challenge') return send(200, { nonce: '00'.repeat(32) });
+      if (url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '00'.repeat(32) });
       if (url === '/api/onboard') {
         const b = JSON.parse(buf) as { pubkey?: string };
         return send(201, {

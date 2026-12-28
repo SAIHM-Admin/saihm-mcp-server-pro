@@ -171,7 +171,7 @@ test('signing in through a redirect to another host names SAIHM_ENDPOINT_URL, no
   const otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
   const endpoint = createServer((req, res) => {
     if (req.method === 'GET' && (req.url ?? '').startsWith('/api/onboard/challenge'))
-      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ nonce: '12'.repeat(32) }));
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ v: 2, nonce: '12'.repeat(32) }));
     if (req.method === 'POST' && req.url === '/api/onboard') return void res.writeHead(307, { location: `${otherBase}/api/onboard` }).end();
     res.writeHead(404, { 'content-type': 'application/json' }).end('{}');
   });
@@ -197,7 +197,7 @@ test('signing in through a redirect to another host names SAIHM_ENDPOINT_URL, no
 });
 
 test('signing in, an answer that arrived but cannot be used names SAIHM_ENDPOINT_URL, never the network', async () => {
-  const nonce = JSON.stringify({ nonce: '34'.repeat(32) });
+  const nonce = JSON.stringify({ v: 2, nonce: '34'.repeat(32) });
   // One server per answer shape: the challenge is answered, then the sign-in POST gets the bad answer.
   const shapes: [string, (sock: import('node:net').Socket, isGet: boolean) => void][] = [
     ['600', (sock, isGet) => sock.end(isGet ? `HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${nonce.length}\r\nconnection: close\r\n\r\n${nonce}` : 'HTTP/1.1 600 Odd\r\ncontent-length: 0\r\nconnection: close\r\n\r\n')],
@@ -235,7 +235,7 @@ test('a 307 to another origin WITHOUT a body is followed (the sign-in challenge 
   const seen: { what: string; auth: string | undefined }[] = [];
   const other = createServer((req, res) => {
     seen.push({ what: `other ${req.method} ${req.url}`, auth: req.headers.authorization });
-    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ nonce: '56'.repeat(32) }));
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ v: 2, nonce: '56'.repeat(32) }));
   });
   await new Promise<void>((r) => other.listen(0, '127.0.0.1', () => r()));
   const otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;

@@ -24,7 +24,7 @@ const LEFT_OUT: Readonly<Record<string, string>> = {
 
 /** What the document puts in code type that is a value, not a name of this package's. */
 const VALUES = new Set([
-  '0', '1', 'off', 'put', 'latest', 'list', 'delete', 'first-lines', 'none', 'older', 'not-found', 'not-attested', 'PRO', 'PRO_FAST', '<id>',
+  '0', '1', 'off', 'ask', 'put', 'latest', 'list', 'delete', 'first-lines', 'none', 'older', 'not-found', 'not-attested', 'PRO', 'PRO_FAST', '<id>',
   '~/.saihm', 'tenants', 'exports', 'warm-start', 'https://saihm.net/mcp', '@saihm/mcp-server-pro', 'npm install @saihm/mcp-server-pro',
   'SaihmProClient.bootFromEnv()', 'SAIHM error [code]',
 ]);

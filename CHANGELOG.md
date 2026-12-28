@@ -2,6 +2,164 @@
 
 All notable changes to `@saihm/mcp-server-pro` are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.18.0] — 2026-12-28
+
+Thousands of memories now load on a new device, step by step. One command saves all your
+memories to a file of your own. And SAIHM's answers say more: how to go on when a search
+finds nothing, how much of your allowance is used, and which version runs. No tool added or
+removed.
+
+It arrives by itself when your AI client restarts: the README's
+[How to update](./README.md#how-to-update) says more. Versions before 0.18.0 work beside it
+today, with the same key.
+
+### Added
+- **All your memories in a file of your own.**
+  `npx -y @saihm/mcp-server-pro export-memories FILE` saves every memory of your key to one
+  new file, as plain text for you and for other programs. It asks before it reads any from
+  your plan's allowance, and never writes over a file.
+- **SAIHM can ask you before it erases.** With `SAIHM_ERASE_CONFIRM` at `1`, SAIHM shows you
+  which memory is meant and erases it when you type ERASE, where your AI app can show a
+  question. The README's setup blocks and new entries of `add-client` have it at `1`, and a new
+  join sets it, too. The setup you have stays as it is: add the setting to be asked there too, and set it to `0`
+  not to be asked.
+- **Your agent can save as you go.** With `SAIHM_AUTO_SAVE` at `1`, SAIHM tells your agent to
+  save what you decide or correct, and facts and notes for later, to say so in one line each
+  time, and never to save a secret. With `ask`, it is told to offer that first. The README's setup
+  blocks and new entries of `add-client` have it at `1`, and a new join sets it, too. The setup
+  you have stays as it is: from 0.17.0 or earlier, nothing changes until you add the setting. Each
+  save counts toward your plan's allowance, and once four fifths of its saves are used, your agent
+  is told so, one time in each session in which it saves
+  ([more](./README.md#what-your-agent-saves-by-itself)).
+- **What a join sets.** A join that creates your key writes `join-settings.json` beside it, with these
+  two settings for every app on that computer that uses the key and does not set them itself
+  ([more](./REFERENCE.md#joining-in-detail)). SAIHM writes it once and never changes it.
+- **Up to 20 memories in one erase.** `saihm_forget` takes several (`ids`), with one question
+  for all of them, and says what became of each.
+- **GitHub Copilot and Cline in one command.** `add-client` also takes `copilot` and
+  `cline`. `add-client vscode` now writes GitHub Copilot's file, which VS Code reads, and
+  says when VS Code's own `mcp.json` has an entry left to remove.
+- **The status says more.** *"Show my SAIHM status"* names the version that runs
+  (`client-version=`), how much of your plan's allowance is used, as the service last said it
+  in that session, and a SAIHM key in `~/.saihm` or your `SAIHM_HOME` other than the one in
+  use, whose memories are not shown (`other-key=`). An empty list names that key too.
+- **A file name for each identity record.** Given a folder, `identity-record` names the file
+  after the agent ID.
+
+### Changed
+- **Adding SAIHM starts with one short question** on macOS and Windows: whether you already
+  have a SAIHM identity. Your assistant keeps the other cases for itself. On Linux it still
+  asks about the home directory, too.
+- **Any number of memories on a new device.** A search reads what the device lacks step by
+  step and keeps each step, so what was read is not read again. Within about 40 seconds it
+  answers from the memories that are there, says how many it did not look at and why, and
+  goes on loading them, so the next search finds more. Before, all of them had to fit into
+  one answer.
+- **A search spares your allowance.** At saihm.net, a search that would use more than a
+  third of the reads your plan has left, or read several hundred memories on the free plan,
+  says so instead, with what to do. What a search looked at can then be read by its id without
+  using your allowance, as long as it has not changed.
+- **Finding by one distinctive word.** SAIHM's instructions now ask your agent to look here
+  before it asks you, with one distinctive word, then another. When no memory holds all the
+  words of a search, the answer says how many hold each one. An accented letter matches
+  whether it was typed as one character or as two (`cafe` still does not find `café`).
+- **Shorter instructions once you have joined.** Where there is a SAIHM identity, what SAIHM
+  tells your agent at the start no longer explains how to join. A tool that finds no memory
+  still says how.
+- **Signed for one address.** Each sign-in and each erase is now signed with your agent's own
+  key for the address it goes to, so neither can be used at another one. For an address whose
+  service does not take such a sign-in yet, nothing is signed, and the error names it.
+- **Erased stays erased.** When a memory is erased at saihm.net from now on, a save under its
+  id is refused, from every device and version. So is one under an id that was erased before
+  anything was saved there. Save the text as a new memory instead.
+- **`add-client` keeps what is there.** An entry of SAIHM's keeps its settings, its key and a
+  pinned version. New or there already, it takes the `SAIHM_*` settings you name in the
+  terminal: that is how to change one. A key itself or a ready-made sign-in is never taken.
+  An entry that would find no key is not written, and no backup is written over. A backup
+  can hold a key: delete those you no longer need, but keep a key that is nowhere else.
+- **Shared memories in fewer words.** A search names the 16 newest memories shared with you,
+  and how many there are. `sharesOnly` lists them all, and its text now names every one.
+- **The way on, in the message.** When the free allowance is used up, it gives the `upgrade`
+  command for the same key. When `upgrade` creates no checkout because a payment failed or a
+  renewal is not confirmed yet, it says that.
+- **`SAIHM_RECALL_CACHE=0` deletes the copy kept earlier** in `SAIHM_HOME`, at the first
+  search, list or save after a restart.
+- **What an old copy holds is not read again.** SAIHM takes the memories of the unencrypted
+  copy that a version before 0.16.0 kept into the encrypted one before it deletes it.
+- Plan names are taken in any letter case, and with spaces or hyphens: `pro-fast` is
+  `PRO_FAST`, and so is `"pro fast"`, in quotes in a terminal.
+- `@noble/post-quantum` 0.6.1, which `@saihm/client-pro` already brings, is now a dependency
+  of this package too.
+
+### For programs that use SAIHM
+- **Library searches.** `recall` and `recallWithShared` throw when they could not look at
+  every memory (`quota_hard_cap`, `memories_unreadable`, or what stopped the reading), where
+  they used to leave one out or fail as a whole. To take what is there, call
+  `recallWithShared` with `parts: true` and read `complete`. An aborted `signal` ends a search
+  at once.
+- **`saihm_recall`.** Read `complete`: a search can answer from a part of the memories. One
+  that would read too much, with none of them loaded, answers with the list
+  (`mode: "first-lines"`). `loadAll` can answer `still_loading`: call it again. An answer of
+  more than 8 MB is refused with `answer_too_large`: search with more words, or read one
+  memory by its `cellId`. Beside a search and `loadAll`, `shared` holds 16 pointers at most:
+  where `sharedTruncated` is true, page through `sharesOnly`.
+- **`saihm_forget`.** Where the question is on, an answer can be KEPT: it is an error, and that
+  memory was not erased. With several, one that was kept makes the whole answer an error while
+  others may be erased: read `results`. A blank `id` is refused.
+- **Texts.** An error text names a status only where an answer came, so "(status 0)" is gone,
+  and the status text no longer shows `bfsi`, `R` and `M`. The structured fields stay.
+- **A service of your own, or a test server.** It has to take the new sign-in. Until it does,
+  name its address in `SAIHM_OLD_SIGN_IN_ADDRESS` (in the library, `oldSignInAddress`).
+
+### Fixed
+- **Many calls at once through a proxy** share SAIHM's few connections from the first call
+  on. Before, each could open one of its own.
+- **A call that meets a connection just closed** is made once more, when nothing of it had
+  been sent.
+- **A memory that does not open** no longer ends a search: the answer comes from the others
+  and names it.
+- **`add-client` writes where the AI app looks**: in `CLAUDE_CONFIG_DIR` or
+  `GEMINI_CLI_HOME`, or in the `.config.json` of an older Claude Code. It waits for a
+  settings file that another program is writing, and keeps its owner and group.
+- **A list that comes back short** is asked for a second time before a memory it lacks is
+  taken for erased.
+- **A copy that another account left in the folder**, or a file that
+  `SAIHM_SEQ_STATE_PATH` names and that cannot be written, no longer stops a search. When
+  the disk is full, saving the copy of your memories leaves no part of a file behind.
+- **On Windows, a virus scanner or a second session** that has one of SAIHM's files open for a
+  moment no longer keeps SAIHM from saving it.
+
+### Capabilities changed since 0.17.0
+- Command: `export-memories`. `add-client` takes `copilot` and `cline`, and `identity-record`
+  takes a folder.
+- `saihm_recall` returns `complete`, `missing`, `reason`, `needNewer`, `words` and
+  `sharedTotal`.
+- `saihm_forget` takes `ids`, and `cellId` as another name for `id`. It returns `results`.
+- `saihm_status` returns `clientVersion`, `allowance`, `otherKey`, `eraseQuestion`,
+  `erasesUnanswered` and `autoSave`. `saihm_remember`, `saihm_recall`, `saihm_forget` and
+  `saihm_status` can return `saving`.
+- Settings: `SAIHM_ERASE_CONFIRM`, `SAIHM_AUTO_SAVE` and `SAIHM_OLD_SIGN_IN_ADDRESS`.
+  `add-client` also reads the apps' own `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME`, `COPILOT_HOME`,
+  `CLINE_MCP_SETTINGS_PATH`, `CLINE_DATA_DIR` and `CLINE_DIR`.
+- Files: `signin.<id>.json` holds the kept sign-in, and `session.<id>.json` that of older
+  versions.
+- Error codes: `still_loading`, `memories_unreadable`, `answer_too_large`, `erase_kept`,
+  `erase_unanswered`, `erase_changed`, `erase_not_tried`, `sign_in_not_offered`,
+  `address_not_known` and `older_sign_in`.
+- Library: `recallWithShared` takes `parts`, `readAll` and `withinMs`, and returns `complete`,
+  `missing`, `reason`, `tooMany`, `moreReads`, `failure`, `refused`, `notRead`, `needNewer`,
+  `words`, `announcementsOrder` and `announcementsTotal` (the new types `Unsearched` and
+  `TooManyReads`). `firstLines` returns `readsLeft` and `needNewer`, `listVersions` returns
+  `needNewer`, and `forget` takes `version`. The client has `stopLoading`, `allowance`,
+  `lookAt`, `sharedWith` and `signsErases`, and takes the option `oldSignInAddress`. A
+  recalled memory can carry `savedAt`, and a listed version `n`.
+
+### Documented
+- On Windows, keep `SAIHM_HOME` inside your own user folder: in a folder outside it, every user
+  of the computer can read the key. `identity-record --create` and `export-identity` say so
+  there now.
+- The README has *How to update* and *All your memories in a file of your own*.
+
 ## [0.17.0] — 2026-12-23
 
 A recall with no input is now a free list of your memories.
@@ -940,7 +1098,7 @@ tools' published schemas or structured results.
 - **A rate limit is named, with its wait.** A 429 that carries no error code, as
   the endpoint's own request limit sends it, was reported as `[unknown]`. It is now
   `rate_limited` and says how long to wait, from `retry-after` when the endpoint
-  gives whole seconds. A 429 with a code, such as the free tier's lifetime cap, is
+  gives whole seconds. A 429 with a code, such as the free tier's limit, is
   unchanged. The share events feed now also honors `retry-after` when a refusal of
   its poll names no wait in its body; the header never reached it before. Whatever
   wait the endpoint names, the feed waits at least one second: before, a wait of a few
@@ -2407,8 +2565,8 @@ it sees a different value.
 
 - **`llms-install.md`**, agent-oriented install instructions covering the
   `timeout` requirement, verification without side effects, and the two facts a
-  user must be told before `saihm_join` runs: it claims a one-time lifetime free
-  grant, and `~/.saihm/free-identity.key` is the only copy of their key. Now part
+  user must be told before `saihm_join` runs: it claims a limited free
+  allowance, and `~/.saihm/free-identity.key` is the only copy of their key. Now part
   of the published tarball.
 
 ### Changed
@@ -2530,9 +2688,9 @@ tools are unchanged.
 
 ### Added
 
-- **Free tier — self-serve, non-custodial activation.** `npx -y @saihm/mcp-server-pro free-join` (with `SAIHM_TIER=FREE`) activates a free, one-time lifetime memory allowance bound to your own key. A one-time GitHub device sign-in confirms a unique person; the provider token stays server-ephemeral and the client never holds it. `acquireFreeEntitlement()` exposes the same headless device flow to library callers, with an `onPrompt` callback for the user-code display.
+- **Free tier — self-serve, non-custodial activation.** `npx -y @saihm/mcp-server-pro free-join` (with `SAIHM_TIER=FREE`) activates a free, limited memory allowance bound to your own key. A one-time GitHub device sign-in confirms a unique person; the provider token stays server-ephemeral and the client never holds it. `acquireFreeEntitlement()` exposes the same headless device flow to library callers, with an `onPrompt` callback for the user-code display.
 - **`upgrade` subcommand.** `npx -y @saihm/mcp-server-pro upgrade [PRO|PRO_FAST|ENTERPRISE|ENTERPRISE_FAST]` prints a monthly checkout link bound to your identity; billing attaches to the same key, so every existing memory persists. `requestUpgradeUrl(tier)` for library callers.
-- **Advisory free-tier usage nags** via the `onQuotaNag` client option — a non-blocking heads-up as lifetime usage approaches its limit (fired at most once per call type and threshold). It never blocks a call.
+- **Advisory free-tier usage nags** via the `onQuotaNag` client option — a non-blocking heads-up as usage approaches its limit (fired at most once per call type and threshold). It never blocks a call.
 
 ## [0.1.8] — 2026-06-30
 
@@ -2587,6 +2745,7 @@ Initial public release.
 - API: `remember`, `recall`, `recallOne`, `forget`, `status`, `share`, `revokeShare`; `bootFromEnv()`; getters `agentIdHash`, `identityRecord`.
 - Endpoint hardening (HTTPS-only; loopback `http` permitted for local dev), signed monotonic anti-replay sequencing with optional mode-600 persistence, and a fully typed `SaihmEndpointError` surface.
 
+[0.18.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.18.0
 [0.17.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.17.0
 [0.16.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.16.0
 [0.15.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.15.0
@@ -2626,4 +2785,4 @@ Initial public release.
 [0.1.5]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.5
 [0.1.3]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.3
 [0.1.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.0
-[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.18.0...HEAD

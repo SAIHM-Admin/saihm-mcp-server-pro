@@ -46,7 +46,7 @@ interface Rig {
 async function rig(ttlS: number, namesRefusedPlan: boolean): Promise<Rig> {
   const r = { now: T0, ttlS, namesRefusedPlan, onboards: [], edge: [], expired: 0, limited: 0 } as unknown as Rig;
   const server: Server = createServer((req, res) => {
-    const url = (req.url ?? '').split('?')[0]!;
+    const url = req.url ?? '';
     const send = (status: number, body?: unknown, headers: Record<string, string> = {}): void => {
       res.writeHead(status, { 'content-type': 'application/json', ...headers });
       res.end(body === undefined ? undefined : JSON.stringify(body));
@@ -62,7 +62,7 @@ async function rig(ttlS: number, namesRefusedPlan: boolean): Promise<Rig> {
         }
         r.edge.push(r.now);
       }
-      if (req.method === 'GET' && url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       if (req.method === 'POST' && url === '/api/onboard') {
         const tier = String((JSON.parse(raw || '{}') as { tier?: unknown }).tier);
         const minute = Math.round((r.now - T0) / 60_000);

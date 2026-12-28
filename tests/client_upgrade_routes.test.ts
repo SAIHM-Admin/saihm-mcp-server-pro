@@ -41,7 +41,7 @@ interface Stub {
 async function stub(): Promise<Stub> {
   const s = { requests: [], checkouts: [] } as unknown as Stub;
   const server: Server = createServer((req, res) => {
-    const url = (req.url ?? '').split('?')[0]!;
+    const url = req.url ?? '';
     s.requests.push(`${req.method} ${url}`);
     const send = (status: number, body: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -56,7 +56,7 @@ async function stub(): Promise<Stub> {
       } catch {
         /* not JSON */
       }
-      if (req.method === 'GET' && url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       if (req.method === 'POST' && url === '/api/stripe/checkout') {
         s.checkouts.push(String(b.tier));
         if (b.tier !== 'PRO' && b.tier !== 'PRO_FAST') return send(400, { error: 'bad_tier' });

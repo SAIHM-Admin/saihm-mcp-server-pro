@@ -73,7 +73,7 @@ async function bridge(init: Partial<Bridge> = {}): Promise<Bridge> {
     req.on('data', (c) => (raw += c));
     req.on('end', () => {
       const url = req.url ?? '';
-      if (req.method === 'GET' && url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       let j: Record<string, any> = {};
       try {
         j = JSON.parse(raw);
@@ -154,7 +154,7 @@ const seedPlan = (home: string, tier: string, paymentMethod: string): void => {
 };
 /** A default key file in `home`: the identity whose sign-in is kept between sessions (0.14.3). */
 const defaultKey = (home: string, hex: string): void => writeFileSync(join(home, 'free-identity.key'), hex + '\n', { mode: 0o600 });
-const sessionKept = (home: string): boolean => readdirSync(home).some((n) => n.startsWith('session.'));
+const sessionKept = (home: string): boolean => readdirSync(home).some((n) => n.startsWith('signin.'));
 const quietly = async <T>(fn: () => Promise<T>): Promise<T> => {
   const write = process.stderr.write.bind(process.stderr);
   process.stderr.write = (() => true) as typeof process.stderr.write;
@@ -325,7 +325,7 @@ test('F3 (K1 adapted) settings name the plan the key has on another payment meth
   const b = await bridge({ sub: { tier: 'PRO', method: 'paystack' }, railStrict: true });
   await withEnv(b, { SAIHM_MASTER_SECRET_HEX: HEX('b7'), SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' }, async () => {
     const c = SaihmProClient.bootFromEnv();
-    const said = "This key's PRO plan is paid through paystack: set SAIHM_PAYMENT_METHOD to paystack, or remove SAIHM_TIER and SAIHM_PAYMENT_METHOD to let SAIHM pick the plan.";
+    const said = "This key's PRO plan is paid through paystack: set SAIHM_PAYMENT_METHOD to paystack, or SAIHM_TIER to FREE, and SAIHM finds the plan.";
     const e = await refusal(() => c.status());
     assert.equal(e.message, `SAIHM could not sign in (verification_failed: no_active_subscription). ${said}`);
     assert.doesNotMatch(e.message, /your settings say|Check that SAIHM_TIER/);
@@ -375,7 +375,7 @@ test('the new plan messages render whole through the error fence and the status 
   await withEnv(method, { SAIHM_MASTER_SECRET_HEX: HEX('c1'), SAIHM_TIER: 'ENTERPRISE_FAST', SAIHM_PAYMENT_METHOD: 'stripe' }, async () => {
     const c = SaihmProClient.bootFromEnv();
     const e = await refusal(() => c.status());
-    assert.match(e.message, /set SAIHM_PAYMENT_METHOD to paystack, or remove SAIHM_TIER and SAIHM_PAYMENT_METHOD to let SAIHM pick the plan\.$/);
+    assert.match(e.message, /set SAIHM_PAYMENT_METHOD to paystack, or SAIHM_TIER to FREE, and SAIHM finds the plan\.$/);
     whole(e, 'payment method mismatch');
     assert.equal(statusNote(c.plan?.note ?? ''), c.plan?.note);
   });
@@ -482,7 +482,7 @@ test('K4 an upgrade marker older than a day no longer stops a FREE sign-in from 
     assert.ok(sessionKept(home), 'kept: the marker is stale');
     const fresh = Date.now() / 1000;
     utimesSync(marker, fresh, fresh);
-    rmSync(join(home, readdirSync(home).find((n) => n.startsWith('session.'))!));
+    rmSync(join(home, readdirSync(home).find((n) => n.startsWith('signin.'))!));
     const c = SaihmProClient.bootFromEnv();
     await c.status();
     assert.equal(sessionKept(home), false, 'a fresh marker: not kept (positive control)');
@@ -684,7 +684,7 @@ test("KX1 an upgrade marker owned by another user never holds a FREE sign-in bac
       proc.getuid = realGetuid;
     }
     assert.equal(sessionKept(home), true, "kept: another user's marker is ignored");
-    rmSync(join(home, readdirSync(home).find((n) => n.startsWith('session.'))!));
+    rmSync(join(home, readdirSync(home).find((n) => n.startsWith('signin.'))!));
     await SaihmProClient.bootFromEnv().status();
     assert.equal(sessionKept(home), false, 'the same marker, its own user\'s, holds the sign-in back (positive control)');
   });

@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.SAIHM-Admin/saihm-mcp-server-pro",
-  "description": "Free-to-start portable memory for AI agents: encrypted, shareable, provably erased. Add SAIHM.",
+  "description": "A memory service for AI agents that encrypts each memory on the machine where the agent runs.",
   "websiteUrl": "https://saihm.net",
   "repository": {
     "url": "https://github.com/SAIHM-Admin/saihm-mcp-server-pro",
     "source": "github"
   },
-  "version": "0.17.0",
+  "version": "0.18.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@saihm/mcp-server-pro",
-      "version": "0.17.0",
+      "version": "0.18.0",
       "transport": {
         "type": "stdio"
       },
@@ -23,6 +23,22 @@
           "isRequired": false,
           "format": "string",
           "default": "https://saihm.net/mcp"
+        },
+        {
+          "name": "SAIHM_ERASE_CONFIRM",
+          "description": "Set to 1, SAIHM asks before it erases a memory, where the AI app can show a question: it shows the memory, and the user types ERASE. With 0 it erases when the agent asks, as a job that runs on its own needs it. Unset, what the join that made the key set counts, or else as with 0. Read when the server starts.",
+          "isRequired": false,
+          "format": "string",
+          "choices": ["1", "0"],
+          "default": "1"
+        },
+        {
+          "name": "SAIHM_AUTO_SAVE",
+          "description": "Set to 1, SAIHM tells the agent to save as the user goes: decisions, corrections, facts and notes for later, never a secret, with one line each time that says so. With ask, it tells the agent to offer that first. With 0 it says nothing about saving, as a job that runs on its own or an app for other people needs it. Unset, what the join that made the key set counts, or else as with 0. Each save counts toward the plan's allowance. Read when the server starts.",
+          "isRequired": false,
+          "format": "string",
+          "choices": ["1", "ask", "0"],
+          "default": "1"
         },
         {
           "name": "SAIHM_SELF_JOIN",
@@ -65,7 +81,7 @@
         },
         {
           "name": "SAIHM_EPHEMERAL_HOME",
-          "description": "Set it (e.g. 1) where the home directory is discarded at session end, or is a CI runner's home that later jobs can reach: the join then refuses to create a key, and SAIHM keeps no recall copy and no sign-in there. A copy or sign-in already written there stays until you delete it: the recall.* and session.* files in SAIHM_HOME (~/.saihm by default). 0 declares a home that is kept and that only you use, and overrides the host's own signal. Unset: detected where the host or CI runner says so (the REFERENCE lists the markers).",
+          "description": "Set it (e.g. 1) where the home directory is discarded at session end, or is a CI runner's home that later jobs can reach: the join then refuses to create a key, and SAIHM keeps no recall copy and no sign-in there. A copy or sign-in already written there stays until you delete it: the recall.*, signin.* and session.* files in SAIHM_HOME (~/.saihm by default). 0 declares a home that is kept and that only you use, and overrides the host's own signal. Unset: detected where the host or CI runner says so (the REFERENCE lists the markers).",
           "isRequired": false,
           "format": "string"
         },

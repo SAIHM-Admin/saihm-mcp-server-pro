@@ -271,11 +271,14 @@ test('a recall the host cancelled gave the agent nothing, so an edit from the ol
     const cellId = (await A.call('saihm_remember', { content: 'guest list v1' })).structured.cellId as string;
     assert.equal((await A.call('saihm_recall', { loadAll: true })).structured.count, 1, 'setup: A was shown version 1');
     await B.call('saihm_recall', { cellId });
-    await B.call('saihm_remember', { content: 'guest list v2 from B', cellId });
-    for (const [what, args, hold] of [
-      ['a recall of everything', { loadAll: true }, 'holdMany'],
-      ['a read by cellId', { cellId }, 'holdOne'],
+    let v = 1;
+    for (const [what, args, hold, counted] of [
+      ['a recall of everything', { loadAll: true }, 'holdMany', 1],
+      ['a read by cellId', { cellId }, 'holdOne', 1],
+      ['a read by cellId that the copy answers', { cellId }, 'holdList', 0],
     ] as const) {
+      // For the last one, version 3 is in A's copy from the read before it, though A was never given it.
+      if (counted > 0) await B.call('saihm_remember', { content: `guest list v${++v} from B`, cellId });
       const { arrived, release } = holdNext(ep, hold);
       const reads = ep.reads();
       const sent = A.send('saihm_recall', args);
@@ -286,13 +289,13 @@ test('a recall the host cancelled gave the agent nothing, so an edit from the ol
       await A.call('saihm_status', {}); // answered after the cancellation was read
       release();
       await A.call('saihm_status', {});
-      assert.equal(ep.reads() - reads, 1, `${what}: setup: the read did happen`);
+      assert.equal(ep.reads() - reads, counted, `${what}: setup: what it read`);
       refused(await A.call('saihm_remember', { content: 'guest list v1 + added on A', cellId }));
       assert.equal(answered, false, `${what}: setup: its answer was never given`);
     }
-    assert.equal(ep.writes.at(-1), `${cellId}@2`);
-    assert.match((await A.call('saihm_recall', { query: 'guest' })).text, /seq=2 \| guest list v2 from B/);
-    assert.equal((await A.call('saihm_remember', { content: 'guest list v2 from B + added on A', cellId })).structured.seq, '3');
+    assert.equal(ep.writes.at(-1), `${cellId}@3`);
+    assert.match((await A.call('saihm_recall', { query: 'guest' })).text, /seq=3 \| guest list v3 from B/);
+    assert.equal((await A.call('saihm_remember', { content: 'guest list v3 from B + added on A', cellId })).structured.seq, '4');
   } finally {
     await A.stop();
     await B.stop();
@@ -315,7 +318,7 @@ test('baseSeq as hosts fill it in: blank is left out, one with no cellId or that
     const alone = await A.call('saihm_remember', { content: 'a new memory', baseSeq: '4' });
     assert.equal(
       alone.text,
-      'SAIHM error [invalid_input] (status 0): baseSeq is the seq of the version your edit starts from, a whole number as a recall ' +
+      'SAIHM error [invalid_input]: baseSeq is the seq of the version your edit starts from, a whole number as a recall ' +
         'shows it, and goes with cellId. Nothing was saved.',
     );
     for (const baseSeq of ['five', '-5', 5.5, {}, true]) {

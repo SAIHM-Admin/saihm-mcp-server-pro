@@ -75,10 +75,13 @@ async function measured<T>(ep: CopyEndpoint, fn: () => Promise<T>): Promise<{ va
   const value = await fn();
   return { value, requests: ep.log.slice(l), reads: ep.reads() - r };
 }
-/** Run `during` once the next answer to a recall of many memories is computed, before it is sent. */
-function overtake(ep: CopyEndpoint, during: () => Promise<unknown>): void {
-  ep.holdMany = async () => {
-    ep.holdMany = undefined;
+/**
+ * Run `during` once the next answer that brings memories is computed, before it is sent; or, for a search with nothing to
+ * read, the answer that says what others share.
+ */
+function overtake(ep: CopyEndpoint, during: () => Promise<unknown>, hold: 'holdMany' | 'holdPointers' = 'holdMany'): void {
+  ep[hold] = async () => {
+    ep[hold] = undefined;
     await during();
   };
 }
@@ -384,9 +387,36 @@ describe('several sessions on one device', () => {
         return waits;
       };
       const first = await searched(1);
-      assert.ok(first <= 351 && took > 34_000 && took < 45_000, `longer than the 30 seconds one request may take, looking each 100 ms (${first} looks, ${took} ms)`);
+      assert.ok(first <= 651 && took > 64_000 && took < 75_000, `longer than a step may take that is asked for a second time, looking each 100 ms (${first} looks, ${took} ms)`);
       assert.equal(await searched(2), 0);
       assert.ok(existsSync(`${copy}.load`), "the holder's lease is left alone");
+    } finally {
+      [globalThis.setTimeout, Date.now] = [wait, clock];
+      await ep.close();
+    }
+  });
+
+  it('one whose memories keep coming is waited for as long as they come, and no longer than until the last is here', async () => {
+    const ep = await copyEndpoint();
+    feed(true);
+    const [wait, clock] = [globalThis.setTimeout, Date.now];
+    try {
+      const copy = newPath();
+      const left = await elsewhere(ep, 4);
+      const [c, loads] = [session(ep, copy), session(ep, copy)];
+      writeFileSync(`${copy}.load`, `${process.pid} ${clock()} 0011223344556677 ${hostname()}`);
+      let waited = 0;
+      // Its waits pass at once, and the clock moves on by them. The session that loads brings one memory each 40 seconds.
+      globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+        if (ms !== 100) return wait(fn, ms);
+        waited += ms;
+        utimesSync(`${copy}.load`, new Date(Date.now()), new Date(Date.now()));
+        return wait(waited % 40_000 === 0 && left.length > 0 ? () => void loads.recallOne(left.pop()!).then(fn) : fn, 0);
+      }) as typeof setTimeout;
+      Date.now = () => clock() + waited;
+      const r = await measured(ep, () => c.recall());
+      assert.deepEqual([r.value.length, r.reads, r.requests.filter((x) => x.startsWith('step('))], [4, 4, []], 'the other session read them all');
+      assert.equal(waited, 160_000);
     } finally {
       [globalThis.setTimeout, Date.now] = [wait, clock];
       await ep.close();
@@ -798,7 +828,7 @@ describe('an erasure that this device hears of late', () => {
           await A.recall();
         }
         await new Promise((r) => setTimeout(r, 5)); // another line than the one before it
-        overtake(ep, async () => line(x!));
+        overtake(ep, async () => line(x!), known ? 'holdPointers' : 'holdMany'); // held here already, it is not asked for
         // The line may be of an erasure made during this search, so the search leaves the memory out.
         assert.equal(texts(await A.recall()).get(x!), undefined, `${known}`);
         assert.ok(!onFile(copy).has(x!), 'not written while the line may be of this version');
@@ -856,7 +886,7 @@ describe('a search overtaken by what this session does meanwhile', () => {
         });
         const r = await measured(ep, () => c.recall());
         assert.deepEqual([...texts(r.value).keys()].sort(), [...ids, mine].sort());
-        assert.equal(r.reads, missing + 2, 'the two reads by id are reads of their own');
+        assert.equal(r.reads, missing + (kind === 'a file with some of them' ? 1 : 2), 'a read by id is a read of its own, unless the copy has the memory');
         const again = await measured(ep, () => c.recall());
         assert.deepEqual([again.reads, again.value.length], [0, ids.length + 1]);
 
@@ -1047,7 +1077,7 @@ describe('a search overtaken by what this session does meanwhile', () => {
     }
   });
 
-  it('an erasure says so when the copy file is there, cannot be read, and may hold the memory', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  it('an erasure says so when the copy file is there, cannot be read just now, and may hold the memory', async () => {
     const ep = await copyEndpoint();
     feed(true);
     try {
@@ -1055,13 +1085,13 @@ describe('a search overtaken by what this session does meanwhile', () => {
       const W = session(ep, copy);
       for (const before of ['nothing', 'a list', 'a search']) {
         const x = await saved(W, `to erase after ${before}`);
-        fs.chmodSync(copy, 0o000);
-        const A = session(ep, copy);
-        if (before === 'a list') await A.firstLines();
-        if (before === 'a search') await A.recall();
-        const done = await A.forget(x);
-        assert.deepEqual([done.complete, done.localCacheResidual?.includes(copy)], [true, true], before);
-        fs.chmodSync(copy, 0o600);
+        await failing('readFileSync', copy, async () => {
+          const A = session(ep, copy);
+          if (before === 'a list') await A.firstLines();
+          if (before === 'a search') await A.recall();
+          const done = await A.forget(x);
+          assert.deepEqual([done.complete, done.localCacheResidual?.includes(copy)], [true, true], before);
+        });
         assert.ok(onFile(copy).has(x), 'setup: it is still there');
         await session(ep, copy).firstLines();
         assert.ok(!onFile(copy).has(x), 'and the next list takes it out');
@@ -1225,11 +1255,11 @@ describe('a search overtaken by what this session does meanwhile', () => {
         await stored;
         await erasedElsewhere(ep, id);
         const during = async (): Promise<void> => {
-          [ep.holdMany, ep.holdList] = [undefined, undefined];
+          [ep.holdPointers, ep.holdList] = [undefined, undefined];
           answer();
           await save;
         };
-        ep[search ? 'holdMany' : 'holdList'] = during;
+        ep[search ? 'holdPointers' : 'holdList'] = during; // a search with nothing to read asks for the list and for shares
         const l = search ? undefined : await A.firstLines();
         const named = l === undefined ? [...texts(await A.recall()).keys()] : l.kind === 'list' ? l.rows.map((r) => r.cellId) : [];
         assert.ok(named.length > 0 && !named.includes(id));
@@ -1301,7 +1331,8 @@ describe('a search overtaken by what this session does meanwhile', () => {
       await saved(A, 'v2', x);
       const refused = (e: unknown): boolean => e instanceof SaihmEndpointError && e.code === 'stale_cell';
       ep.oneFault = () => ({ status: 200, body: v1 });
-      await assert.rejects(B.recallOne(x), refused, 'a read by id');
+      await assert.rejects(session(ep, copy).recallOne(x), refused, 'a read by id');
+      assert.equal((await B.recallOne(x))?.plaintext, 'v2', 'after a search the list says which one is the newest, and the copy has it');
       const service = B as unknown as Asks;
       const call = service.call.bind(B);
       service.call = async (method, params) =>
@@ -1337,11 +1368,12 @@ describe('a search overtaken by what this session does meanwhile', () => {
         const service = B as unknown as Asks;
         const call = service.call.bind(B);
         service.call = async (method, params) => {
-          if (method !== 'saihm_recall' || params.listOnly === true) return call(method, params);
+          const brings = search ? Array.isArray(params.cellIds) && params.cellIds.length > 0 : params.listOnly !== true;
+          if (method !== 'saihm_recall' || !brings) return call(method, params);
           service.call = call;
           writeFileSync(copy, old.file); // the copy as it was before the edit
           await saved(B, "B's own"); // takes it in
-          return search ? { mode: 'delta', added: [old.row], liveCellIds: [x] } : old.row;
+          return search ? { mode: 'step', cells: [old.row], gone: [], unreadable: [], stopped: 'end', left: null } : old.row;
         };
         await assert.rejects(
           search ? B.recall() : B.recallOne(x),

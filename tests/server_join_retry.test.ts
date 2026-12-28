@@ -34,7 +34,7 @@ test('a join stopped while it waits for approval leaves its key, and joining aga
     req.on('end', () => {
       const send = (s: number, b: unknown) => void res.writeHead(s, { 'content-type': 'application/json' }).end(JSON.stringify(b));
       const route = `${req.method} ${req.url}`;
-      if (route === 'GET /api/onboard/challenge') return send(200, { nonce: '22'.repeat(32) });
+      if (route === 'GET /api/onboard/challenge?v=2') return send(200, { v: 2, nonce: '22'.repeat(32) });
       if (route === 'POST /api/free-onboard/start')
         return send(200, { flowId: 'flow-r', userCode: 'RTRY-0001', verificationUri: 'https://device.test/activate', expiresIn: 900, interval: 1 });
       if (route === 'POST /api/free-onboard/claim') {

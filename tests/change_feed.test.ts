@@ -11,7 +11,7 @@ import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ChangeFeedWriter, isoTime } from '../src/change-feed.ts';
-import { FileLease, withFileLock } from '../src/file-lock.ts';
+import { FileLease, removeFile, withFileLock } from '../src/file-lock.ts';
 import { buildFeedLine, tenantDirIsOurs, PREDECESSOR_SUFFIX } from '../src/erasure-feed.ts';
 import { readShareStates, writeShareStates } from '../src/share-states-file.ts';
 import type { OwnAnswer, ShareStates } from '../src/share-events.ts';
@@ -689,6 +689,27 @@ test('the per-operation lock keeps its rule: a dead holder is taken over at once
     utimesSync(lock, new Date(Date.now() - 2_000), new Date(Date.now() - 2_000));
     assert.equal(withFileLock(lock, 0, () => 'ran'), 'ran', 'a malformed lock past its grace');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a lock that another writer has taken over meanwhile is let be by the one that had it', () => {
+  const lock = join(mkdtempSync(join(tmpdir(), 'saihm-lock-')), 'a.lock');
+  assert.equal(withFileLock(lock, 0, () => (writeFileSync(lock, 'theirs'), 'ran')), 'ran');
+  assert.equal(readFileSync(lock, 'utf8'), 'theirs');
+});
+
+test('a file that is not there counts as removed where its folder is there; with its folder gone, as on a stick that was pulled out, it stays', () => {
+  const drive = join(mkdtempSync(join(tmpdir(), 'saihm-drive-')), 'stick');
+  mkdirSync(drive);
+  const file = join(drive, 'a');
+  for (const there of [true, false]) {
+    if (there) writeFileSync(file, 'x');
+    assert.deepEqual([removeFile(file), existsSync(file)], [true, false]);
+  }
+  writeFileSync(file, 'x');
+  renameSync(drive, `${drive} pulled out`);
+  assert.equal(removeFile(file), false);
+  renameSync(`${drive} pulled out`, drive);
+  assert.equal(existsSync(file), true);
 });
 
 test('a lock that is there but cannot be read is held: the per-operation lock gives up at its deadline, the lease waits', (t) => {

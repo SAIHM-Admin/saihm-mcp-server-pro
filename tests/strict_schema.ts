@@ -2,7 +2,7 @@
 // convert an MCP schema to it): every property required, no other property allowed, at every level. Such a host cannot
 // leave a field out; it can only send what the schema allows. The blank choice of a field is what the host sends when the
 // model does not choose it: an enum's "default", "" for any other string (it must match a pattern), false for a
-// boolean, and an object of blanks for an object. Not a test file: the tests that use it import it.
+// boolean, an empty list for a list, and an object of blanks for an object. Not a test file: the tests that use it import it.
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 
 type Schema = { type?: string; properties?: Record<string, Schema>; required?: string[]; enum?: unknown[]; pattern?: string; [k: string]: unknown };
@@ -17,6 +17,7 @@ export function strictSchema(s: Schema): Schema {
 /** The blank choice of one field: an enum's leave-it choice, "default" from 0.15.0, where it offers one. */
 export function blankChoice(s: Schema): unknown {
   if (s.type === 'boolean') return false;
+  if (s.type === 'array') return [];
   if (Array.isArray(s.enum) && s.enum.includes('default')) return 'default';
   if (s.type === 'object') return Object.fromEntries(Object.entries(s.properties ?? {}).map(([k, v]) => [k, blankChoice(v)]));
   return '';

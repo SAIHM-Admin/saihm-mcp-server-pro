@@ -7,10 +7,10 @@
  * is not older than the file's, so a process that has not had an answer yet never overwrites one that has.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join as pathJoin } from 'node:path';
 import { ErasureFeedError, SHARE_STATES_FILENAME, resolveFeedRoot, tenantDirIsOurs } from './erasure-feed.js';
-import { withFileLock } from './file-lock.js';
+import { replaceFile, whenLetGo, withFileLock } from './file-lock.js';
 import type { FeedStopped, ShareStateEntry, ShareStates, ShareStatus } from './share-events.js';
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -48,7 +48,7 @@ export function writeShareStates(path: string, s: ShareStates): 'written' | 'kep
     const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
     writeFileSync(tmp, shareStatesDocument(s), { mode: 0o600, flag: 'wx' });
     try {
-      renameSync(tmp, path);
+      replaceFile(tmp, path);
     } catch (e) {
       try { unlinkSync(tmp); } catch { /* already gone */ }
       throw e;
@@ -57,10 +57,16 @@ export function writeShareStates(path: string, s: ShareStates): 'written' | 'kep
   });
 }
 
-/** The `asOf` in the file as milliseconds: undefined when there is no readable file, null when it has no `asOf`. */
+const nodeCode = (e: unknown): unknown => (e as NodeJS.ErrnoException | undefined)?.code;
+
+/** The `asOf` in the file as milliseconds: undefined when there is no file, or, except on Windows, none that can be read; null when it has no `asOf`. */
 function fileAsOf(path: string): number | null | undefined {
   let doc: unknown;
-  try { doc = JSON.parse(readFileSync(path, 'utf8')); } catch { return undefined; }
+  try { doc = JSON.parse(whenLetGo(() => readFileSync(path, 'utf8'))); } catch (e) {
+    // On Windows another program can hold it so that nobody reads it: it is there, and may be the later one.
+    if (process.platform === 'win32' && !(e instanceof SyntaxError) && nodeCode(e) !== 'ENOENT') throw e;
+    return undefined;
+  }
   const asOf = doc && typeof doc === 'object' ? (doc as { asOf?: unknown }).asOf : undefined;
   if (typeof asOf !== 'string') return null;
   const t = Date.parse(asOf);

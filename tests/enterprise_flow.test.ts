@@ -97,6 +97,7 @@ test('P03: identity-record --create writes a mode-600 key and its mark, prints t
     const mark = join(h, `enterprise.${agent.slice(0, 16)}.json`);
     assert.equal(statSync(mark).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(readFileSync(mark, 'utf8')), { kind: 'saihm-enterprise-mark', version: 1, agentIdHash: agent });
+    assert.ok(!existsSync(join(h, 'join-settings.json')), 'a join alone sets something for its computer');
     assert.match(made.stderr, /plan owner/);
     assert.match(made.stderr, new RegExp(`enterprise\\.${agent.slice(0, 16)}\\.json in SAIHM_HOME; delete that file`));
     const again = await cli(['identity-record'], envFor(h, rig.base + '/mcp'));

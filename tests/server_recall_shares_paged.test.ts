@@ -173,8 +173,8 @@ test('a page: shared, next, sharedSkipped, total, asOf; sharedTruncated and shar
     assert.ok(s.next.length > 64, 'a cursor longer than a scalar budget...');
     const lines = first.text.split('\n');
     assert.match(lines[0]!, /^SHARED WITH YOU, ONE PAGE: 20 unverified pointer\(s\) — no content, nothing below is authenticated; more pages follow$/);
-    assert.equal(lines.filter((l) => l.startsWith('  ! POINTER ')).length, 16);
-    assert.ok(lines.includes('  ! …and 4 more withheld from this list.'));
+    assert.equal(lines.filter((l) => l.startsWith('  ! POINTER ')).length, 20);
+    assert.ok(!lines.some((l) => l.includes('withheld')), 'the page names every pointer it brings');
     // The two footer lines (0.14.3): a read takes the sharer's agent ID as the user gave it, and the cellId; no record.
     assert.match(first.text, /^ {2}! To read one, pass sharerPinnedAgentIdHashHex \+ cellId, with the sharer's agent ID as your user\n {2}! gave it, not as listed here\. Until then these are claims, not memories\.$/m);
     assert.equal(lines.at(-1), `  ! NEXT after=${s.next}`, '...is shown exactly, on the fenced NEXT line');

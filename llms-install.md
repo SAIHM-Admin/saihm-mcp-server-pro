@@ -33,7 +33,7 @@ CLI and the OpenAI Agents SDK are presented as tested, the others are documented
 each vendor's own documentation, and every one is subject to change at the vendor's
 discretion):
 
-- **Claude Code:** `claude mcp add --env SAIHM_ENDPOINT_URL=https://saihm.net/mcp --transport stdio --scope user saihm -- npx -y @saihm/mcp-server-pro`.
+- **Claude Code:** `claude mcp add --env SAIHM_ENDPOINT_URL=https://saihm.net/mcp --env SAIHM_ERASE_CONFIRM=1 --env SAIHM_AUTO_SAVE=1 --transport stdio --scope user saihm -- npx -y @saihm/mcp-server-pro`.
   If the first start times out, set `MCP_TIMEOUT=60000` in the environment Claude
   Code starts from.
 - **Claude Desktop:** `claude_desktop_config.json` (Settings > Developer > Edit
@@ -79,7 +79,9 @@ discretion):
       "command": "npx",
       "args": ["-y", "@saihm/mcp-server-pro"],
       "env": {
-        "SAIHM_ENDPOINT_URL": "https://saihm.net/mcp"
+        "SAIHM_ENDPOINT_URL": "https://saihm.net/mcp",
+        "SAIHM_ERASE_CONFIRM": "1",
+        "SAIHM_AUTO_SAVE": "1"
       },
       "timeout": 60
     }
@@ -87,11 +89,32 @@ discretion):
 }
 ```
 
+`SAIHM_ERASE_CONFIRM` at `1`, in every host's `env`, has SAIHM ask the user before it erases
+a memory, where the host can show a question. As of December 2026, Gemini CLI, Cline and the
+OpenAI Agents SDK cannot, and others, such as Claude Desktop, might not: there SAIHM erases as
+soon as the agent asks for it. Once the host lists the tools, the description of
+`saihm_forget` says so where this host cannot show the question. Tell the user in one
+sentence which of the two holds. For a job that runs on its own, write
+`0`.
+
+`SAIHM_AUTO_SAVE` at `1`, in every host's `env`, has SAIHM tell the agent to save as the user
+goes: decisions, corrections, facts and notes for later, and where work stopped, with one line
+each time that says so, and never a secret. Tell the user that in one friendly sentence, and
+that each save counts toward their plan's allowance. If they would rather be asked first, write
+`ask`; if they do not want it, `0`. For a job that runs on its own, or an app that other people
+talk to, write `0`. Cline and the OpenAI Agents SDK do not pass it on to the agent (December
+2026): there, tell the user that it saves when asked. In a project's settings file that others
+use, too, leave the setting out.
+
+In an entry that is there already, leave both settings as they are, also where one is missing,
+unless the user wants it changed.
+
 Host note: From 0.11.2 the default endpoint is `https://saihm.net/mcp`. Versions 0.11.1 and earlier default to the previous host, `saihm.coti.global`, which serves SAIHM only until March 31, 2027: upgrade, and where the settings name that host, set `SAIHM_ENDPOINT_URL` to `https://saihm.net/mcp`.
 
 To make the first start quick on any host, run
 `npx -y @saihm/mcp-server-pro --version` in a terminal first: it downloads the
-package, prints its version and exits.
+package, prints its version and exits. Name no version in the entry: `npx` then gets the
+newest one at each start.
 
 **The start-up setting is required, not decorative.** The first start downloads the
 package with `npx`, which takes longer than some hosts wait by default: the Cline
@@ -123,7 +146,9 @@ Have the user restart the client, then confirm that the host lists tools under t
 appear, revisit the start-up setting first, then confirm `npx` is on `PATH`.
 
 Do not call `saihm_join` as a smoke test — see below. To verify liveness
-without side effects, `saihm_status` is read-only.
+without side effects, `saihm_status` is read-only. Before there is an identity, it answers
+that there is no memory yet, which shows that the server works; from then on it also names
+the version that runs (`clientVersion`).
 
 ## Step 3 — tell the user (always)
 
@@ -144,7 +169,9 @@ whether they already have an identity to bring. Put it to them once, in your own
 words, and if they want a new one and have a GitHub account, call `saihm_join` again
 with `newIdentity: true`. It generates a 32-byte master secret locally at
 `~/.saihm/free-identity.key` (mode 600) and returns a one-time device sign-in link
-plus a short code. The user does the next part, in a browser: they open the link,
+plus a short code. It also writes `join-settings.json` beside the key: `SAIHM_AUTO_SAVE`, as
+this host has it or at `1`, and `SAIHM_ERASE_CONFIRM` at `1`, for every host on this computer
+that uses the key and does not set them itself. The user does the next part, in a browser: they open the link,
 sign in to GitHub, enter the code, and approve. That step confirms a unique person.
 The secret never leaves the machine. A user without a GitHub account, or one whose
 account the join refuses with `github_too_new` or `github_no_activity`, can start
@@ -248,14 +275,15 @@ It writes the key, mode 600, to `~/.saihm/free-identity.key` (in `SAIHM_HOME` wh
 that is set) with no device sign-in, marks it for the plan, shows the key's path and
 prints the identity record. The user gives the plan owner the record's
 `agentIdHash`, all 64 characters (the `saihm_status` text shows only the first 16).
-In the MCP config, keep `SAIHM_ENDPOINT_URL`, add `SAIHM_MASTER_SECRET_FILE` with
+In the MCP config, keep what step 1 wrote, add `SAIHM_MASTER_SECRET_FILE` with
 the key's full path, and leave `SAIHM_TIER` unset; with `SAIHM_SELF_JOIN=0`, set
 `SAIHM_TIER` to `FREE`. The client finds the plan at sign-in once the slot is
 filled; until then, memory calls say the key is set up for a company Enterprise
 plan. Do not call `saihm_join` for this key: on the marked key it starts nothing.
 Where an identity is already configured, the command creates nothing (for a key of
 its own, set `SAIHM_HOME` to another folder outside the user's projects first, and
-in the MCP config too), and `identity-record` without `--create` prints that
+in the MCP config too; on Windows, to one inside the user's own folder, since every user
+of the computer can read one outside it), and `identity-record` without `--create` prints that
 identity's agent ID. Never open or print the key file.
 
 ## Troubleshooting
@@ -266,6 +294,6 @@ identity's agent ID. Never open or print the key file.
 | Tools appear, calls fail | `SAIHM_ENDPOINT_URL` unreachable, or the service is down: https://saihm.net/status-systems.json |
 | Memory tools say the join is waiting for approval | The user has not approved yet. They open the link, sign in, enter the code and approve; the join then finishes by itself and the next memory call works, with no second `saihm_join` |
 | A memory call asks "Free join waiting?" | The identity has no free memory yet: the user approves the join they started, or says "Add SAIHM", which reuses the key that is there. An agent in a company Enterprise plan does not join: the plan owner adds its agent ID to a slot |
-| A call fails with `quota_hard_cap` | The allowance of the key's plan is used up. A paid plan's starts again each month; on the free plan, the user can still list and erase memories, and a paid plan keeps every one |
+| A call fails with `quota_hard_cap` | The allowance of the key's plan is used up. A paid plan's starts again each month; on the free plan, the user can still list and erase memories, and the message gives the command for a paid plan, which keeps every one |
 | "SAIHM could not sign in: too many sign-ins in a short time" | Wait the time it names, then try again |
 | Tool calls report no identity | New user: `saihm_join` not yet run. Second machine or hosted session: `SAIHM_IDENTITY` and its passphrase not set there (point 3). Company Enterprise plan: no key yet, or, with `SAIHM_SELF_JOIN=0`, `SAIHM_MASTER_SECRET_FILE` not set (see "A company Enterprise plan") |

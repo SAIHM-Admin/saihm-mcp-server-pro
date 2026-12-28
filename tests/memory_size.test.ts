@@ -282,7 +282,7 @@ it('the server at the hosted address: the status states the limit, a memory at i
     assert.deepEqual(over!.structured, { error: { code: 'memory_too_large', status: 413, message: over!.text } });
     assert.deepEqual([asked, s.seen], [[], []], 'not even a connection was made');
     const [status, at] = await serverSays(env, [['saihm_status', {}], ['saihm_remember', { content: '漢'.repeat(172_666) + 'aa' }]]);
-    assert.match(status!.text, /\n {2}longest-memory=518000 characters of plain English text(\n|$)/);
+    assert.match(status!.text, /\n {2}longest-memory=518000 bytes: one for each character of plain English, more for others(\n|$)/);
     assert.equal(status!.structured.maxMemoryBytes, 518_000);
     assert.match(at!.text, /^REMEMBERED \[/);
     assert.equal(s.stored, 1);

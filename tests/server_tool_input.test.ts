@@ -15,7 +15,6 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { fromHex } from '@saihm/client-pro';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
@@ -29,6 +28,7 @@ import {
   withToolArguments,
 } from '../src/tool-input.js';
 import { strictArguments, strictViolation } from './strict_schema.js';
+import { signedHere } from './sign_in_stand_in.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, '../src/server.ts');
@@ -154,9 +154,9 @@ function startMock(): { server: Server; base: () => string; methods: string[]; r
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      if (req.method === 'GET' && url === '/api/onboard/challenge') {
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') {
         lastNonce = Buffer.from(new Uint8Array(32).map(() => Math.floor(Math.random() * 256))).toString('hex');
-        return send(200, { nonce: lastNonce });
+        return send(200, { v: 2, nonce: lastNonce });
       }
       let j: Record<string, any> = {};
       try {
@@ -165,12 +165,7 @@ function startMock(): { server: Server; base: () => string; methods: string[]; r
         /* not JSON */
       }
       if (req.method === 'POST' && url === '/api/onboard') {
-        let ok = false;
-        try {
-          ok = j.nonce === lastNonce && ml_dsa65.verify(fromHex(j.signature ?? ''), fromHex(j.nonce ?? ''), fromHex(j.pubkey ?? ''));
-        } catch {
-          ok = false;
-        }
+        const ok = signedHere(j, req, 'sign-in', lastNonce);
         if (!ok) return send(401, { error: 'bad_signature' });
         const jwt = `${b64url({ alg: 'EdDSA' })}.${b64url({ sub: j.pubkey, tier: 'PRO', exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
         return send(201, { jwt });
@@ -482,6 +477,9 @@ test('the schemas a host is shown are the plain ones: every optional field has i
       'saihm_recall.warmStart': 'string:default|latest|list',
       'saihm_recall.token': 'string:^$|^[a-z0-9]{16,32}$',
       'saihm_forget.id': 'string',
+      // 0.18.0: the name the other tools use for it, and several at once.
+      'saihm_forget.cellId': 'string',
+      'saihm_forget.ids': 'array',
       'saihm_forget.warmStart': 'string:default|delete',
       'saihm_forget.snapshotId': 'string:^$|^[0-9a-f]{64}$',
       'saihm_forget.token': 'string:^$|^[a-z0-9]{16,32}$',

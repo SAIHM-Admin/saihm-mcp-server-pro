@@ -305,7 +305,7 @@ test('setup hint: opted OUT must never name saihm_join (that tool is not registe
     withEnv({ SAIHM_HOME: home, SAIHM_MASTER_SECRET_HEX: 'zz'.repeat(32) }, () => {
       assert.throws(() => SaihmProClient.bootFromEnv(), (e: unknown) => {
         assert.ok(e instanceof Error);
-        assert.match(e.message, /SAIHM_MASTER_SECRET_HEX must hold canonical lowercase hex\.$/);
+        assert.match(e.message, /SAIHM_MASTER_SECRET_HEX must hold a SAIHM key: an even number of the characters 0-9 and a-f, 64 or more, and nothing else\.$/);
         assert.ok(!/saihm_join|Join SAIHM|Add SAIHM/.test(e.message), 'a broken configured key must not invite a join');
         return true;
       });

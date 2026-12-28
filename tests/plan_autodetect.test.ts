@@ -55,7 +55,7 @@ async function bridge(init: Partial<Bridge> = {}): Promise<Bridge> {
     req.on('data', (c) => (raw += c));
     req.on('end', () => {
       const url = req.url ?? '';
-      if (req.method === 'GET' && url === '/api/onboard/challenge') return send(200, { nonce: randomBytes(32).toString('hex') });
+      if (req.method === 'GET' && url === '/api/onboard/challenge?v=2') return send(200, { v: 2, nonce: randomBytes(32).toString('hex') });
       let j: Record<string, any> = {};
       try {
         j = JSON.parse(raw);
@@ -397,7 +397,7 @@ test('settings that name a refused plan are kept: one FREE probe an hour names t
   const b = await bridge({ sub: { tier: 'PRO_FAST', method: 'stripe' } });
   await withEnv(b, { SAIHM_MASTER_SECRET_HEX: HEX('d1'), SAIHM_TIER: 'PRO', SAIHM_PAYMENT_METHOD: 'stripe' }, async () => {
     const c = SaihmProClient.bootFromEnv();
-    const said = /This key's plan is PRO_FAST, but your settings say PRO\. Remove SAIHM_TIER and SAIHM_PAYMENT_METHOD to let SAIHM pick the plan, or set SAIHM_TIER to PRO_FAST\./;
+    const said = /This key's plan is PRO_FAST, but your settings say PRO\. Set SAIHM_TIER to FREE, and SAIHM finds the plan\./;
     await assert.rejects(() => c.status(), (e: unknown) => e instanceof SaihmEndpointError && said.test(e.message));
     assert.deepEqual(b.onboards, ['PRO', 'FREE'], 'the paid onboard, then one FREE probe');
     assert.deepEqual(c.plan?.tier, 'PRO', 'the settings are never overridden');
@@ -422,7 +422,7 @@ test('after `upgrade` prints a link, no FREE sign-in is kept on this device, so 
     const first = SaihmProClient.bootFromEnv();
     await first.status();
     assert.deepEqual(b.onboards, ['FREE']);
-    const kept = (): boolean => readdirSync(home).some((n) => n.startsWith('session.'));
+    const kept = (): boolean => readdirSync(home).some((n) => n.startsWith('signin.'));
     assert.ok(kept(), 'the sign-in is kept for the next session (0.14.3)');
     first.markUpgradePending(); // what `upgrade` does after printing the link
     assert.equal(kept(), false, 'the kept FREE sign-in is removed');
@@ -457,7 +457,7 @@ test('the long plan messages render whole through the error fence and the status
     let err: unknown;
     await c.status().catch((e: unknown) => (err = e));
     assert.ok(err instanceof SaihmEndpointError, String(err));
-    assert.match(err.message, /, or set SAIHM_TIER to ENTERPRISE_FAST\.$/);
+    assert.match(err.message, /Set SAIHM_TIER to FREE, and SAIHM finds the plan\.$/);
     whole(err, 'settings mismatch');
     const note = c.plan?.note ?? '';
     assert.match(note, /^This key's plan is ENTERPRISE_FAST, but your settings say ENTERPRISE\./);

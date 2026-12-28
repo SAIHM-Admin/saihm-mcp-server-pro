@@ -11,7 +11,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect as netConnect, type AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -592,9 +592,9 @@ function runScript(dir: string, env: Record<string, string>, body: string): Prom
  * With `stagger`, only the first `stagger` of those held requests are answered, one every `holdMs`, and the
  * rest are held until the rig closes: the endpoint frees one socket at a time. CONNECT number `badGatewayAt`
  * is answered `502 Bad Gateway`, as a proxy answers when it cannot reach the endpoint: the call it was opened
- * for FAILS at once, by its own CONNECT, rather than giving up.
+ * for FAILS at once, by its own CONNECT, rather than giving up; `badGatewayFrom` answers so from that number on.
  */
-async function queueRig(dir: string, o: { holdFirst: number; holdMs: number; close?: boolean; silentFrom?: number; slowFrom?: number; slowMs?: number; stagger?: number; badGatewayAt?: number }) {
+async function queueRig(dir: string, o: { holdFirst: number; holdMs: number; close?: boolean; silentFrom?: number; slowFrom?: number; slowMs?: number; stagger?: number; badGatewayAt?: number; badGatewayFrom?: number }) {
   const pem = issue(dir, 'saihm.test');
   let seen = 0;
   const endpoint = createHttpsServer({ key: readFileSync(pem.key), cert: readFileSync(pem.cert) }, (req, res) => {
@@ -620,7 +620,7 @@ async function queueRig(dir: string, o: { holdFirst: number; holdMs: number; clo
     tunnels.add(socket);
     socket.on('error', () => {});
     const n = ++connects;
-    if (n === o.badGatewayAt) {
+    if (n === o.badGatewayAt || n >= (o.badGatewayFrom ?? Infinity)) {
       socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
       socket.resume();
       return;
@@ -656,6 +656,9 @@ async function queueRig(dir: string, o: { holdFirst: number; holdMs: number; clo
     ca: pem.ca,
     proxyPort: (proxy.address() as AddressInfo).port,
     silentClosedAt,
+    /** The tunnels asked for, and the requests that reached the endpoint. */
+    connects: () => connects,
+    requests: () => seen,
     close: async () => {
       for (const s of tunnels) s.destroy();
       proxy.closeAllConnections?.();
@@ -1039,7 +1042,7 @@ test('0.14.3: a long SAIHM_ENDPOINT_URL never cuts the remedy: the untrusted-cer
     const endpoint = `https://saihm.test/${'tenant-path/'.repeat(30)}mcp`;
     const shown = await callThrough(dir, { HTTPS_PROXY: `http://127.0.0.1:${ok.proxyPort}` }, { endpoint, rendered: true });
     const remedy = "Never disable certificate checks; if TLS is inspected here, set NODE_EXTRA_CA_CERTS to a file of the network admin's CA certificate.";
-    assert.match(shown, /^CALL_ERR SAIHM error \[network\] \(status 0\): SAIHM endpoint saihm_status could not reach https:\/\/saihm\.test\/tenant-path\//, shown);
+    assert.match(shown, /^CALL_ERR SAIHM error \[network\]: SAIHM endpoint saihm_status could not reach https:\/\/saihm\.test\/tenant-path\//, shown);
     assert.ok(shown.trim().endsWith(`(UNABLE_TO_VERIFY_LEAF_SIGNATURE). ${remedy}`), shown);
     assert.ok(shown.includes('\u2026 (UNABLE_TO_VERIFY_LEAF_SIGNATURE)'), 'the endpoint is cut, and the cut is marked');
     // The message itself is whole, as library callers read it.
@@ -1080,14 +1083,14 @@ test('0.14.3: a long SAIHM_ENDPOINT_URL never cuts the remedy, with the recall c
         (e: unknown) => e,
       );
     const onText = failText(on);
-    assert.match(onText, /^SAIHM error \[network\] \(status 0\): Recall stopped: the copy of your memories kept here could not be checked/, onText);
+    assert.match(onText, /^SAIHM error \[network\]: Recall stopped: the copy of your memories kept here could not be checked/, onText);
     assert.ok(onText.endsWith(`\u2026 (ECONNREFUSED). ${remedy}`), onText);
     // Positive control: a short endpoint renders whole, with no cut marker, as before.
     const short = await new SaihmProClient('https://127.0.0.1:9/mcp', 'Bearer t', new Uint8Array(32).fill(7), { tier: 'PRO' }).status().then(
       () => undefined,
       (e: unknown) => e,
     );
-    assert.equal(failText(short), `SAIHM error [network] (status 0): SAIHM endpoint saihm_status could not reach https://127.0.0.1:9/mcp (ECONNREFUSED). ${remedy}`);
+    assert.equal(failText(short), `SAIHM error [network]: SAIHM endpoint saihm_status could not reach https://127.0.0.1:9/mcp (ECONNREFUSED). ${remedy}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     for (const k of VARS) {
@@ -1197,5 +1200,91 @@ test('on the direct path, a call queued behind busy sockets settles at its own b
     endpoint.closeAllConnections?.();
     await new Promise<void>((r) => endpoint.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** For the child: twenty calls at once, before there is any connection. */
+const TWENTY_AT_ONCE =
+  `const c = new SaihmProClient('https://saihm.test/mcp', 'Bearer test-token', new Uint8Array(32).fill(7), { tier: 'PRO', requestTimeoutMs: 20000 });\n` +
+  `const t = Date.now();\n` +
+  `const r = await Promise.all(Array.from({ length: 20 }, () => c.status().then(() => 'OK', (e) => 'ERR ' + e.message)));\n` +
+  `console.log(r.join('\\n'));\nconsole.log('TOOK ' + (Date.now() - t));\nprocess.exit(0);`;
+
+test('0.18.0: twenty calls at once, with no connection yet, open eight tunnels and are all answered', { skip: !haveOpenssl() && 'openssl not available', timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-cold-'));
+  const q = await queueRig(dir, { holdFirst: 0, holdMs: 0, slowFrom: 1, slowMs: 400 });
+  try {
+    const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, TWENTY_AT_ONCE);
+    assert.equal(out.match(/^OK$/gm)?.length, 20, out);
+    assert.deepEqual([q.connects(), q.requests()], [8, 20], 'a tunnel counts while it is being opened; no call is sent twice');
+  } finally {
+    await q.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('0.18.0: of twenty calls at once, each hears of its own refusal: one tunnel refused fails one call, all refused fail them all', { skip: !haveOpenssl() && 'openssl not available', timeout: 90_000 }, async () => {
+  for (const [refused, ok, tunnels] of [[{ badGatewayAt: 3 }, 19, 9], [{ badGatewayFrom: 1 }, 0, 20]] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'saihm-proxy-cold2-'));
+    const q = await queueRig(dir, { holdFirst: 0, holdMs: 0, slowFrom: 1, slowMs: 400, ...refused });
+    try {
+      const out = await runScript(dir, { HTTPS_PROXY: `http://127.0.0.1:${q.proxyPort}`, NODE_EXTRA_CA_CERTS: q.ca }, TWENTY_AT_ONCE);
+      assert.equal(out.match(/^OK$/gm)?.length ?? 0, ok, out);
+      assert.equal(out.match(/^ERR .*PROXY_CONNECT_502/gm)?.length, 20 - ok, out);
+      assert.equal(q.connects(), tunnels, 'a waiting call gets a tunnel of its own for one that failed');
+      assert.ok(Number(/TOOK (\d+)/.exec(out)?.[1]) < 15_000, `none waits for its own time limit: ${out}`);
+    } finally {
+      await q.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+/** For the child: between choosing a connection from the pool and sending on it, wait for a file to be there. */
+const PAUSE_AT_REUSE = (dir: string): string =>
+  `import { existsSync, writeFileSync } from 'node:fs';\nimport { Agent } from 'node:http';\nconst reuse = Agent.prototype.reuseSocket;\n` +
+  `Agent.prototype.reuseSocket = function (s, q) {\n  reuse.call(this, s, q);\n  writeFileSync(${JSON.stringify(join(dir, 'chosen'))}, '');\n` +
+  `  for (const until = Date.now() + 10000; !existsSync(${JSON.stringify(join(dir, 'sent'))}) && Date.now() < until; );\n};\n`;
+const TWO_CALLS = (port: number): string =>
+  `const c = new SaihmProClient('http://127.0.0.1:${port}/mcp', 'Bearer test-token', new Uint8Array(32).fill(7), { tier: 'PRO', requestTimeoutMs: 20000 });\n` +
+  `await c.status();\nawait new Promise((r) => setTimeout(r, 100));\n` +
+  `await c.status().then(() => console.log('SECOND OK'), (e) => console.log('SECOND ERR ' + e.message));\nprocess.exit(0);`;
+
+test('0.18.0: a call that ends before any of it was sent is made once more; one that was sent never is', { timeout: 60_000 }, async (t) => {
+  for (const how of ['unasked bytes before it is sent', 'closed once it was sent'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'saihm-unsent-'));
+    let requests = 0;
+    let looksFirst = false;
+    const endpoint = createHttpServer((req, res) => {
+      const n = ++requests;
+      looksFirst ||= typeof (req.socket as unknown as { _handle?: { hasPendingRead?: unknown } })._handle?.hasPendingRead === 'function';
+      if (n === 2 && how === 'closed once it was sent') return void req.socket.destroy();
+      req.resume();
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+      if (n !== 1) return;
+      const socket = req.socket;
+      const look = setInterval(() => {
+        if (!existsSync(join(dir, 'chosen'))) return;
+        clearInterval(look);
+        if (how === 'closed once it was sent') writeFileSync(join(dir, 'sent'), '');
+        else socket.write('nobody asked for this', () => setTimeout(() => writeFileSync(join(dir, 'sent'), ''), 50));
+      }, 5);
+    });
+    await new Promise<void>((r) => endpoint.listen(0, '127.0.0.1', () => r()));
+    try {
+      const out = await runScript(dir, {}, PAUSE_AT_REUSE(dir) + TWO_CALLS((endpoint.address() as AddressInfo).port));
+      if (how === 'closed once it was sent') {
+        assert.match(out, /SECOND ERR .*ECONNRESET/, out);
+        assert.equal(requests, 2, 'the endpoint may have carried it out: it is not made again');
+      } else if (!looksFirst) t.diagnostic('this Node.js does not look at a connection before it sends on it: such a call cannot end unsent');
+      else {
+        assert.match(out, /SECOND OK/, out);
+        assert.equal(requests, 2, 'nothing of the first try reached the endpoint');
+      }
+    } finally {
+      endpoint.closeAllConnections?.();
+      await new Promise<void>((r) => endpoint.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

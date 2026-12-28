@@ -39,6 +39,8 @@
  *   SAIHM_TIER              the billing tier label baked into sealed cell metadata. REQUIRED for
  *                           self-onboarding (it is part of the onboard request); otherwise optional —
  *                           if unset (static-auth mode) the client resolves it once via `status()`.
+ *   SAIHM_OLD_SIGN_IN_ADDRESS OPTIONAL: the one address, such as `https://memory.example.com`, where this client signs in and
+ *                           erases the way versions before 0.18.0 do: a test stand, or a company's own gateway.
  *   SAIHM_DISCOVERY_SOURCE  OPTIONAL attribution tag (e.g. `"glama"`, `"mcp-registry"`) naming the
  *                           channel this install came from; sent as `source` on self-onboard so the
  *                           operator can attribute the paid conversion. Sanitised endpoint-side.
@@ -67,7 +69,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, hkdfSync, randomBytes } from 'node:crypto';
-import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { Agent as HttpAgent, request as httpRequest, type ClientRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { isIP } from 'node:net';
@@ -88,7 +90,6 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
   unlinkSync,
   statSync,
   writeFileSync,
@@ -122,6 +123,7 @@ import {
   ctEqual,
   SeqHighWaterMark,
 } from '@saihm/client-pro';
+import { ERASE_CONTEXT, SIGN_IN_CONTEXT, eraseText, signInText, signText, type SignInPurpose } from './signed-text.js';
 import {
   MAX_ENTRIES as SHARE_MAP_MAX_ENTRIES,
   ShareEventsFeed,
@@ -156,8 +158,21 @@ import {
   type WarmStartSnapshot,
 } from './warm-start.js';
 import { FileFeedStore, feedStatePath } from './feed-state-file.js';
-import { FileLease } from './file-lock.js';
-import { SessionTokenFile } from './session-token-file.js';
+import { FileLease, LOCK_STALE_MS, replaceFile, whenLetGo, withFileLock } from './file-lock.js';
+import {
+  Load,
+  MAX_STEP_IDS,
+  StepSize,
+  stepAnswerFrom,
+  stepNumber,
+  stepsOfferOf,
+  tooManyReads,
+  type LoadEnd,
+  type StepAnswer,
+  type StepsOffer,
+  type TooManyReads,
+} from './recall-steps.js';
+import { SessionTokenFile, type SignInKind } from './session-token-file.js';
 import { PAID_PLAN_TIERS, PlanFile, paidPlanOf, type PaidPlan } from './plan-file.js';
 import { readShareStates, shareStatesPath, writeShareStates } from './share-states-file.js';
 import { ChangeFeedWriter, DESTRUCTION_ANCHOR, isoTime } from './change-feed.js';
@@ -403,6 +418,32 @@ const ENTERPRISE_HINT = ' Enterprise plan? Ask its owner.';
  * the two this client acts on, and the paid plan a refusal of a FREE onboard named. Nothing else of the answer is kept.
  */
 const onboardRefusals = new WeakMap<SaihmEndpointError, { reason: 'no_free_entitlement' | 'no_active_subscription' | undefined; paid: PaidPlan | undefined }>();
+
+/** An error to be kept, made anew (0.18.0): the frames of the one that was thrown hold what was being read, a whole envelope. */
+function alone(e: unknown): unknown {
+  return e instanceof SaihmEndpointError ? new SaihmEndpointError(e.status, e.code, e.message) : e;
+}
+
+/** The version an erase was refused for, as the refusal names it (0.18.0): kept beside the error it became. */
+const versionsHeld = new WeakMap<SaihmEndpointError, string>();
+const VERSION_NUMBER = /^(0|[1-9][0-9]{0,19})$/;
+/** What an erase's own refusals say beside their code (0.18.0). */
+const ERASE_REFUSED: ReadonlyMap<string, string> = new Map([
+  ['erase_version_differs', ' It was saved again while it was being erased: erase it once more. Nothing was erased.'],
+  ['erase_not_signed', ' Nothing was erased. Is SAIHM_AUTH_HEADER a token of this key?'],
+  ['erase_not_decided', ' Nothing was erased. Erase it again in a few minutes.'],
+  ['erasure_unrecordable', ' Nothing was erased. Erase it again in a few minutes.'],
+]);
+/** What the service says to a client of before 0.18.0, whose sign-in no longer does what it asked for: "update to erase: ..." */
+const UPDATE_FIRST = /^update to (erase|share|withdraw): /;
+/** Said here instead (0.18.0), with a code of its own: this client is new, and one of its settings brought that sign-in. */
+const olderSignIn = (status: number, setting: 'SAIHM_AUTH_HEADER' | 'SAIHM_OLD_SIGN_IN_ADDRESS'): SaihmEndpointError =>
+  new SaihmEndpointError(
+    status,
+    'older_sign_in',
+    `Leave ${setting} out${setting === 'SAIHM_AUTH_HEADER' ? ', or put a newer token there' : ''}, then start a new session: ` +
+      'the service takes this only from the newer sign-in. Nothing was changed.',
+  );
 
 /** True when `e` is an onboard refusal for `reason`, as its answer's typed `reason` gave it (exact match). */
 const onboardRefusedFor = (e: unknown, reason: 'no_free_entitlement' | 'no_active_subscription'): boolean =>
@@ -671,12 +712,28 @@ const JOIN_ON_FREE_TEXT =
  * slot is reported as a card plan), so it names both. A checkout the service refuses can: a plan bought with the key
  * comes back with its tier, an Enterprise key's refusal with a reason and no tier.
  *
- * The portal is Stripe's, so both name the address beside it (0.17.0): a plan paid another way is changed by email.
+ * The portal is Stripe's, so it is named only for a plan the service says is paid through Stripe (0.18.0); any other is
+ * changed by email. A customer paying through Paystack or PayPal was sent to a page that does not know them.
  */
 const alreadySubscribedText = (tier: string | undefined, portal: string | undefined): string =>
   `This key already has ${tier ?? 'a paid plan'}, so no checkout was created. To change or cancel it, ` +
   (portal !== undefined ? `sign in at ${portal}, or ` : '') +
   'email ops@saihm.net.';
+
+/**
+ * A checkout the service refused beside a plan that is not in force but may still be charged (0.18.0): a payment for it
+ * failed, or its renewal is not confirmed yet. Read as "already has the plan", it sent the buyer back to memory tools that
+ * say the plan ended. Told from the words the service opens its reason with, which are never shown; any other reason
+ * reads as {@link alreadySubscribedText}.
+ */
+const HELD_PLAN_REASONS: readonly (readonly [string, (tier: string, portal: string | undefined) => string])[] = [
+  ['Payment failed', (tier, portal) =>
+    `A payment for this key's ${tier} plan failed. No checkout was created: a new plan would be charged beside it. ` +
+    (portal !== undefined ? `Pay at ${portal}, or email ops@saihm.net.` : 'To pay, email ops@saihm.net.')],
+  ["This plan's renewal is not confirmed yet", (tier) =>
+    `The renewal of this key's ${tier} plan is not confirmed yet. No checkout was created: a new plan would be charged ` +
+    'beside it. Email ops@saihm.net, and do not buy the plan again.'],
+];
 
 /** The same, from the check before a checkout (0.16.0): both routes, since that check cannot tell them apart. */
 const heldPlanText = (tier: string, portal: string | undefined): string =>
@@ -701,6 +758,22 @@ const MAX_PORTAL_URL_CHARS = 100;
 /** Lifetime-usage fractions (percent) at which the FREE tier surfaces an upgrade nag. 100 = hard cap reached. */
 const QUOTA_NAG_THRESHOLDS = [80, 95, 100] as const;
 type QuotaNagThreshold = (typeof QUOTA_NAG_THRESHOLDS)[number];
+
+/**
+ * What a call refused because the free allowance is used up says next (0.18.0): the way to a paid plan on the same key,
+ * where nothing said so. `kind` is the kind of call that is used up: saves, reads and shares are counted apart, so the
+ * others may go on. Each ends with what somebody who has just paid must do, or they would be told to buy again: this
+ * session's sign-in holds for up to an hour, and a new session on this device signs in afresh only while a checkout link
+ * printed here waits for its plan (`linkGiven`; see `markUpgradePending`). A key made for a company's plan is its owner's
+ * to provide for, and is offered no checkout. Every form renders whole within the error budget (a test holds it there).
+ */
+const freeAllowanceUsedSaid = (kind: string, agentIdHash: string, linkGiven: boolean): string =>
+  ` The free allowance for ${kind} is used up. ` +
+  (enterpriseMarked(agentIdHash)
+    ? 'This key is set up for a company Enterprise plan: ask its owner. In a slot already? Wait an hour.'
+    : linkGiven
+      ? `Paid for a plan already? Restart this app. Otherwise run ${upgradeCommand('PRO', agentIdHash)} for a checkout link.`
+      : `To go on with a paid plan on this key, run ${upgradeCommand('PRO', agentIdHash)}. Just got one? Wait an hour.`);
 
 /** Advisory upgrade call-to-action carried on every {@link QuotaNag} (no pricing — set by the operator/site). */
 const upgradeHint = (agentIdHash: string): string =>
@@ -730,6 +803,16 @@ const upgradeHint = (agentIdHash: string): string =>
  * exact at 16 digits, so a value needing more than 32 is not one this client could act on anyway.
  */
 const MAX_COUNTER_CHARS = 32;
+
+/** The largest count this client shows as a number: the largest whole number a double holds exactly. */
+const MAX_COUNT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** Which kind of an allowance each metered call is counted under. */
+const ALLOWANCE_KINDS: Readonly<Record<string, AllowanceKind | undefined>> = {
+  saihm_remember: 'saves',
+  saihm_recall: 'reads',
+  saihm_share: 'shares',
+};
 
 /** Parse a non-negative decimal-string bigint (as bridges serialise counters); `null` if not one. */
 function parseDecimalBig(v: unknown): bigint | null {
@@ -1221,6 +1304,8 @@ function allowHandshake(tls: TLSSocket): void {
 /** An https agent whose sockets are TLS tunnels through one proxy, pooled and kept alive like the direct one. */
 class ProxyTunnelAgent extends HttpsAgent {
   readonly #proxy: URL;
+  /** The requests a tunnel is being opened for. */
+  readonly #openingFor = new WeakSet<object>();
 
   constructor(proxy: URL) {
     super(KEEPALIVE_OPTS);
@@ -1233,6 +1318,10 @@ class ProxyTunnelAgent extends HttpsAgent {
    * another request's: that request's abort failed this healthy one at once, and this one's own abort
    * could not reach its CONNECT. The request's own entry wins. A request still being constructed - its
    * first, unqueued pass - has no entry yet, and the options it brings are its own.
+   *
+   * A TUNNEL COUNTS WHILE IT IS BEING OPENED (0.18.0). Node counts a socket once it is there, and a tunnel is there only
+   * after the proxy's answer: twenty calls at once, with no connection yet, opened twenty tunnels instead of
+   * `maxSockets`. An entry stands for it in Node's list until then, so the calls past the limit wait in Node's queue.
    */
   createSocket(req: object, options: HttpsRequestOptions, cb: (err: Error | null, socket?: Duplex) => void): void {
     // A request that already FAILED - its own CONNECT refused or reset - is destroyed without its signal
@@ -1240,12 +1329,47 @@ class ProxyTunnelAgent extends HttpsAgent {
     // made for it would answer to nobody until its deadline. It is read as given up, as an aborted one is.
     const own = (req as { destroyed?: boolean }).destroyed ? AbortSignal.abort() : TUNNEL_SIGNALS.get(req);
     const opts = own === undefined ? options : { ...options, [TUNNEL_ABORT]: own ?? undefined };
+    const name = this.getName(options);
+    const sockets = this.sockets as Record<string, object[] | undefined>;
+    const opening = { destroy: (): void => undefined };
+    (sockets[name] ??= []).push(opening);
+    this.#openingFor.add(req);
+    const opened: typeof cb = (err, socket) => {
+      const there = sockets[name]!;
+      there.splice(there.indexOf(opening), 1);
+      if (there.length === 0) delete sockets[name];
+      this.#openingFor.delete(req);
+      cb(err, socket);
+      if (err) this.#openForNext(name, options, req);
+    };
     (HttpsAgent.prototype as unknown as { createSocket: (r: object, o: object, c: typeof cb) => void }).createSocket.call(
       this,
       req,
       opts,
-      cb,
+      opened,
     );
+  }
+
+  /**
+   * A tunnel could not be opened, for `failed`. Node opens another one for a waiting request only when a socket closes, and
+   * there was none: the first that waits, and has no tunnel on the way, gets its own try, and is told when that fails too.
+   */
+  #openForNext(name: string, options: HttpsRequestOptions, failed: object): void {
+    const requests = this.requests as Record<string, ClientRequest[] | undefined>;
+    const next = requests[name]?.find((r) => r !== failed && !r.destroyed && !this.#openingFor.has(r));
+    if (next === undefined) return;
+    this.createSocket(next, options, (err, socket) => {
+      if (err === null) {
+        socket!.emit('free'); // to the first in the queue, as Node hands out one it opened for it
+        return;
+      }
+      const waiting = requests[name];
+      const at = waiting?.indexOf(next) ?? -1;
+      if (at < 0) return; // another tunnel has it by now
+      waiting!.splice(at, 1);
+      if (waiting!.length === 0) delete requests[name];
+      (next as unknown as { onSocket: (s: null, e: Error) => void }).onSocket(null, err);
+    });
   }
 
   override createConnection(
@@ -1388,11 +1512,15 @@ const answerHeaders = new WeakMap<Response, { readonly serverTiming: string | un
 /** An answer's `Content-Digest`, raw and by name: a warm-start part's, checked against its bytes before it is used. */
 const answerDigests = new WeakMap<Response, string>();
 
-/** Drop-in replacement for `fetch` over a keep-alive agent. Same contract, warm sockets. */
+/**
+ * Drop-in replacement for `fetch` over a keep-alive agent. Same contract, warm sockets. A call that ended before any of it
+ * was sent is made once more (`again`, 0.18.0).
+ */
 async function keepAliveFetch(
   url: string,
   init: RequestInit = {},
   redirectsLeft = MAX_REDIRECTS,
+  again = true,
 ): Promise<Response> {
   const target = new URL(url);
   const signal = init.signal as AbortSignal | null | undefined;
@@ -1537,7 +1665,20 @@ async function keepAliveFetch(
     if (proxy !== null) TUNNEL_SIGNALS.set(req, signal ?? null);
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-    req.on('error', (e: Error) => { reject(e); });
+    // NEVER SENT: Node looks at a connection from the pool before it writes to it, and ends the request there when the
+    // endpoint has closed it, or sent bytes nobody asked for. A request is written once it has been given its socket, and
+    // not before, so without that event nothing of it went out. One that may have been sent in part is never repeated: the
+    // endpoint may have carried it out.
+    let given = false;
+    req.once('socket', () => (given = true));
+    req.on('error', (e: Error) => {
+      if (!again || given || !req.reusedSocket || signal?.aborted === true) {
+        reject(e);
+        return;
+      }
+      if (signal) signal.removeEventListener('abort', onAbort);
+      keepAliveFetch(url, init, redirectsLeft, false).then(resolve, reject);
+    });
     // `end(body)` rather than `write(body); end()` — one call, and it keeps this file free of a
     // `.write(` whose receiver is not a render stream. server_render_fence sweeps every such call
     // and requires each to be either a swept render surface or a written-down exception; an HTTP
@@ -1628,8 +1769,6 @@ export interface AnswerNotes {
   readonly servedBy?: string;
   /** The origin time the answer reflects every change up to, re-serialised; absent when it stated none this client reads. */
   readonly asOf?: string;
-  /** The order the answer lists the grants shared with this identity in, when it declares one this client knows. */
-  readonly sharedOrder?: 'newest-first' | 'grant-order';
 }
 
 /**
@@ -1737,17 +1876,15 @@ function noteAnswer(method: string, res: Response, totalMs: number, body: unknow
   const timing = endpointTiming(answerHeaders.get(res), totalMs);
   const o =
     method === 'saihm_recall' && typeof body === 'object' && body !== null && !Array.isArray(body)
-      ? (body as { servedBy?: unknown; asOf?: unknown; sharedOrder?: unknown })
+      ? (body as { servedBy?: unknown; asOf?: unknown })
       : undefined;
   const servedBy =
     o?.servedBy === undefined ? undefined : typeof o.servedBy === 'string' && SERVED_BY.test(o.servedBy) ? o.servedBy : MALFORMED;
   const asOf = o === undefined ? null : isoTime(o.asOf);
-  const sharedOrder = o?.sharedOrder === 'newest-first' || o?.sharedOrder === 'grant-order' ? o.sharedOrder : undefined;
   notes.set(method, {
     ...(timing !== undefined ? { timing } : {}),
     ...(servedBy !== undefined ? { servedBy } : {}),
     ...(asOf !== null ? { asOf } : {}),
-    ...(sharedOrder !== undefined ? { sharedOrder } : {}),
   });
 }
 
@@ -1978,6 +2115,19 @@ export interface RecalledCell {
    * Absent on this identity's own memories.
    */
   sharer?: string;
+  /**
+   * One of this identity's own memories only (0.18.0): when this version was saved, by the clock of the device that saved
+   * it (ISO-8601 UTC), as its envelope states it. Nothing on this path checks it: it is for a person to read. Absent where
+   * it is not known, as for a version that the copy on this device took in before 0.18.0.
+   */
+  savedAt?: string;
+}
+
+/** {@link RecalledCell.savedAt} as it was kept, or from an envelope's milliseconds; nothing for what is no time of a year up to 9999. */
+function savedAtOf(at: unknown): { savedAt?: string } {
+  const ms = typeof at === 'bigint' && at > 0n && at <= 8_640_000_000_000_000n ? new Date(Number(at)).toISOString() : at;
+  const savedAt = isoTime(ms);
+  return savedAt === null ? {} : { savedAt };
 }
 
 /**
@@ -2034,24 +2184,90 @@ export interface SharedAnnouncement {
  * memory holds. Undefined, which filters nothing, for no query or one with no words (empty = all, as before).
  */
 export function recallQueryMatcher(query: string | undefined): ((text: string) => boolean) | undefined {
-  if (query === undefined) return undefined;
-  const terms: string[] = [];
-  for (const m of query.toLowerCase().matchAll(/"([^"]*)"|([^\s"]+)/g)) {
-    const term = m[1] ?? m[2] ?? '';
-    if (term !== '') terms.push(term);
-  }
+  const terms = recallQueryTerms(query);
   if (terms.length === 0) return undefined;
   return (text: string): boolean => {
-    const t = text.toLowerCase();
+    const t = comparable(text);
     return terms.every((term) => t.includes(term));
   };
 }
 
+/**
+ * A text as a query is compared with it (0.18.0): no case, and one form for each letter. An accented letter can be stored as
+ * one character or as a letter and its mark, which look the same: macOS and some editors write the second, so "Müller"
+ * typed one way did not find "Müller" saved the other way.
+ */
+const comparable = (text: string): string => text.toLowerCase().normalize('NFC');
+
+/** The words and quoted phrases of a query, each once, as {@link recallQueryMatcher} looks for them; none for no query. */
+function recallQueryTerms(query: string | undefined): readonly string[] {
+  const terms = new Set<string>();
+  for (const m of comparable(query ?? '').matchAll(/"([^"]*)"|([^\s"]+)/g)) {
+    const term = m[1] ?? m[2] ?? '';
+    if (term !== '') terms.add(term);
+  }
+  return [...terms];
+}
+
+/** How many words of a query that found nothing are counted one by one (0.18.0): a pasted sentence is not a search. */
+export const QUERY_WORDS_COUNTED = 16;
+
+/**
+ * How many of `cells` hold each word of `query`, for one that no memory matches; none for a query of one word. A word is
+ * given as a first line is ({@link memoryFirstLine}): on one line, and cut where it is long.
+ */
+function wordCounts(query: string | undefined, cells: readonly RecalledCell[]): { word: string; memories: number }[] {
+  const terms = recallQueryTerms(query);
+  if (terms.length < 2) return [];
+  const texts = cells.map((c) => comparable(c.plaintext));
+  return terms.slice(0, QUERY_WORDS_COUNTED).map((word) => ({ word: memoryFirstLine(word), memories: texts.filter((t) => t.includes(word)).length }));
+}
+
+/**
+ * Why a search did not look at every memory (0.18.0): `loading`, the others are being read and a later search finds them;
+ * `allowance`, the plan has no reads left; `unreadable`, the service could not read them just now; `failed`, the reading
+ * stopped; `not-loaded`, reading them all is more than a search does unasked (see `tooManyReads`); `refused`, they came, and
+ * this client could not open them ({@link RecallWithShared.refused}).
+ */
+export type Unsearched = 'loading' | 'allowance' | 'unreadable' | 'failed' | 'not-loaded' | 'refused';
+
 export interface RecallWithShared extends CopyNotice {
   /** This agent's own cells, opened and authenticated. Identical to what {@link SaihmProClient.recall} returns. */
   cells: RecalledCell[];
-  /** How many of this agent's own cells the query was matched against (0.16.0): all of them, before the filter. */
+  /**
+   * How many of this agent's own cells the query was matched against (0.16.0): all of them, before the filter, or those that
+   * are here when the answer is a part (see `complete`).
+   */
   searched: number;
+  /** Whether every memory was looked at (0.18.0). Never false unless the caller took parts ({@link ReadOpts.parts}). */
+  complete: boolean;
+  /** How many memories were not looked at (0.18.0): their current text is not on this device. 0 when `complete`. */
+  missing: number;
+  /** Why, when some were not (0.18.0). */
+  reason?: Unsearched;
+  /** With `reason: 'not-loaded'`: what made it too many for a search to read by itself. */
+  tooMany?: TooManyReads;
+  /** With `reason: 'allowance'`: how this key gets more reads, as one or more sentences (see {@link MORE_READS}). */
+  moreReads?: string;
+  /** With every reason but `not-loaded`: what a search that takes no parts fails with over them. */
+  failure?: unknown;
+  /**
+   * The memories that came and that this client cannot take, each with its error: one that does not open with this key, or an
+   * older version than was seen here. They count in `missing`; `reason` is `refused` when no others are missing.
+   */
+  refused?: ReadonlyArray<{ readonly cellId: string; readonly why: unknown }>;
+  /** The ids of the others that are missing: listed when this search began, and not read. */
+  notRead?: readonly string[];
+  /**
+   * How many more memories this identity has that only a newer version of this package reads, when the endpoint says so (0.18.0).
+   * They count in none of the numbers here, and `complete` says nothing of them.
+   */
+  needNewer?: number;
+  /**
+   * With a query of two or more words that no memory holds all of (0.18.0): each of its first words, and how many of the
+   * memories searched hold that one. Most searches that wrongly read as "nothing there" had one word too many.
+   */
+  words?: readonly { readonly word: string; readonly memories: number }[];
   /**
    * With a query, after a list of first lines that named some memories by their id alone (0.17.0): those of them that
    * start with SAIHM-PROFILE and do not match the query, by their first line. Every session looks for its profile on that
@@ -2071,6 +2287,21 @@ export interface RecallWithShared extends CopyNotice {
    * already kept is not counted: it withholds nothing.
    */
   announcementsSkipped: boolean;
+  /**
+   * What the answer that carried the pointers says of them (0.18.0), beside them because a recall can take several answers:
+   * the order it lists them in, where that is one this client knows, and how many there are, where it says so.
+   */
+  announcementsOrder?: 'newest-first' | 'grant-order';
+  announcementsTotal?: number;
+}
+
+/** {@link RecallWithShared.announcementsOrder} and its total, from the answer the pointers came in. */
+function announcedAs(answer: unknown): Pick<RecallWithShared, 'announcementsOrder' | 'announcementsTotal'> {
+  const [order, total] = [ownField(answer, 'sharedOrder'), ownField(answer, 'sharedTotal')];
+  return {
+    ...(order === 'newest-first' || order === 'grant-order' ? { announcementsOrder: order } : {}),
+    ...(typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 ? { announcementsTotal: total } : {}),
+  };
 }
 
 export interface ForgetResult {
@@ -2126,6 +2357,8 @@ export interface ListedVersion {
   seq: string | null;
   /** The commitment to that version's ciphertext (64 hex). Two versions are equal only when seq AND commitment are. */
   commitment: string;
+  /** The cell's place in the order this identity's cells were first saved, 0 for the first (0.18.0); absent where the endpoint does not state it. */
+  n?: number;
 }
 
 /**
@@ -2138,6 +2371,21 @@ export interface VersionListing {
   next: string | null;
   /** When the origin began the listing, when it says (ISO-8601 UTC with milliseconds). */
   asOf?: string;
+  /** How many more memories there are that this version does not read, when the endpoint says so (0.18.0; see {@link needNewerIn}). */
+  needNewer?: number;
+}
+
+/** The highest number of memories that only a newer version reads which an answer is believed to name. */
+const MAX_NEED_NEWER = 1_000_000;
+
+/**
+ * How many more memories this identity has that a newer version of this package reads and this one does not (0.18.0): an endpoint
+ * that leaves such memories out for a client that does not know them says so beside the list, by `needNewer`, a whole number
+ * from 1 to {@link MAX_NEED_NEWER}. Undefined for everything else, which is no such number.
+ */
+function needNewerIn(answer: unknown): number | undefined {
+  const n = ownField(answer, 'needNewer');
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 1 && n <= MAX_NEED_NEWER ? n : undefined;
 }
 
 /** The most entries one page may hold; endpoints send far fewer, and a page above this is refused, never cut. */
@@ -2222,6 +2470,52 @@ function transportFailure(opening: string, rest: string): SaihmEndpointError {
   const err = new SaihmEndpointError(0, 'network', `${opening} ${rest}`);
   Object.defineProperty(err, OWN_OPENING, { value: opening, enumerable: false });
   return err;
+}
+
+/** The origin of an address, as a sign-in and an erase name it (0.18.0). One that does not parse is left to the request. */
+const originOf = (address: string): string => {
+  try {
+    return new URL(address).origin;
+  } catch {
+    return address;
+  }
+};
+
+/** The origin of the one address SAIHM_OLD_SIGN_IN_ADDRESS names (0.18.0). */
+function oldSignInOrigin(address: string): string {
+  const origin = originOf(address);
+  if (!/^https?:\/\/[^\s,]+$/.test(origin))
+    throw new Error('SAIHM_OLD_SIGN_IN_ADDRESS must be one address, such as https://memory.example.com. Fix it or leave it out, then start a new session.');
+  return origin;
+}
+
+/** The answers to a request for a number that say the address does not offer this sign-in (0.18.0): it does not know the route. */
+const SIGN_IN_NOT_OFFERED: ReadonlySet<number> = new Set([404, 405, 410, 501]);
+
+/**
+ * The address this client calls does not take what it signed (0.18.0): the service there offers no such sign-in, or SAIHM
+ * does not know that address. The address is named in the opening, marked as {@link transportFailure} marks it, so a long
+ * one is cut there and never cuts what to do. Exported for the render tests.
+ */
+export function addressNotTaken(status: number, code: 'sign_in_not_offered' | 'address_not_known', address: string, left = 'No sign-in was made.'): SaihmEndpointError {
+  const said = code === 'sign_in_not_offered' ? 'does not offer the sign-in that this version of SAIHM uses.' : 'is not one that SAIHM takes a sign-in or an erase for.';
+  const named = `${safeEndpoint(address).replace(/\/$/, '')} ${said}`;
+  const rest = originOf(address) === originOf(DEFAULT_ENDPOINT)
+    ? `Try again in a few minutes; if it stays, email ops@saihm.net. ${left}`
+    : `Set SAIHM_ENDPOINT_URL to ${DEFAULT_ENDPOINT}, or ask whoever runs that address to ` +
+      `${code === 'sign_in_not_offered' ? 'update it' : 'write to ops@saihm.net'}. ${left}`;
+  const err = new SaihmEndpointError(status, code, `The address ${named} ${rest}`);
+  Object.defineProperty(err, OWN_OPENING, { value: `The address ${named}`, enumerable: false });
+  return err;
+}
+
+/** A number the service sent, signed: what a sign-in, a checkout and a free start carry. `v`, `aud` and `key` from 0.18.0. */
+interface SignedNumber {
+  readonly nonce: string;
+  readonly signature: string;
+  readonly v?: 2;
+  readonly aud?: string;
+  readonly key?: string;
 }
 
 /**
@@ -2334,29 +2628,31 @@ export function staleWriteRefusal(cause: unknown, why: StaleWrite): unknown {
 const copyMayRemain = (what: string, file: string): string =>
   `the copy on this device could not be cleaned: ${what} may remain in ${file} ` +
   'until the next save there succeeds. To remove it now, delete that file: a later search makes a new one';
+/** How a sentence on what could not be saved begins beside an answer: one with every memory, or one that says what it lacks. */
+const wholeBut = (whole: boolean): string => (whole ? 'this answer is complete, but ' : '');
 /** What an answer says when the copy could not be saved (0.17.0): what that costs, and what to do. */
-const copyUnsaved = (file: string): string =>
-  `this answer is complete, but the copy of your memories on this device could not be saved in ${file}: the next session ` +
+const copyUnsaved = (file: string, whole: boolean): string =>
+  `${wholeBut(whole)}the copy of your memories on this device could not be saved in ${file}: the next session ` +
   "here reads again what that file lacks, and each read counts toward your plan's allowance. Check that the disk has room " +
   'and that the file can be read and written; a later search tries again';
+
+/** What more reads take, when a plan has none left (0.18.0). */
+export const MORE_READS = "To read more of them, upgrade, or wait for a paid plan's next month.";
+
+/** What an answer says when the marks file SAIHM_SEQ_STATE_PATH names could not be written (0.18.0): what that costs, and what to do. */
+const marksUnsaved = (code: string, whole: boolean): string =>
+  `${wholeBut(whole)}the file SAIHM_SEQ_STATE_PATH names could not be written (${code}): the next session here does ` +
+  'not know which versions this one has seen. Check that the disk has room and that the file can be read and written';
 
 /** Beside an answer when the copy of your memories on this device could not be saved: a sentence that says so, once. */
 export interface CopyNotice {
   localCacheResidual?: string;
 }
 
-/** What a recall made while the copy is on got, and what it asked with (see `SaihmProClient.copyRecallRequest`). */
-interface CopyRecall {
-  readonly resp: unknown;
-  /** The copy's count when the request this answers was sent (see `RecallCache.apply`). */
-  readonly since: number;
-  /** Taken before the first request: the turn (see {@link GoneRecords}) and the feed's erasures. */
+/** What a recall knew before its first request: the turn (see {@link GoneRecords}) and the feed's erasures. */
+interface AskedWith {
   readonly turn: number;
   readonly erasedBefore: ReadonlyMap<string, string> | undefined;
-  /** The memories the request said are held here at their current version. */
-  readonly known?: ReadonlySet<string>;
-  /** The complete listing the request was built from, and what this device had marks for before it was asked for. */
-  readonly listed?: { readonly versions: ReadonlyMap<string, ListedVersion>; readonly marked: ReadonlySet<string> };
 }
 /** The longest cell id (and `next`) a listing may carry. */
 const MAX_LISTED_CELL_ID_CHARS = 4_096;
@@ -2406,7 +2702,8 @@ export function versionListingFrom(r: unknown): VersionListing {
     if (typeof commitment !== 'string' || !LIST_HEX64.test(commitment)) return malformed('commitment');
     if (ids.has(cellId)) return malformed('a cell listed twice');
     ids.add(cellId);
-    out.push({ cellId, seq, commitment });
+    const n = (raw as { n?: unknown }).n;
+    out.push({ cellId, seq, commitment, ...(typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? { n } : {}) });
   }
   // Optional, and only a helper: a value that is not a time is left out rather than passed on.
   const at = isoTime(asOf);
@@ -2475,14 +2772,20 @@ export interface FirstLinesPage extends CopyNotice {
   readonly total: number;
   /** How many of them this device does not hold in their current version, on every page. */
   readonly notLoaded: number;
+  /** How many reads are left (0.18.0): null for no limit; absent where the endpoint does not say. */
+  readonly readsLeft?: number | null;
   /** The `after` for the next page, or null on the last one. Opaque: pass it back exactly. */
   readonly next: string | null;
   /** Whether a later page has a first line to show: false when only memories this device does not hold are left. */
   readonly linesFollow: boolean;
   /** How many memories the list counts and does not name: not held here, and their ids longer than an id is shown. */
   readonly unnamed: number;
+  /** The memories not held here that came and could not be taken, but for the unnamed, each with why (0.18.0): a search does not ask for them again. */
+  readonly refused?: NonNullable<RecallWithShared['refused']>;
   /** When the origin began the listing the page is made from, when it says (ISO-8601 UTC with milliseconds). */
   readonly asOf?: string;
+  /** How many more memories only a newer version of this package reads, when the endpoint says so (0.18.0), on every page: not in `total`. */
+  readonly needNewer?: number;
 }
 
 /** What an endpoint without the version listing answered instead: every memory, read. */
@@ -2748,6 +3051,16 @@ export interface StatusSnapshot {
   features?: unknown;
 }
 
+/** The kinds of call an allowance counts apart. */
+export type AllowanceKind = 'saves' | 'reads' | 'shares';
+
+/** How much of one kind is used (0.18.0): `limit` null where there is none, or, with `usedUp`, where the service gave no number. */
+export interface AllowanceUse {
+  used: number | null;
+  limit: number | null;
+  usedUp: boolean;
+}
+
 export interface ShareResult {
   cellId: string;
   sharer: string;
@@ -2788,11 +3101,47 @@ export interface RememberOpts {
 /** For a read whose caller may stop waiting for the answer. */
 export interface ReadOpts {
   /**
-   * The caller's cancellation. The read is not stopped by it, but an answer the caller no longer waits for shows it
-   * nothing: no update may start from a version in it (see {@link RememberOpts.cellId}).
+   * The caller's cancellation. A search ends at once (0.18.0), and reads nothing more unless another one waits for it. A
+   * read by id is not stopped by it, but an answer the caller no longer waits for shows it nothing: no update may start
+   * from a version in it (see {@link RememberOpts.cellId}).
    */
   signal?: AbortSignal;
+  /**
+   * A search only (0.18.0): take an answer made from the memories that are here by then. It says whether that is all of
+   * them ({@link RecallWithShared.complete}). Without it a search that could not look at every memory throws, so no caller
+   * takes a part for the whole.
+   */
+  parts?: boolean;
+  /**
+   * With `parts` (0.18.0): read every memory this device lacks all the same, however many reads that takes, and answer with a
+   * part even where none of them opens. Left out, such a search reads no more than a search may by itself ({@link RecallWithShared.tooMany}).
+   */
+  readAll?: boolean;
+  /**
+   * A search only (0.18.0): the longest to wait, in milliseconds, for memories this device lacks; no limit when left out.
+   * Reading goes on after it, for the next search, where a copy is kept (see {@link SaihmProClient.stopLoading}).
+   */
+  withinMs?: number;
 }
+
+/** One of this identity's own memories as its owner is shown it before it is erased (0.18.0; see {@link SaihmProClient.lookAt}). */
+export interface MemoryLook {
+  readonly cellId: string;
+  /** `current`; `gone` when this identity has no memory with that id; `unread` when the service could not give its text just now. */
+  readonly state: 'current' | 'gone' | 'unread';
+  /** Its current version or, when `unread`, the last one this device held, if any. */
+  readonly cell?: RecalledCell;
+}
+
+/** A read whose text its caller is not given (see {@link ReadOpts.signal}): no update may start from it. */
+const NOT_SHOWN: ReadOpts = { signal: AbortSignal.abort() };
+
+/**
+ * Whether a call failed for another reason than the memory it was about: the service was not reached, or something before it
+ * answered with no code, or it serves this identity nothing now.
+ */
+export const notAboutOneMemory = (e: unknown): boolean =>
+  !(e instanceof SaihmEndpointError) || [0, 401, 403, 408, 410].includes(e.status) || e.code === undefined || e.code === 'rate_limited';
 
 export interface ShareGrant {
   /** The cell to grant. The client recalls it to obtain the sharer envelope to re-wrap the DEK. */
@@ -2939,6 +3288,12 @@ export interface SaihmProClientOpts {
    */
   onboardBaseUrl?: string;
   /**
+   * The one address, such as `https://memory.example.com`, where this client signs in and erases the way versions before
+   * 0.18.0 do: for a test stand or a company's own gateway whose service does not offer the sign-in that names its address.
+   * Compared as an origin; everywhere else a service without it is refused.
+   */
+  oldSignInAddress?: string;
+  /**
    * Per-request timeout budget in milliseconds (default 30000). A request that exceeds it is aborted
    * and surfaces a typed `SaihmEndpointError(408, "timeout")`. An advanced / testing tuning knob — a
    * non-positive or non-numeric value falls back to the default.
@@ -3057,7 +3412,8 @@ export function relativeDirSetting(names: readonly DirSetting[] = ['SAIHM_HOME',
 /**
  * Why nothing is written under a relative directory setting, and what fixes it. Names the variable, never its value. An
  * earlier version wrote under such a value, so the refusal says where those files are: a key among them, for
- * SAIHM_HOME, and pointing it at an empty directory instead would leave a join free to make a new, empty identity.
+ * SAIHM_HOME, and pointing it at an empty directory instead would leave a join free to make a new, empty identity. It
+ * names that folder's own full path as the way on, and no move (0.18.0): a second key can be in the folder set since.
  */
 export function relativeDirRefusal(name: DirSetting, then: string): string {
   return (
@@ -3067,7 +3423,7 @@ export function relativeDirRefusal(name: DirSetting, then: string): string {
     `directory of the run that wrote them (a leading ~ there is a folder named ~)` +
     (name === 'SAIHM_HOME' ? ', your key among them' : '') +
     // The path last, outside every delimiter: a path may hold any character a delimiter is made of.
-    `: move them into that directory first. This run's working directory: ${safePathField(process.cwd(), MAX_PATH_FIELD_CHARS)}`
+    `: to go on with them, set ${name} to that folder's full path. This run's working directory: ${safePathField(process.cwd(), MAX_PATH_FIELD_CHARS)}`
   );
 }
 
@@ -3083,6 +3439,33 @@ export function defaultIdentityPath(): string {
  */
 export function identityHomeName(): string {
   return saihmHomeSetting() !== undefined ? 'SAIHM_HOME' : '~/.saihm';
+}
+
+/**
+ * A key kept in this computer's SAIHM folder that is not the one in use (0.18.0): its agent ID, and the folder as a message
+ * names it. The settings of an AI client can name another key (a key file, an inline key, an identity token, a folder of
+ * its own), and somebody whose memories are under the key in ~/.saihm then sees an empty list with nothing to say why.
+ * Null where there is no such file, or none this can read as a key; nothing is written, and only the agent ID is kept.
+ */
+export function otherKeyHere(agentIdHashHex: string): { readonly agentIdHash: string; readonly folder: string } | null {
+  for (const [path, folder] of [
+    [defaultIdentityPath(), identityHomeName()],
+    [pathJoin(homedir(), '.saihm', 'free-identity.key'), '~/.saihm'],
+  ] as const) {
+    let secret: Uint8Array | undefined;
+    try {
+      if (!statSync(path).isFile()) continue; // a pipe there would never end
+      secret = fromHex(readFileSync(path, 'utf-8').trim());
+      if (secret.length < 32) continue;
+      const agentIdHash = toHex(deriveIdentity(secret).agentIdHash);
+      if (agentIdHash !== agentIdHashHex) return { agentIdHash, folder };
+    } catch {
+      /* no key file there, or not one of ours to read */
+    } finally {
+      secret?.fill(0);
+    }
+  }
+  return null;
 }
 
 /** Why nothing is created under the identity's folder when its path has the shape of a key, and what fixes it. */
@@ -3143,6 +3526,16 @@ export function identityTokenSet(): boolean {
  */
 export function displayablePlan(tier: string): string | null {
   return tier === 'FREE' || MONTHLY_PAID_TIERS.has(tier) ? tier : null;
+}
+
+/**
+ * A plan setting as this package reads it (0.18.0): blank counts as left out, and a plan it knows is taken by the name it
+ * writes, whatever the case, with spaces around it, or with spaces or hyphens for the underscore. `Free` read as a paid
+ * plan, and the memory tools then asked for a payment method. Any other value is returned as it was typed.
+ */
+export function planSetting(typed: string | undefined): string | undefined {
+  if (typed === undefined || typed.trim() === '') return undefined;
+  return displayablePlan(typed.trim().toUpperCase().replace(/[\s-]+/g, '_')) ?? typed;
 }
 
 /**
@@ -3263,9 +3656,12 @@ export function defaultRecallCachePath(agentIdHashHex: string): string {
  * copy, named by the identity's hash like them, so two identities sharing a home never use each other's. Only the
  * default key file's identity keeps one (see `bootFromEnv`): that key mints any number of these tokens, so the file
  * gives nothing that the key beside it does not.
+ *
+ * A NEW NAME (0.18.0), `signin.<first 16 of the agent ID>.json`, for the sign-in that names its address: an older client on
+ * the same key keeps its own under `session.`, and neither uses or replaces the other's.
  */
-export function defaultSessionTokenPath(agentIdHashHex: string): string {
-  return pathJoin(dirname(defaultIdentityPath()), `session.${agentIdHashHex.slice(0, 16)}.json`);
+export function defaultSessionTokenPath(agentIdHashHex: string, signIn?: SignInKind): string {
+  return pathJoin(dirname(defaultIdentityPath()), signIn === 1 ? `session.${agentIdHashHex.slice(0, 16)}.json` : `signin.${agentIdHashHex.slice(0, 16)}.json`);
 }
 
 /**
@@ -3890,25 +4286,25 @@ export function resolveIdentityFromEnv(): ResolvedIdentity {
     // Self-join enabled but no identity yet => guide the agent to the join tool rather than
     // surfacing a raw env-var error (a memory tool was called before `saihm_join`).
     //
-    // IT SAYS WHAT WAS CHECKED and asks the question the join used to skip. On a hosted agent's fresh
-    // machine this is the first thing every session saw, and "Say 'Join SAIHM'" was the only way
-    // forward it offered - so an operator whose memory lived on another machine was led, session after
-    // session, into minting a new and empty one. The import path comes first because it is the one
-    // nobody would find unprompted. A `'path'` config error because the message carries the default
-    // key path; its remedy does not fit the plain-message budget.
+    // THE NEW CUSTOMER'S ONE STEP COMES FIRST (0.18.0), right after what is so: it stood behind 642 characters. The other
+    // two ways follow it at once, before anything is run: an operator whose memory lives on another machine was once led,
+    // session after session, into minting a new and empty one, so the step says that it starts an empty memory, and
+    // `saihm_join` asks the question again before it makes a key. What was checked stands last, for whoever set something.
+    // A `'path'` config error because the message carries the default key path; its remedy does not fit the
+    // plain-message budget.
     if (selfJoinEnabled())
       throw noIdentity(new SaihmConfigError(
-        `No SAIHM memory yet on this device. Checked ${IDENTITY_ENV}, SAIHM_MASTER_SECRET_FILE and ` +
-          // SAIHM_HOME-derived, so shown only when it has the shape of a path.
-          `SAIHM_MASTER_SECRET_HEX (none set) and ${displayableKeyPath(defaultIdentityPath()) ?? 'the default key file'} (not there). Tell the ` +
-          'operator: "SAIHM memory is installed but not active yet. Already have a SAIHM identity? ' +
+        'No SAIHM memory yet on this device. Tell the operator: "SAIHM memory is installed but not active yet. ' +
+          "New to SAIHM? Say 'Add SAIHM' to start a new, empty memory. Already have a SAIHM identity? " +
           'Do not join: run npx -y @saihm/mcp-server-pro export-identity where it lives, set ' +
           `${IDENTITY_ENV} and ${PASSPHRASE_ENV} in this environment's settings (environment ` +
           'variables or secrets - never in this chat or a file in the repository; each host\'s steps ' +
           "are in the package README under Hosted agent environments), then start a new session. " +
-          "New to SAIHM? Say 'Add SAIHM' to start a new, empty memory. " +
           ENTERPRISE_KEY_STEP +
-          '" Run the saihm_join tool only when they ask to join, then try again. Never ask for either value in the chat.',
+          '" Run the saihm_join tool only when they ask to join, then try again. Never ask for either value in the chat. ' +
+          // SAIHM_HOME-derived, so shown only when it has the shape of a path.
+          `Checked ${IDENTITY_ENV}, SAIHM_MASTER_SECRET_FILE and SAIHM_MASTER_SECRET_HEX (none set) and ` +
+          `${displayableKeyPath(defaultIdentityPath()) ?? 'the default key file'} (not there).`,
         'path',
       ));
     throw noIdentity(new Error(
@@ -3962,11 +4358,11 @@ export function resolveIdentityFromEnv(): ResolvedIdentity {
   try {
     master = fromHex(secretHex.trim());
   } catch {
-    throw badSecret('must hold canonical lowercase hex');
+    throw badSecret('must hold a SAIHM key: an even number of the characters 0-9 and a-f, 64 or more, and nothing else');
   }
   if (master.length < 32) {
     master.fill(0);
-    throw badSecret('must decode to >= 32 bytes');
+    throw badSecret('must hold a whole SAIHM key: 64 or more of the characters 0-9 and a-f');
   }
   // THE LABEL IS CHECKED, not trusted. It travels in clear so a reader can tell tokens apart, and it
   // is bound into the ciphertext, so a token that opens with a label naming some other identity was
@@ -3982,12 +4378,14 @@ export function resolveIdentityFromEnv(): ResolvedIdentity {
   // SAIHM_TIER through as a tier of '', which the constructor then reported as a missing payment
   // method. A blank is what a `${SAIHM_TIER:-}` reference yields wherever the variable is unset, so it
   // now falls through like an unset one: to the token's tier, then to the self-join default.
+  const set = planSetting(process.env.SAIHM_TIER);
+  const carried = planSetting(imported?.tier);
   return {
     master,
-    tier: process.env.SAIHM_TIER || imported?.tier || (selfJoinEnabled() ? 'FREE' : undefined),
-    tierFrom: process.env.SAIHM_TIER
+    tier: set ?? carried ?? (selfJoinEnabled() ? 'FREE' : undefined),
+    tierFrom: set !== undefined
       ? 'SAIHM_TIER'
-      : imported?.tier
+      : carried !== undefined
         ? 'SAIHM_IDENTITY'
         : selfJoinEnabled()
           ? 'default'
@@ -4267,6 +4665,8 @@ class SeqState {
    */
   private batching = false;
   private pendingFlush = false;
+  /** Why the marks file the operator named could not be written the last time it was tried (0.18.0); undefined once it is. */
+  unsaved: string | undefined;
 
   /**
    * Run `fn` with persistence COALESCED: at most one file write, at the end, however many marks
@@ -4372,18 +4772,23 @@ class SeqState {
     }
     try {
       this.flushMarks(this.path);
+      this.unsaved = undefined;
     } catch (e) {
       // AN EXPLICIT PATH STILL THROWS. The operator named this file; that it cannot be written is a
       // fact about their configuration and it is theirs to see, carried up through `markPathBearing`
       // so the directory Node named survives the message budget whole.
-      if (this.pathIsExplicit) throw e;
+      if (this.pathIsExplicit) {
+        this.unsaved = nodeErrorCode(e);
+        throw e;
+      }
       // A DEFAULTED path never propagates. `observe` runs from `remember` AFTER the endpoint has
       // accepted the write, so throwing would report a stored cell as a failed one - the outcome
       // `RecallCache.upsert` refuses in as many words. Marks stay correct in memory; only their
       // survival across a restart is lost, and a cold client re-seeds from the live envelope anyway.
       // Given up on for the rest of the run rather than retried: a directory unwritable now is
       // unwritable a millisecond later, and a failing syscall per write costs more than the
-      // guarantee is worth. A restart re-attempts.
+      // guarantee is worth. A file that Windows does not let go for a moment is no such case:
+      // `replaceFile` has tried it again by then. A restart re-attempts.
       this.path = undefined;
       // WHAT failed, not where it was caught. A read failure and a write failure send an operator to
       // different files with different fixes, and only one of them is the directory.
@@ -4415,7 +4820,8 @@ class SeqState {
     // sequence space this file exists to defend. The per-cell MAXIMUM keeps both views, and a
     // maximum is the correct merge because the mark is monotonic by construction.
     //
-    // Read-then-rename is still not atomic: a write landing between them is lost. That is a lost
+    // Read-then-rename is still not atomic: a write landing between them is lost (on Windows the
+    // rename may come half a second later: see `replaceFile`). That is a lost
     // mark, not a corrupt one - the next touch of that cell re-seeds from the live envelope over the
     // AEAD-authenticated path - so the worst case degrades to the state a cold client already
     // occupies. That is the strongest claim available without a lock file, and it is stated rather
@@ -4433,7 +4839,7 @@ class SeqState {
     let onDisk: Record<string, unknown> = {};
     let diskRaw: string | undefined;
     try {
-      diskRaw = readFileSync(path, 'utf-8');
+      diskRaw = whenLetGo(() => readFileSync(path, 'utf-8'));
     } catch (e) {
       // THE BENIGN SET IS "THERE ARE NO MARKS OF OURS HERE TO LOSE", not "the read succeeded".
       // ENOENT - nothing at this path. EISDIR - a directory, which is not a marks file. ENOTDIR - a
@@ -4524,7 +4930,7 @@ class SeqState {
     const tmp = `${path}.tmp.${process.pid}.${Date.now()}.${SeqState.tmpCounter++}`;
     writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600, flag: 'wx' });
     try {
-      renameSync(tmp, path); // atomic; inherits the tmp file's 0600 mode
+      replaceFile(tmp, path); // atomic; inherits the tmp file's 0600 mode
     } catch (e) {
       // The tmp already holds the full contents. Nothing in this package sweeps stale tmp files, and
       // no later purge reaches one: `forget()` and a delta recall both rewrite `<path>`, which the tmp
@@ -4583,7 +4989,7 @@ class SeqState {
     // named for a replayed envelope below the mark is the one that says so. A third source, a cell a
     // recall answers from the copy, is marked only at the number the copy's own authenticated version
     // carries and the listing states (or leaves unstated, for that very version), and never when a mark above it is
-    // held (`knownHere`, `overtaken`).
+    // held (`atListedVersion`, `overtaken`).
     this.observedLive.add(cellId);
     if (this.hwm.admit(this.agentIdHashHex, cellId, seq)) {
       this.cellIds.add(cellId);
@@ -4650,6 +5056,14 @@ class GoneRecords {
     if (t !== undefined && t < turn) this.at.delete(cellId);
   }
 
+  /** The memories that have become known gone since `turn`, and that no later request showed live (0.18.0). */
+  foundSince(turn: number): ReadonlySet<string> {
+    this.noteFeed();
+    const out = new Set<string>();
+    for (const [id, t] of this.at) if (t > turn) out.add(id);
+    return out;
+  }
+
   /** Whether the memory is known gone here now. */
   has(cellId: string): boolean {
     this.noteFeed();
@@ -4690,29 +5104,25 @@ class GoneRecords {
 //
 // OLDER VERSIONS kept the copy unencrypted, in two places. Under the default name `recall.<first 16 of the agent ID>.json`,
 // which this version no longer uses: that file and the temporary files its saves left are removed at EVERY start,
-// whatever the copy setting (`removeLegacyRecallCopy`). And at an explicit SAIHM_RECALL_CACHE_PATH, which every version
-// uses: an old-format file there is read again and re-sealed under the file's lock when it is loaded (`load`). An older
-// client still running on the same key writes its unencrypted copy again at its next save, and the next start or save of
-// this version removes or re-seals it; a copy written by this version is one an older client cannot open, so that client
-// starts with a full recall.
+// whatever the copy setting (`removeLegacyRecallCopy`), once this copy has taken in what the file holds (0.18.0). And at an
+// explicit SAIHM_RECALL_CACHE_PATH, which every version uses: an old-format file there is read again and re-sealed under
+// the file's lock when it is loaded (`load`). An older client still running on the same key writes its unencrypted copy
+// again at its next save, and the next start or save of this version removes or re-seals it; a copy written by this
+// version is one an older client cannot open, so that client starts with a full recall.
 //
-// SELF-WRITE COHERENCE: a delta recall SKIPS cellIds it sends as known, so a client's own in-place
-// UPDATE (remember with an existing cellId) or fresh create would be invisible to its next recall.
-// remember() and forget() therefore update this cache directly (upsert / remove), keeping a client
-// coherent with its OWN writes.
+// SELF-WRITE COHERENCE: a search asks only for what the copy lacks, so a client's own in-place UPDATE (remember with an
+// existing cellId) or fresh create is put into the copy directly, and a forget takes the memory out of it (upsert /
+// remove), keeping a client coherent with its OWN writes.
 //
 // OTHER WRITERS' VERSIONS: an update made by another computer, or by another session here since this
-// one last took the file in, keeps the cell's id. So a recall sends as known only the cells the copy holds
+// one last took the file in, keeps the cell's id. So a search answers from the copy only the cells it holds
 // at the version the endpoint's complete version listing states, commitment and sequence number
-// (`knownHere`), and the delta sends the current version of every other cell. A version written after the listing was
-// read is fetched by the next recall. Without a listing the recall is a full one; a listing that
+// (`atListedVersion`), and asks for every other one by its id. A version written after the listing was
+// read is fetched by the next search. Without a listing the recall is a full one; a listing that
 // cannot be used fails the recall.
 const RECALL_CACHE_LOCK_WAIT_MS = 5_000;
 /** The share map file is rewritten at least this often while the feed runs, so its `asOf` stays near the truth. */
 const SHARE_STATES_WRITE_MS = 60_000;
-const RECALL_CACHE_LOCK_STALE_MS = 30_000;
-const RECALL_CACHE_LOCK_MALFORMED_GRACE_MS = 1_000;
-const LOCK_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
 /** The recall copy's seal (0.16.0): what its key is derived for, and what every entry's associated data starts with. */
 const RECALL_COPY_DOMAIN = 'SAIHM recall copy v1';
 /** The recall copy's key length in bytes. */
@@ -4776,11 +5186,12 @@ function openCopyEntry(k: RecallCopyKey, cellId: string, seq: string, commitment
  * device's copy does.
  */
 function sealedInMemory(k: RecallCopyKey, c: RecalledCell, sealed: string): RecalledCell {
-  const { cellId, seq, commitmentHash } = c;
+  const { cellId, seq, commitmentHash, savedAt } = c;
   return {
     cellId,
     seq,
     commitmentHash,
+    ...(savedAt === undefined ? {} : { savedAt }),
     get plaintext(): string {
       return openCopyEntry(k, cellId, seq, commitmentHash, '', sealed)!;
     },
@@ -4788,11 +5199,101 @@ function sealedInMemory(k: RecallCopyKey, c: RecalledCell, sealed: string): Reca
 }
 
 /**
- * How long a search waits for another session on this device that is loading what both lack, and how often it looks. A
- * little longer than one request may take: given up sooner, the same memories are read, and counted, twice.
+ * How long a session waits for the next step of another one on this device that is loading what both lack, and how often it
+ * looks. A little longer than a step takes that is asked for a second time: given up sooner, the same memories are read,
+ * and counted, twice.
  */
-const LOAD_WAIT_MS = REQUEST_TIMEOUT_MS + 5_000;
+const LOAD_WAIT_MS = 2 * REQUEST_TIMEOUT_MS + 5_000;
 const LOAD_POLL_MS = 100;
+/** How often the session that loads touches its lease while it waits for a step: well within the time after which it is taken over. */
+const LOAD_BEAT_MS = 10_000;
+/** How often in a row a step may fail, or bring nothing, before a load ends, and the pause before the next try. */
+const STEP_TRIES = 3;
+const STEP_PAUSE_MS = 1_000;
+/** The bytes of ids one step names at the most, far under the 1 MiB a request may hold. */
+const STEP_IDS_BYTES = 262_144;
+/** Every memory takes more bytes of an answer than this: so many ids fill a step. */
+const LEAST_ROW_BYTES = 8_192;
+/** How often a search begins at the most: again only where a memory left while it was on its way (see `recallAnswer`). */
+const SEARCH_ROUNDS = 3;
+/** A load that took longer than this, or several steps, asks for the listing once more at its end (see `lastLook`). */
+const LOOK_AGAIN_MS = 5_000;
+
+/** Takes the size of a call's answer. */
+interface AnswerSize {
+  bytes?: number;
+}
+
+/** What a search keeps of the pointers to memories shared with this identity (see {@link RecallWithShared}). */
+type Pointers = Pick<RecallWithShared, 'announcements' | 'announcementsTruncated' | 'announcementsSkipped' | 'announcementsOrder' | 'announcementsTotal'>;
+/** A load of this identity's memories (see `SaihmProClient.runLoad`). */
+class MemoryLoad extends Load<{ readonly v: ListedVersion; readonly since: number; readonly heard: number }> {
+  /** The listing the last search that joined it found something missing by. */
+  listed: ReadonlyMap<string, ListedVersion> = new Map();
+  /** The pointers its last answer carried, from an endpoint that knows no steps. */
+  beside: Pointers | undefined;
+  /** The listing at its end, and when it was asked for (performance.now()): it says nothing to a search whose own is later. */
+  last: { readonly versions: ReadonlyMap<string, ListedVersion>; readonly askedAt: number } | undefined;
+}
+/**
+ * A step's answer as a load takes it. With `beside` it came from an endpoint that knows no steps, and may hold more than was
+ * asked for; `live` names every memory there is, in the order they were first saved.
+ */
+type TakenStep = StepAnswer & { readonly beside?: Pointers; readonly live?: ReadonlySet<string> };
+/** A complete version listing (see `SaihmProClient.checkedVersions`), and what it says of reading in steps. */
+interface Listed {
+  readonly kind: 'complete';
+  readonly versions: Map<string, ListedVersion>;
+  readonly asOf?: string;
+  readonly steps?: StepsOffer;
+  /** The highest number a page names of memories that only a newer version reads (0.18.0). */
+  readonly needNewer?: number;
+  /** Whether two listings were asked for, the second because the first left out a memory held here. */
+  readonly twice: boolean;
+  /** The copy's count when it was complete: what was asked for after that is the later word on a memory. */
+  readonly heard: number;
+}
+
+/** Whether a recall's row is about a memory another agent shared: it says so, and is no memory found, with its envelope. */
+const isPointer = (row: unknown): boolean => {
+  if (typeof row !== 'object' || row === null || Array.isArray(row)) return false;
+  const { shared, found, wire } = row as { shared?: unknown; found?: unknown; wire?: unknown };
+  return shared === true && !(found && wire);
+};
+
+/**
+ * A listing in the order the memories were first saved, where it states each one's place (0.18.0), else as it is, by id. A
+ * load reads in this order, as a recall of everything always answered, so that the last one saved is the last to come here
+ * and the first on the list of first lines.
+ */
+function inPlace(versions: Map<string, ListedVersion>): Map<string, ListedVersion> {
+  const cells: ListedVersion[] = [];
+  for (const [, c] of versions) cells.push(c);
+  if (cells.some((c) => c.n === undefined)) return versions;
+  return new Map(cells.sort((a, b) => a.n! - b.n!).map((c) => [c.cellId, c]));
+}
+
+/** What an endpoint without the version listing answers it with: every memory, read, and the copy's count from before it was asked. */
+interface AllRead {
+  readonly kind: 'recall-all';
+  readonly rows: unknown[];
+  readonly since: number;
+}
+
+/** An answer to a step that this client cannot take for one. */
+const malformedStep = (what: string): SaihmEndpointError =>
+  new SaihmEndpointError(502, 'malformed_response', `endpoint returned a malformed step of a recall (${what})`);
+
+/**
+ * Whether a step that failed so may be asked for again: a time limit, a connection that failed, an answer larger than this
+ * client takes, or a service that was not there for a moment. `free`: asking again under the same number costs nothing. Where
+ * it is counted once more, only what a smaller step can cure.
+ */
+function mayAskAgain(e: unknown, free: boolean): boolean {
+  if (!(e instanceof SaihmEndpointError)) return false;
+  if (e.status === 408 || e.code === 'response_too_large') return true;
+  return free && (e.code === 'network' || (e.status >= 502 && e.status <= 504 && (e.code === undefined || e.code === 'bad_gateway' || e.code === 'upstream_unavailable')));
+}
 
 /** The most characters of sealed text a copy kept in memory alone holds (0.17.0), about 48 MB of memories. */
 const SESSION_COPY_MAX_CHARS = 67_108_864;
@@ -4804,9 +5305,17 @@ const numberOf = (c: RecalledCell): bigint => seqFromDecimal(c.seq) ?? -1n;
 const numberListed = (v: ListedVersion): bigint => seqFromDecimal(v.seq) ?? MAX_SEQ;
 
 /**
+ * Whether a file is there and this account may not read it: one that a run under another account left. No later look
+ * changes that, so it is taken for no copy, and the next save replaces it (0.18.0). Not on Windows, where the same code
+ * can mean that another program holds the file for a moment.
+ */
+const notOurs = (e: unknown): boolean =>
+  process.platform !== 'win32' && ['EACCES', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '');
+
+/**
  * Which copy is at `path` now: every save puts a new file there. By identity, size and time, and by how it ends, which is
  * with the seal of the version that came last: an inode is used again and a clock is coarse. Undefined when there is none;
- * one that is there and cannot be read throws.
+ * one that is there and cannot be read just now throws. One this account may not read has no end to go by (0.18.0).
  */
 function stampOf(path: string): string | undefined {
   try {
@@ -4821,7 +5330,9 @@ function stampOf(path: string): string | undefined {
     }
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw e;
+    if (!notOurs(e)) throw e;
+    const st = statSync(path, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}`;
   }
 }
 
@@ -4831,6 +5342,8 @@ interface RecallCopyEntry {
   commitmentHash: string;
   sealed: string;
   afterErasure?: string;
+  /** When the version was saved ({@link RecalledCell.savedAt}), from 0.18.0. An older version leaves it out of what it writes. */
+  savedAt?: string;
 }
 
 /**
@@ -4848,59 +5361,14 @@ interface PostErasureVersion {
 /**
  * Run `fn` holding `<path>.lock`, the cross-process lock every save of the copy at `path` takes (see
  * `RecallCache.withWriteLock`, which adds re-entrancy within one process). A lock whose holder process is gone, or that
- * is older than RECALL_CACHE_LOCK_STALE_MS, is taken over; a live holder past `waitMs` makes the call throw. The wait
+ * has not been touched for 30 seconds, is taken over; a live holder past `waitMs` makes the call throw. The wait
  * holds up this whole process. Also taken, 0.16.0, around the removal of an older version's copy, whose saves take the
  * same lock.
  */
 function withCopyFileLock<T>(path: string, fn: () => T, waitMs = RECALL_CACHE_LOCK_WAIT_MS): T {
   // Pinned like the directory the cache itself creates (see persistLocked).
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const lock = `${path}.lock`;
-  const token = `${process.pid} ${Date.now()} ${randomBytes(8).toString('hex')}`;
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      writeFileSync(lock, token, { mode: 0o600, flag: 'wx' });
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    }
-    let holder: string;
-    let age: number;
-    try {
-      holder = readFileSync(lock, 'utf-8');
-      age = Date.now() - statSync(lock).mtimeMs;
-    } catch {
-      continue; // released between the create and the read
-    }
-    const pid = Number(holder.split(' ')[0]);
-    // An empty or unparseable lock is one being written right now (the create and the write are two steps), so it
-    // is only taken over once it is clearly abandoned.
-    const wellFormed = Number.isInteger(pid) && pid > 0;
-    const abandoned =
-      age > RECALL_CACHE_LOCK_STALE_MS || (wellFormed ? !processAlive(pid) : age > RECALL_CACHE_LOCK_MALFORMED_GRACE_MS);
-    if (abandoned) {
-      try {
-        if (readFileSync(lock, 'utf-8') === holder) unlinkSync(lock);
-      } catch {
-        /* its owner or another waiter got there first */
-      }
-      continue;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`the recall cache is locked by process ${wellFormed ? pid : 'unknown'}`);
-    }
-    Atomics.wait(LOCK_WAIT_CELL, 0, 0, 5);
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      if (readFileSync(lock, 'utf-8') === token) unlinkSync(lock);
-    } catch {
-      /* already gone */
-    }
-  }
+  return withFileLock(`${path}.lock`, waitMs, fn, 'the recall cache');
 }
 
 /** The names of the temporary files saves of the copy at `path` left beside it (`<name>.tmp.<pid>.<ms>`). */
@@ -4920,7 +5388,7 @@ function copyTempNames(path: string): string[] {
  * older version's holds it unencrypted, and nothing else removes it, since every later save writes `path`, not it.
  * Bounded like `sweepStaleIdentityTemps`: the exact prefix on listed names, regular files of this user only (lstat:
  * a link is never followed), each unlinked by its exact name; and the lock's own rule for an abandoned holder: its
- * process is gone, or the file is older than RECALL_CACHE_LOCK_STALE_MS. Returns how many were left in place.
+ * process is gone, or the file is older than LOCK_STALE_MS. Returns how many were left in place.
  */
 function sweepCopyTemps(path: string): number {
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
@@ -4935,7 +5403,7 @@ function sweepCopyTemps(path: string): number {
       }
       const pid = Number(name.slice(basename(path).length + '.tmp.'.length).split('.')[0]);
       const holderAlive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && processAlive(pid);
-      if (holderAlive && Date.now() - st.mtimeMs <= RECALL_CACHE_LOCK_STALE_MS) {
+      if (holderAlive && Date.now() - st.mtimeMs <= LOCK_STALE_MS) {
         left++;
         continue;
       }
@@ -4961,13 +5429,12 @@ export function legacyRecallCachePath(agentIdHashHex: string): string {
 /**
  * Remove the copy an older version kept unencrypted under the default name, and the temporary files its saves left, at
  * EVERY start (0.16.0) and whatever the copy setting: SAIHM_RECALL_CACHE=0, a temporary home and an identity that keeps
- * no copy included, so no unencrypted copy outlives the first start of this version on the device. Held under that
- * file's own lock, which every older version's save takes, so a save of an older client still running is either done
- * before it or writes the file again after it (and the next start removes that). Only a regular file of this user's is
- * removed, never through a link. `inUse` is the copy this process keeps: an explicit SAIHM_RECALL_CACHE_PATH naming this
- * very file is the copy in use, which `load` re-seals instead. Never throws. Null when there was nothing to remove.
+ * no copy included, so no unencrypted copy outlives the first start of this version on the device. `inUse` is the copy
+ * this process keeps: an explicit SAIHM_RECALL_CACHE_PATH naming this very file is the copy in use, which `load` re-seals
+ * instead. `keep` takes in what the file holds before it goes (0.18.0; see `RecallCache.takeOld`): where it says false, the
+ * file stays. Never throws. Null when there was nothing to remove.
  */
-function removeLegacyRecallCopy(agentIdHashHex: string, inUse: string | undefined): 'removed' | 'not-removed' | null {
+function removeLegacyRecallCopy(agentIdHashHex: string, inUse: string | undefined, keep?: (path: string) => boolean): 'removed' | 'not-removed' | null {
   let legacy: string;
   try {
     legacy = legacyRecallCachePath(agentIdHashHex);
@@ -4975,31 +5442,41 @@ function removeLegacyRecallCopy(agentIdHashHex: string, inUse: string | undefine
     return null; // no identity folder can be named: there is no old copy to name either
   }
   if (inUse !== undefined && pathResolve(inUse) === pathResolve(legacy)) return null;
+  return removeCopy(legacy, keep);
+}
+
+/**
+ * Remove the copy at `path` and the temporary files saves of it left (0.16.0). Held under that file's own lock, which
+ * every version's save takes, so a save of a client still running is either done before it or writes the file again after
+ * it (and the next start removes that). Only a regular file of this user's is removed, never through a link. Never throws.
+ * Null when there was nothing to remove.
+ */
+function removeCopy(path: string, keep?: (path: string) => boolean): 'removed' | 'not-removed' | null {
   const present = (): boolean => {
     try {
-      lstatSync(legacy);
+      lstatSync(path);
       return true;
     } catch {
       return false;
     }
   };
-  if (!present() && copyTempNames(legacy).length === 0) return null;
+  if (!present() && copyTempNames(path).length === 0) return null;
   let left = 0;
   try {
-    withCopyFileLock(legacy, () => {
+    withCopyFileLock(path, () => {
       try {
-        const st = lstatSync(legacy);
+        const st = lstatSync(path);
         const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-        if (st.isFile() && (uid === null || st.uid === uid)) unlinkSync(legacy);
+        if (st.isFile() && (uid === null || st.uid === uid) && keep?.(path) !== false) unlinkSync(path);
       } catch {
         /* gone already, or not ours to remove: counted below */
       }
-      left = sweepCopyTemps(legacy);
+      left = sweepCopyTemps(path);
     });
   } catch {
     /* the lock could not be taken: whatever is there stays, and is reported */
   }
-  return present() || left > 0 || copyTempNames(legacy).length > 0 ? 'not-removed' : 'removed';
+  return present() || left > 0 || copyTempNames(path).length > 0 ? 'not-removed' : 'removed';
 }
 
 // WHAT A SESSION DOES NOT HOLD SAYS NOTHING (0.17.0): the rule of a partial copy. A session starts with the free list, so
@@ -5041,6 +5518,10 @@ class RecallCache {
   private due = false;
   /** Whether the last save failed (see {@link unsaved}). */
   private failed = false;
+  /** By cellId, the count when the request was sent that brought the version held here, asked for by its id (0.18.0). */
+  private readonly readHere = new Map<string, number>();
+  /** The searches and loads on their way (0.18.0); see {@link underWay}. */
+  private busy = 0;
   /** Cells whose version the copy knows to be newer than an erasure of their id (0.16.0); see {@link PostErasureVersion}. */
   private postErasure = new Map<string, PostErasureVersion>();
   /** The bound of a copy in memory alone (see {@link trim}). */
@@ -5116,6 +5597,27 @@ class RecallCache {
     return this.path !== undefined || this.inMemory;
   }
 
+  /** Whether what comes is held: in a copy, or while a search is on its way where no copy is kept (0.18.0). */
+  get holding(): boolean {
+    return this.configured || this.busy > 0;
+  }
+
+  /**
+   * A search or a load begins; call what this returns once, when it ends (0.18.0). What is held stays until the last of them
+   * has its answer: a copy in memory alone is brought back within its bound only then, and after each save (see
+   * {@link trim}), and where no copy is kept, what a search has read is let go of then. What this process saved, erased or
+   * found gone stays known: a read by id may still be on its way.
+   */
+  underWay(): () => void {
+    this.busy++;
+    return () => {
+      this.busy--;
+      if (this.busy > 0) return;
+      if (this.configured) this.trim();
+      else for (const m of [this.cells, this.readHere]) m.clear();
+    };
+  }
+
   /** The count of changes made here so far: take it before a request is sent (see {@link apply}). */
   get version(): number {
     return this.count;
@@ -5142,11 +5644,12 @@ class RecallCache {
 
   /**
    * The file's entries, opened: each sealed entry that opens under this identity's copy key, and each old-format
-   * (unencrypted) entry an older version wrote, with `legacy` set when there was one. Null when there is no file, or it is
-   * not a JSON object (a cold start: a full recall rebuilds it). One that is there and cannot be read throws (0.17.0): it is
-   * no empty copy.
+   * (unencrypted) entry an older version wrote, with `legacy` set when there was one. Null when there is no file, it is
+   * another account's, or it is not a JSON object (a cold start: a full recall rebuilds it). One that is there and cannot be
+   * read just now throws (0.17.0): it is no empty copy. An entry this process holds as the file has it is not opened a second
+   * time (0.18.0): a session that waits while another one loads takes in the file after each of its steps.
    */
-  private readFile(): {
+  private readFile(path = this.path!): {
     cells: Map<string, RecalledCell>;
     postErasure: Map<string, PostErasureVersion>;
     sealedOf: Array<[RecalledCell, { afterErasure: string; sealed: string }]>;
@@ -5154,9 +5657,9 @@ class RecallCache {
   } | null {
     let raw: string;
     try {
-      raw = readFileSync(this.path!, 'utf-8');
+      raw = readFileSync(path, 'utf-8');
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' && !notOurs(e)) throw e;
       return null; // no cache yet — cold start
     }
     let obj: unknown;
@@ -5178,9 +5681,17 @@ class RecallCache {
       if (typeof e.seq !== 'string' || typeof e.commitmentHash !== 'string') continue;
       if (typeof e.sealed === 'string') {
         const after = typeof e.afterErasure === 'string' ? e.afterErasure : '';
+        const mine = this.cells.get(cellId);
+        const known = mine === undefined ? undefined : this.sealedOf.get(mine);
+        if (mine !== undefined && known?.sealed === e.sealed && known.afterErasure === after && mine.seq === e.seq && mine.commitmentHash === e.commitmentHash) {
+          out.cells.set(cellId, mine);
+          out.sealedOf.push([mine, known]);
+          if (after !== '') out.postErasure.set(cellId, { digest: after, seq: e.seq, commitmentHash: e.commitmentHash });
+          continue;
+        }
         const text = this.copyKey === undefined ? null : openCopyEntry(this.copyKey, cellId, e.seq, e.commitmentHash, after, e.sealed);
         if (text === null) continue; // another identity's, moved, altered or torn: left out, and fetched again
-        const cell: RecalledCell = { cellId, plaintext: text, seq: e.seq, commitmentHash: e.commitmentHash };
+        const cell: RecalledCell = { cellId, plaintext: text, seq: e.seq, commitmentHash: e.commitmentHash, ...savedAtOf(e.savedAt) };
         out.cells.set(cellId, cell);
         out.sealedOf.push([cell, { afterErasure: after, sealed: e.sealed }]);
         if (after !== '') out.postErasure.set(cellId, { digest: after, seq: e.seq, commitmentHash: e.commitmentHash });
@@ -5263,10 +5774,11 @@ class RecallCache {
    * is there cannot be read, the copy in memory stays, and the save stays due. With the erasure feed off (see
    * {@link takeFile}) a memory the file never held is then held back: no file could show its erasure by another session.
    */
-  private persist(): void {
+  private persist(gone: readonly string[] = []): void {
     try {
       this.withWriteLock(() => {
         this.takeFile();
+        for (const id of gone) this.leave(id);
         this.persistLocked();
       });
       this.failed = false;
@@ -5295,9 +5807,13 @@ class RecallCache {
       s = { afterErasure, sealed: sealCopyEntry(this.copyKey!, c, afterErasure) };
       this.sealedOf.set(c, s);
     }
-    return afterErasure === ''
-      ? { seq: c.seq, commitmentHash: c.commitmentHash, sealed: s.sealed }
-      : { seq: c.seq, commitmentHash: c.commitmentHash, sealed: s.sealed, afterErasure };
+    return {
+      seq: c.seq,
+      commitmentHash: c.commitmentHash,
+      sealed: s.sealed,
+      ...(afterErasure === '' ? {} : { afterErasure }),
+      ...(c.savedAt === undefined ? {} : { savedAt: c.savedAt }),
+    };
   }
 
   private persistLocked(): void {
@@ -5319,21 +5835,28 @@ class RecallCache {
     // umask of 0 the default is 0777.
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const tmp = `${this.path}.tmp.${process.pid}.${Date.now()}`;
-    writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600, flag: 'wx' });
+    let mine = true;
     try {
+      try {
+        writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600, flag: 'wx' });
+      } catch (e) {
+        mine = (e as NodeJS.ErrnoException).code !== 'EEXIST'; // there already: not this save's, and not touched
+        throw e;
+      }
       // Taken from the file as written, before it has the name another session may replace: never another one's file.
       const written = stampOf(tmp);
-      renameSync(tmp, this.path); // atomic; inherits the tmp file's 0600 mode
+      replaceFile(tmp, this.path); // atomic; inherits the tmp file's 0600 mode
       this.fileKnown = written;
       this.onFile = ids;
       this.due = false;
     } catch (e) {
-      // The tmp already holds the full contents, and no later save reaches it: `forget()` and a delta recall both
-      // rewrite `<path>`, which the tmp is not. Unlinked here because `wx` above proves THIS process created it — an
-      // exact name, never a glob, so another process's in-flight tmp is never touched. A kill between the write and
-      // the rename still leaves one, inherent to tmp-then-rename; the next start removes it (see `sweepCopyTemps`).
+      // The tmp holds the contents, whole or as far as a full disk let it get (0.18.0), and no later save reaches it:
+      // `forget()` and a recall both rewrite `<path>`, which the tmp is not. Unlinked here because `wx` above proves THIS
+      // process created it — an exact name, never a glob, so another process's in-flight tmp is never touched. A kill
+      // between the write and the rename still leaves one, inherent to tmp-then-rename; the next start removes it (see
+      // `sweepCopyTemps`).
       try {
-        unlinkSync(tmp);
+        if (mine) unlinkSync(tmp);
       } catch {
         /* never created, or already gone */
       }
@@ -5348,7 +5871,7 @@ class RecallCache {
   // appends the line and removes the cell under the same lock, so a save either lands before the erasure (and the
   // forgetting session's own write replaces it) or reads the feed after the line exists (and drops the cell).
   // Re-entrant within one process (a forget holds it across the removal's own save). A lock whose holder process is
-  // gone, or that is older than RECALL_CACHE_LOCK_STALE_MS, is taken over; a live holder past RECALL_CACHE_LOCK_WAIT_MS
+  // gone, or that is older than LOCK_STALE_MS, is taken over; a live holder past RECALL_CACHE_LOCK_WAIT_MS
   // makes the call throw, which every caller already reports as a residual. The lock itself is `withCopyFileLock`.
   private lockDepth = 0;
   /** How long a save waits for a live holder: not at all inside {@link withoutWaiting}. */
@@ -5406,6 +5929,27 @@ class RecallCache {
   /** Every cell, the one whose current version came here last first: every save and read puts a new version at the end. */
   newestHereFirst(): RecalledCell[] {
     return this.all().reverse();
+  }
+
+  /**
+   * Put the cells named in `order` into that order, in the places they have among the others: a load that turned its queue round
+   * (see `Load.turn`) brought the newest first, and the list of first lines would begin with the oldest from then on. Written,
+   * it is so for the next session; unwritable, it stays due like any other save.
+   */
+  arrange(order: readonly string[]): void {
+    const here = order.filter((id) => this.cells.has(id));
+    if (here.length < 2) return; // nothing to put in order, and nothing to write
+    const named = new Set(here);
+    let n = 0;
+    const cells: RecalledCell[] = [];
+    for (const [id, c] of this.cells) cells.push(named.has(id) ? this.cells.get(here[n++]!)! : c);
+    this.cells = new Map(cells.map((c) => [c.cellId, c]));
+    this.due = true;
+    try {
+      this.save();
+    } catch {
+      /* see above */
+    }
   }
 
   /**
@@ -5476,13 +6020,32 @@ class RecallCache {
     return true;
   }
 
-  /** {@link takeFile}, for all but a save: a file that cannot be read just now says nothing, and is looked at again at the next call. */
-  takeIn(): boolean {
-    try {
-      return this.takeFile();
-    } catch {
-      return false;
+  /**
+   * Take in what a copy of an older version holds, unencrypted, at `path`, and save it here, encrypted (0.18.0): those
+   * memories were read once, and a plan with no reads left could not read them again. They are like every entry of a copy:
+   * answered from only where the service lists that very version, gone at the first list that does not name them, and never
+   * taken in where the feed names them erased. Throws when they cannot be saved here.
+   */
+  takeOld(path: string): void {
+    for (const [id, c] of this.readFile(path)?.cells ?? []) {
+      const mine = this.cells.get(id);
+      if ((mine === undefined || numberOf(c) > numberOf(mine)) && this.put(c)) this.due = true;
     }
+    if (this.due) this.persist();
+  }
+
+  /** {@link takeFile}, for all but a save: a file that cannot be read just now says nothing, and is looked at again at the next call. */
+  takeIn(): void {
+    try {
+      this.takeFile();
+    } catch {
+      /* see above */
+    }
+  }
+
+  /** Which copy this one last took in or wrote (see {@link stampOf}). */
+  get fileSeen(): string | undefined {
+    return this.fileKnown;
   }
 
   /**
@@ -5537,6 +6100,14 @@ class RecallCache {
     return this.settledSince(cellId, since) && this.left.has(cellId);
   }
 
+  /**
+   * Whether the version held here is the service's answer to a request for this memory by its id that was sent after the
+   * count was `since` (0.18.0). One that was on its way by then may be older than a list that had just come.
+   */
+  readSince(cellId: string, since: number): boolean {
+    return (this.readHere.get(cellId) ?? 0) > since;
+  }
+
   /** Whether the version held came here, in any way, after the count was `since`. */
   changedSince(cellId: string, since: number): boolean {
     return this.settledSince(cellId, since) || (this.came.get(cellId) ?? 0) > since;
@@ -5570,26 +6141,58 @@ class RecallCache {
       this.due = true;
     }
     const there = [...rows.map((c) => c.cellId), ...[...known].filter((id) => live.has(id))];
-    this.stillThere(there, since, erasedBefore);
-    // The service had these after the request was sent: a line that names one by now may be an older erasure's.
+    this.servedNow(there, since, erasedBefore);
     const named = this.erasedNow();
-    for (const c of there.map((id) => this.cells.get(id))) {
-      if (c !== undefined && named?.has(c.cellId) && !this.postErasure.has(c.cellId)) {
-        this.postErasure.set(c.cellId, { digest: '', seq: c.seq, commitmentHash: c.commitmentHash });
-      }
-    }
     if (this.dropErased()) this.due = true;
     const cells: RecalledCell[] = [];
     // Not one that an erasure line has named since the request was sent: it may have been erased meanwhile. Where that line is
     // of an earlier erasure, and the memory was written again, the next list or search has it, and reads it no second time.
     const erasedSince = (id: string): boolean => named?.has(id) === true && named.get(id) !== erasedBefore?.get(id);
     for (const [id, c] of this.cells) if (answers(id) && !erasedSince(id)) cells.push({ ...c });
-    this.trim();
     return cells;
+  }
+
+  /**
+   * Take in one step of a load (0.18.0), in this process's memory: `rows` are the memories it brought, `gone` those the
+   * service holds nothing of, `since` and `erasedBefore` what was known when it was asked for, as in {@link apply}. A step
+   * says nothing of a memory it did not ask for, so no other one leaves, or is let in again, because of it.
+   */
+  step(answer: Pick<RecallCopyAnswer, 'rows' | 'since' | 'erasedBefore'> & { readonly gone: readonly string[] }): void {
+    const { rows, gone, since, erasedBefore } = answer;
+    for (const id of gone) if (!this.changedSince(id, since)) this.leave(id);
+    this.count++;
+    for (const c of rows) {
+      if (!this.put(c)) continue;
+      this.came.set(c.cellId, this.count);
+      this.readHere.set(c.cellId, since);
+      this.due = true;
+    }
+    this.servedNow(rows.map((c) => c.cellId), since, erasedBefore);
+    if (this.dropErased()) this.due = true;
+  }
+
+  /**
+   * The service had the versions held for `ids` after a request sent when the count was `since`: see {@link stillThere}; and
+   * a line of the feed that names one by now may be an older erasure's.
+   */
+  private servedNow(ids: readonly string[], since: number, erasedBefore: ReadonlyMap<string, string> | undefined): void {
+    this.stillThere(ids, since, erasedBefore);
+    const named = this.erasedNow();
+    for (const c of ids.map((id) => this.cells.get(id))) {
+      if (c !== undefined && named?.has(c.cellId) && !this.postErasure.has(c.cellId)) {
+        this.postErasure.set(c.cellId, { digest: '', seq: c.seq, commitmentHash: c.commitmentHash });
+      }
+    }
   }
 
   /** Write the file when a save is due (see {@link persist}). */
   save(): void {
+    if (this.due) this.persist();
+  }
+
+  /** Let go of what an erasure line names by now, also in the file (see {@link dropErased}). */
+  heedErasures(): void {
+    if (this.dropErased()) this.due = true;
     if (this.due) this.persist();
   }
 
@@ -5624,11 +6227,14 @@ class RecallCache {
    * second time, and another one asks the service for it.
    */
   upsert(cell: RecalledCell, before: Before = this.before(), how: HowItCame = 'saved'): void {
-    if (!this.configured || this.leftSince(cell.cellId, before.since) || !this.put(cell)) return;
+    if (this.leftSince(cell.cellId, before.since) || (this.holding && !this.put(cell))) return;
     (how === 'saved' ? this.settled : this.came).set(cell.cellId, ++this.count);
+    if (!this.holding) return; // noted all the same (0.18.0): the answer to a request sent before may be older
     if (how === 'saved') this.saved.set(cell.cellId, before.since);
+    else this.readHere.set(cell.cellId, before.since);
     this.stillThere([cell.cellId], before.since, before.erased);
     this.due = true;
+    this.trim();
     this.persist();
   }
 
@@ -5645,15 +6251,16 @@ class RecallCache {
       unread = cellIds.length > 0; // the file is there and cannot be read: it may hold them, and the caller must hear it
     }
     for (const id of cellIds) this.leave(id);
-    if (this.due || unread) this.persist();
+    // A file that could not be read just now and can be by the save: what the save takes in from it leaves with it (0.18.0).
+    if (this.due || unread) this.persist(unread ? cellIds : []);
   }
 
   /**
-   * Keep a copy in memory alone within {@link SESSION_COPY_MAX_CHARS}, once a recall has its answer: past it the memories
-   * that came first go, and the next search reads them again.
+   * Keep a copy in memory alone within {@link SESSION_COPY_MAX_CHARS}: past it the memories that came first go, and the next
+   * search reads them again. Never while a search is on its way (0.18.0): it would answer without them.
    */
   private trim(): void {
-    if (this.path !== undefined) return;
+    if (this.path !== undefined || this.busy > 0) return;
     let chars = 0;
     for (const c of this.newestHereFirst()) {
       chars += this.sealedOf.get(c)?.sealed.length ?? 0;
@@ -5748,6 +6355,8 @@ export class SaihmProClient {
   private readonly discoverySource: string | undefined;
   /** Base origin for `/api/onboard*` + `/api/stripe/*` calls (defaults to the endpoint origin). */
   private readonly onboardBase: string;
+  /** The one origin where this client signs the way versions before 0.18.0 do; see {@link SaihmProClientOpts.oldSignInAddress}. */
+  private readonly oldSignInAt: string | undefined;
   private readonly identity: ClientIdentity;
   private readonly agentIdHashHex: string;
   private readonly seq: SeqState;
@@ -5784,17 +6393,24 @@ export class SaihmProClient {
    * under a new key, so no other version can carry it.
    */
   private readonly unanswered = new Map<string, string>();
-  /** The recall this process is making with the copy on, and the lease of the session that loads (see `loadingAlone`). */
-  private recalling: Promise<void> = Promise.resolve();
+  /** What this process is reading for its searches, if anything (0.18.0), and the lease of the session that loads (see `turnToLoad`). */
+  private loading: MemoryLoad | undefined;
+  /** Whether that reading may go on without a search that waits for it (see {@link stopLoading}). */
+  private readsOn = true;
   private loadLease: FileLease | undefined;
-  /** What was last said of a copy that could not be saved (see `copyNotice`). */
+  /** The memories known here that the last complete listing left out and no other had yet (0.18.0; see `settledList`). */
+  private absentOnce: ReadonlySet<string> = new Set();
+  /** What was last said of a copy that could not be saved (see `copyNotice`), and of the marks (see `notSaved`). */
   private copySaid: 'memories' | 'erased' | undefined;
-  /** What the last list of first lines listed; undefined before the first one, and once the listing failed after it. */
+  private marksSaid: string | undefined;
+  /** What the last list of first lines, or the last search (0.18.0), listed; undefined before the first one, and once the listing failed after it. */
   private lastList: ReadonlyMap<string, ListedVersion> | undefined;
+  /** What this process was sent and could not open, by cellId, with its version: a search does not read that again; loadAll, `recall()` and a read by id do. */
+  private readonly shut = new Map<string, { readonly commitment: string; readonly why: unknown }>();
   /** The orders of the last lists of first lines, by the name their cursors carry: `ids`, of which those from `rest` on had no line. */
   private readonly walks = new Map<string, { readonly ids: readonly string[]; readonly rest: number }>();
   /** The memories that list could name by their id alone, until a recall opens them (see {@link RecallWithShared.profiles}). */
-  private idAloneAtList: ReadonlySet<string> = new Set();
+  private idAloneAtList: Set<string> = new Set();
   /** The longest text a memory may hold here ({@link MAX_MEMORY_TEXT_BYTES}), or null: another endpoint states its own limit. */
   readonly maxMemoryBytes: number | null;
   /** The uncached-recall notice is written at most once per process. */
@@ -5829,6 +6445,10 @@ export class SaihmProClient {
   private refusedPlan: RefusedPlan | undefined;
   /** Whether the last paid sign-in on this key was on a slot of a company Enterprise plan (0.17.0; see {@link noteSlot}). */
   private onEnterpriseSlot = false;
+  /** Whether the last FREE answer named a paid plan on this key, taken or not (0.18.0; see {@link allowanceUsed}). */
+  private planNamed = false;
+  /** What the service last said of this key's allowance in this session (0.18.0), with the plan it said it of; see {@link allowance}. */
+  private readonly allowanceSaid = new Map<AllowanceKind, AllowanceUse & { readonly tier: string | undefined }>();
   /** When this process last heard which plan the key has, for settings or a token that name a refused plan (0.15.0). */
   private lastFreeProbeAt = -Infinity;
   // Self-onboard token cache (single-flight via authInFlight). Written to disk only as the kept sign-in below.
@@ -5852,6 +6472,7 @@ export class SaihmProClient {
   ) {
     assertEndpointUrl(endpoint);
     this.endpoint = endpoint;
+    this.oldSignInAt = opts.oldSignInAddress === undefined ? undefined : oldSignInOrigin(opts.oldSignInAddress);
     this.maxMemoryBytes = isHostedService(endpoint) ? MAX_MEMORY_TEXT_BYTES : null;
     // deriveIdentity derives the KEK + ML-DSA/ML-KEM keys and does NOT retain `masterSecret`.
     this.identity = deriveIdentity(masterSecret);
@@ -5936,7 +6557,10 @@ export class SaihmProClient {
       }
       if (this.tier !== 'FREE' && !opts.paymentMethod) {
         throw new Error(
-          'self-onboarding requires a paymentMethod (set SAIHM_PAYMENT_METHOD) when no auth header is supplied',
+          // A name that is no plan of SAIHM's (0.18.0): a payment method would not make it one.
+          displayablePlan(this.tier) === null
+            ? 'SAIHM_TIER is not a plan name this version knows. Set it to FREE, and SAIHM finds a plan paid by card.'
+            : 'self-onboarding requires a paymentMethod (set SAIHM_PAYMENT_METHOD) when no auth header is supplied',
         );
       }
       this.paymentMethod = opts.paymentMethod;
@@ -5961,19 +6585,26 @@ export class SaihmProClient {
         if (this.tier !== 'FREE') this.onEnterpriseSlot = this.planFile.onSlot(this.planNow());
       }
       // Bound to what the token is for: a file kept for another endpoint, identity, plan or payment method is not used.
-      if (opts.persistSessionToken === true) {
-        this.sessionTokens = new SessionTokenFile(defaultSessionTokenPath(this.agentIdHashHex), () => ({
-          endpoint: this.endpoint,
-          agentIdHash: this.agentIdHashHex,
-          tier: this.tier,
-          paymentMethod: this.paymentMethod,
-        }));
-      }
+      if (opts.persistSessionToken === true) this.sessionTokens = this.sessionFile(originOf(this.onboardBase) === this.oldSignInAt ? 1 : 2);
     }
     // A CLIENT THAT KEEPS THE DEFAULT COPY removes the old unencrypted one beside it too (0.16.0), as every server
     // start does: built directly with `persistRecallCache`, it left `recall.<id>.json` in the clear for good. Last, so
     // only a client that is built does it.
-    if (opts.persistRecallCache === true) this.oldDefaultCopy = removeLegacyRecallCopy(this.agentIdHashHex, opts.recallCachePath);
+    if (opts.persistRecallCache === true) this.removeOldCopy(opts.recallCachePath);
+  }
+
+  /** See {@link removeLegacyRecallCopy}. Where this client keeps a copy on the device, that one takes in what the old one holds. */
+  private removeOldCopy(inUse: string | undefined): void {
+    const kept = (path: string): boolean => {
+      try {
+        this.recallCache.takeOld(path);
+        return true;
+      } catch {
+        return false; // what it holds is not lost: the status says that it is still there, and the next start tries again
+      }
+    };
+    const old = removeLegacyRecallCopy(this.agentIdHashHex, inUse, this.recallCache.cachePath === undefined ? undefined : kept);
+    if (old !== null) this.oldDefaultCopy = old;
   }
 
   /**
@@ -6035,6 +6666,7 @@ export class SaihmProClient {
     const optRecallCachePath = process.env.SAIHM_RECALL_CACHE_PATH;
     const optPaymentMethod = id.paymentMethod;
     const optDiscoverySource = process.env.SAIHM_DISCOVERY_SOURCE;
+    const optOldSignInAddress = process.env.SAIHM_OLD_SIGN_IN_ADDRESS;
     const opts: SaihmProClientOpts = {};
     if (optTier) opts.tier = optTier;
     if (optSeqPath) opts.seqStatePath = optSeqPath;
@@ -6069,6 +6701,7 @@ export class SaihmProClient {
     else opts.sessionRecallCopy = true;
     if (optPaymentMethod) opts.paymentMethod = optPaymentMethod;
     if (optDiscoverySource) opts.discoverySource = optDiscoverySource;
+    if (optOldSignInAddress) opts.oldSignInAddress = optOldSignInAddress;
     // THE SERVER FOLLOWS THE PLAN THE ENDPOINT REPORTS (0.15.0): after a payment, a FREE client switches to the paid plan
     // at its next sign-in, with no settings to edit, and keeps it in SAIHM_HOME beside the sequence marks for the next
     // session. Where the plan would otherwise be FREE only: a paid SAIHM_TIER, or a token's paid plan, is kept as given.
@@ -6089,8 +6722,10 @@ export class SaihmProClient {
       // NO UNENCRYPTED COPY OUTLIVES THIS START (0.16.0): the copy an older version kept under the default name is removed
       // now, whatever the copy setting, and the status says so (see `removeLegacyRecallCopy`). With the default copy on,
       // the constructor has done it already: what it did is kept unless this finds the old copy again.
-      const old = removeLegacyRecallCopy(client.agentIdHashHex, opts.recallCachePath);
-      if (old !== null) client.oldDefaultCopy = old;
+      client.removeOldCopy(opts.recallCachePath);
+      // SAIHM_RECALL_CACHE=0 LEAVES NO COPY OF AN EARLIER SESSION (0.18.0): nothing here would take an erased memory out of it.
+      // The default one; a file SAIHM_RECALL_CACHE_PATH names is the user's to remove. When: see `leaveNoCopy`.
+      if (recallCacheOff) client.unwantedCopy = defaultRecallCachePath(client.agentIdHashHex);
       // SAIHM_SESSION_CACHE=0 LEAVES NO SIGN-IN ON DISK (0.14.3 review 3): a sign-in an earlier session kept for this
       // identity stayed until it expired, though the setting says memory only. It is removed now, as the identity
       // loads - that one file, and only while it holds this package's sign-in for this agent ID; never the key.
@@ -6101,14 +6736,36 @@ export class SaihmProClient {
     }
   }
 
-  /** Remove the sign-in this identity kept on this device, if one is there (see {@link SessionTokenFile.discard}). */
-  private discardKeptSignIn(): void {
-    new SessionTokenFile(defaultSessionTokenPath(this.agentIdHashHex), () => ({
+  /** The file this identity's sign-in of one kind is kept in (see {@link defaultSessionTokenPath}). */
+  private sessionFile(signIn: SignInKind): SessionTokenFile {
+    return new SessionTokenFile(defaultSessionTokenPath(this.agentIdHashHex, signIn), () => ({
+      signIn,
       endpoint: this.endpoint,
       agentIdHash: this.agentIdHashHex,
       tier: this.tier,
       paymentMethod: this.paymentMethod,
-    })).discard();
+    }));
+  }
+
+  /** With SAIHM_RECALL_CACHE=0, the copy an earlier session may have kept, until {@link leaveNoCopy} has removed it. */
+  private unwantedCopy: string | undefined;
+
+  /**
+   * Remove that copy, before the first request about memories (0.18.0). Not at a status alone: a program that only asks for
+   * the status, as SHM's service does, may set `0` beside a client that keeps its copy in the same folder. That one would
+   * then read every memory again after each start, from the plan's allowance.
+   */
+  private leaveNoCopy(): void {
+    const path = this.unwantedCopy;
+    if (path === undefined) return;
+    this.unwantedCopy = undefined;
+    const sealed = removeCopy(path);
+    if (sealed !== null && this.oldDefaultCopy !== 'not-removed') this.oldDefaultCopy = sealed;
+  }
+
+  /** Remove the sign-ins this identity kept on this device, of either kind (see {@link SessionTokenFile.discard}). */
+  private discardKeptSignIn(): void {
+    for (const signIn of [2, 1] as const) this.sessionFile(signIn).discard();
   }
 
   /**
@@ -6142,38 +6799,35 @@ export class SaihmProClient {
   }
 
   /**
-   * Wait for the recall this process is making with the copy on, then hold the next one back until the function this
-   * returns is called (0.17.0). A search is no longer the first call of a session, and several may be asked for at once:
-   * side by side, each would read, and count, what is missing here; in turn, the first one reads it for all.
+   * This device's turn to load (0.17.0): the session that loads holds a lease beside the copy, and the others, such as
+   * those of sub-agents started together, wait for it and take each of its steps from the file (0.18.0). They wait as long
+   * as steps come, and {@link LOAD_WAIT_MS} after the last one: then this session goes on without the lease, and is not
+   * held up by it again. False when there is nothing left to do here: others read it all, or nobody waits for it any more.
+   * A lease that cannot be made, or whose holder is gone, holds nobody up.
    */
-  private async myTurn(): Promise<() => void> {
-    const before = this.recalling;
-    let done!: () => void;
-    this.recalling = new Promise<void>((r) => (done = r));
-    await before;
-    return done;
-  }
-
-  /**
-   * The same between the sessions on this device (0.17.0), such as those of sub-agents started together: the one that
-   * loads holds a lease beside the copy, and another waits for it, {@link LOAD_WAIT_MS} at most. True when it waited, or
-   * when the other finished just before: what was loaded meanwhile is in the file now. A lease that cannot be made, or whose
-   * holder is gone, holds nobody up, and one still held after that wait is not waited for again.
-   */
-  private async loadingAlone(): Promise<boolean> {
-    if (this.loadLease === undefined) return false;
+  private async turnToLoad(load: MemoryLoad): Promise<boolean> {
+    const lease = this.loadLease;
+    if (lease === undefined || lease.refresh()) return true;
     try {
-      mkdirSync(dirname(this.loadLease.path), { recursive: true, mode: 0o700 }); // as the first save would
+      mkdirSync(dirname(lease.path), { recursive: true, mode: 0o700 }); // as the first save would
     } catch {
       /* then there is no lease either */
     }
-    if (this.loadLease.acquire() !== 'busy') return this.recallCache.takeIn();
-    for (const until = Date.now() + LOAD_WAIT_MS; Date.now() < until; ) {
+    for (let heard = Date.now(), seen: string | undefined; ; ) {
+      const busy = lease.acquire() === 'busy';
+      this.recallCache.takeIn();
+      // Also what another call of this session has taken in meanwhile.
+      if (seen !== this.recallCache.fileSeen) {
+        [heard, seen] = [Date.now(), this.recallCache.fileSeen];
+        this.dropRead(load);
+      }
+      if (!busy || load.queue.size === 0 || !load.wanted) return !busy && load.queue.size > 0 && load.wanted;
+      if (Date.now() - heard > LOAD_WAIT_MS) {
+        this.loadLease = undefined;
+        return true;
+      }
       await new Promise((r) => setTimeout(r, LOAD_POLL_MS));
-      if (this.loadLease.acquire() !== 'busy') return true;
     }
-    this.loadLease = undefined;
-    return true;
   }
 
   /** This client's public agent identifier (hex) = sha256(ML-DSA pubkey) = the JWT sub. */
@@ -6195,10 +6849,12 @@ export class SaihmProClient {
 
   /**
    * What this start did with a recall copy an older version wrote unencrypted (0.16.0), or `null` when it found none:
-   * `removed` or `not-removed` for the copy under the old default name, `resealed` or `not-resealed` for an old-format
-   * file at the copy's own path (an explicit SAIHM_RECALL_CACHE_PATH), both in that order, comma-separated, when both
-   * apply. LOCAL, like the agent ID: what this machine's filesystem did, never anything the endpoint said. Each part is
-   * from a closed set.
+   * `removed` or `not-removed` for the copy under the old default name, whose memories the encrypted copy has taken in
+   * where one is kept (0.18.0), `resealed` or `not-resealed` for an old-format file at the copy's own path (an explicit
+   * SAIHM_RECALL_CACHE_PATH), both in that order, comma-separated, when both apply. With SAIHM_RECALL_CACHE=0, `removed` or
+   * `not-removed` also of the encrypted copy an earlier session kept under the default name (0.18.0), from the first
+   * request about memories on. LOCAL, like the
+   * agent ID: what this machine's filesystem did, never anything the endpoint said. Each part is from a closed set.
    */
   get oldRecallCopy(): string | null {
     const said = [this.oldDefaultCopy, this.recallCache.oldFormatFound].filter((p): p is OldRecallCopy => p != null).join(',');
@@ -6246,6 +6902,9 @@ export class SaihmProClient {
    */
   private async signIn(): Promise<string> {
     const kept = this.keptSignInRefused ? undefined : this.sessionTokens?.read();
+    // The one an older version kept here is not used (0.18.0), but it, too, says whose plan this key was on.
+    const older = kept === undefined && this.sessionTokens !== undefined ? this.sessionFile(1).read() : undefined;
+    if (older !== undefined) this.noteSlot(older);
     if (kept !== undefined) {
       this.noteSlot(kept); // an expired one too: the client that kept it may be one that saved no slot (before 0.17.0)
       const expMs = jwtExpMs(kept);
@@ -6304,8 +6963,52 @@ export class SaihmProClient {
   }
 
   /**
+   * A number from the service, signed for `purpose`: what a sign-in, a checkout and a free start send with it (0.18.0). The
+   * signature covers the address this client calls, the purpose, the agent, the number and the hash of the agent's own
+   * encryption key. An address that offers no such number is refused by name, with nothing signed; at the one address named
+   * for it, the number alone is signed, as versions before 0.18.0 do.
+   */
+  private async signedNumber(purpose: SignInPurpose): Promise<SignedNumber> {
+    const address = originOf(this.onboardBase);
+    const old = address === this.oldSignInAt;
+    let ch: Record<string, unknown>;
+    try {
+      ch = await this.onboardFetch<Record<string, unknown>>(
+        this.onboardBase + '/api/onboard/challenge' + (old ? '' : '?v=2'),
+        { method: 'GET' },
+      );
+    } catch (e) {
+      if (!old && e instanceof SaihmEndpointError && SIGN_IN_NOT_OFFERED.has(e.status)) throw addressNotTaken(e.status, 'sign_in_not_offered', address);
+      throw e;
+    }
+    if (!old && ch?.v !== 2) throw addressNotTaken(502, 'sign_in_not_offered', address);
+    const nonce = ch.nonce;
+    if (typeof nonce !== 'string' || nonce.length === 0) {
+      throw new SaihmEndpointError(
+        502,
+        purpose === 'checkout' ? 'checkout_no_nonce' : 'onboard_no_nonce',
+        'onboard challenge returned no nonce',
+      );
+    }
+    let number: Uint8Array;
+    try {
+      number = signInNumber(nonce); // fail HERE on anything else, before anything is signed
+    } catch {
+      throw new SaihmEndpointError(
+        502,
+        purpose === 'checkout' ? 'checkout_bad_nonce' : 'onboard_bad_nonce',
+        'onboard challenge nonce is not 32 bytes in hex',
+      );
+    }
+    if (old) return { nonce, signature: toHex(signChallenge(this.identity.mldsaSecretKey, number)) };
+    const key = createHash('sha256').update(this.identity.mlkemPubKey).digest('hex');
+    const text = signInText({ address, purpose, agent: this.agentIdHashHex, number: nonce, key });
+    return { nonce, signature: signText(this.identity.mldsaSecretKey, text, SIGN_IN_CONTEXT), v: 2, aud: address, key };
+  }
+
+  /**
    * Mint a fresh subscriber JWT: GET a challenge nonce, sign it with this identity's ML-DSA secret
-   * key, and POST {pubkey, nonce, signature, tier, paymentMethod} to `/api/onboard`. The endpoint
+   * key ({@link signedNumber}), and POST {pubkey, nonce, signature, tier, paymentMethod} to `/api/onboard`. The endpoint
    * verifies the signature + an active subscription and returns a short-lived JWT, which is cached
    * with its decoded expiry. The master secret / secret key never leave this process.
    */
@@ -6314,31 +7017,7 @@ export class SaihmProClient {
     // Only a FREE onboard's answer reports a paid plan (0.15.0): its success, or its refusal for want of a free plan. A
     // PROBE is a FREE onboard made only to read that, whatever plan this client is on; its sign-in is not used.
     const free = probe || this.tier === 'FREE';
-    const ch = await this.onboardFetch<{ nonce?: unknown }>(
-      base + '/api/onboard/challenge',
-      { method: 'GET' },
-    );
-    const nonce = ch.nonce;
-    if (typeof nonce !== 'string' || nonce.length === 0) {
-      throw new SaihmEndpointError(
-        502,
-        'onboard_no_nonce',
-        'onboard challenge returned no nonce',
-      );
-    }
-    let nonceBytes: Uint8Array;
-    try {
-      nonceBytes = signInNumber(nonce);
-    } catch {
-      throw new SaihmEndpointError(
-        502,
-        'onboard_bad_nonce',
-        'onboard challenge nonce is not 32 bytes in hex',
-      );
-    }
-    const signature = toHex(
-      signChallenge(this.identity.mldsaSecretKey, nonceBytes),
-    );
+    const signed = await this.signedNumber('sign-in');
     // What a refusal said about the plan, read by the callback and kept beside the error (see onboardRefusals).
     const seen: { refusal?: { reason: 'no_free_entitlement' | 'no_active_subscription' | undefined; paid: PaidPlan | undefined } } = {};
     let out: { jwt?: unknown; paid?: unknown };
@@ -6350,8 +7029,7 @@ export class SaihmProClient {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             pubkey: toHex(this.identity.mldsaPubKey),
-            nonce,
-            signature,
+            ...signed,
             tier: probe ? 'FREE' : this.tier,
             paymentMethod: probe ? undefined : this.paymentMethod,
             ...(this.discoverySource ? { source: this.discoverySource } : {}),
@@ -6484,7 +7162,7 @@ export class SaihmProClient {
    * The settings, or an identity token, name a paid plan the endpoint refused for want of an active subscription (0.15.0).
    * It is never overridden: the client stays on that plan. At most once an hour per process, one FREE onboard asks which
    * plan the key has, and what it answers is said for that hour. Another plan, or the same plan on another payment method
-   * (0.15.0 review), is named, with the way to it; this very plan is reported and refused, and that is said; no plan, and
+   * (0.15.0 review), is named, with the way to it (SAIHM_TIER=FREE, which works with self-join off too; 0.18.0); this very plan is reported and refused, and that is said; no plan, and
    * the plan ended or was not found, and the error says how to renew it ({@link endedPlanSaid}). ONLY AN ANSWER SAYS SO
    * (0.17.0): with none, or in a client that does not follow the plan, nothing says that the plan ended, and the next
    * refusal asks again. For a token too, which was told "ended" while its key had another plan. Returns the error to throw.
@@ -6518,15 +7196,15 @@ export class SaihmProClient {
     if (paid.tier !== this.tier) {
       const shown = this.tier === undefined ? null : displayablePlan(this.tier);
       return (
-        `This key's plan is ${paid.tier}, but your settings say ${shown ?? 'another plan'}. Remove SAIHM_TIER and ` +
-        `SAIHM_PAYMENT_METHOD to let SAIHM pick the plan, or set SAIHM_TIER to ${paid.tier}.`
+        `This key's plan is ${paid.tier}, but your settings say ${shown ?? 'another plan'}. ` +
+        'Set SAIHM_TIER to FREE, and SAIHM finds the plan.'
       );
     }
-    // The plan is right and the payment method is not: the method is named, from the closed set (239 characters in
-    // the error above at the longest names; the budget is 256). The settings' own method is not shown.
+    // The plan is right and the payment method is not: the method is named, from the closed set. The settings' own method
+    // is not shown.
     return (
       `This key's ${paid.tier} plan is paid through ${paid.paymentMethod}: set SAIHM_PAYMENT_METHOD to ` +
-      `${paid.paymentMethod}, or remove SAIHM_TIER and SAIHM_PAYMENT_METHOD to let SAIHM pick the plan.`
+      `${paid.paymentMethod}, or SAIHM_TIER to FREE, and SAIHM finds the plan.`
     );
   }
 
@@ -6577,6 +7255,7 @@ export class SaihmProClient {
       refused = e as SaihmEndpointError;
       paid = onboardRefusals.get(refused)?.paid;
     }
+    if (this.tier === 'FREE') this.planNamed = paid !== undefined;
     if (paid !== undefined && this.mayTakePlan(paid)) return this.switchToPaidPlan(paid, jwt);
     const plan = this.tier === 'FREE' ? this.refusedPlan : undefined;
     if (plan !== undefined) {
@@ -6668,7 +7347,7 @@ export class SaihmProClient {
       const tmp = `${marker}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
       writeFileSync(tmp, '', { mode: 0o600, flag: 'wx' });
       try {
-        renameSync(tmp, marker);
+        replaceFile(tmp, marker);
       } catch (e) {
         try {
           unlinkSync(tmp); // `wx` proves this process made it: only this exact name is removed
@@ -6715,6 +7394,19 @@ export class SaihmProClient {
   get plan(): { tier: string | undefined; source: PlanSource; note: string | undefined } | undefined {
     if (this.staticAuthHeader) return undefined;
     return { tier: this.tier, source: this.tierSource, note: this.planNote };
+  }
+
+  /**
+   * How much of the plan's allowance is used, as the service last said it in this session (0.18.0): it says so with a save,
+   * a read of one memory and a share, and by refusing one. Null for a kind it has said nothing of on the plan in use now.
+   * A search and `loadAll` count too, and their answers do not say how much, so a number here can be out of date.
+   */
+  get allowance(): Readonly<Record<AllowanceKind, AllowanceUse | null>> {
+    const said = (kind: AllowanceKind): AllowanceUse | null => {
+      const s = this.allowanceSaid.get(kind);
+      return s === undefined || s.tier !== this.tier ? null : { used: s.used, limit: s.limit, usedUp: s.usedUp };
+    };
+    return { saves: said('saves'), reads: said('reads'), shares: said('shares') };
   }
 
   /**
@@ -6781,13 +7473,13 @@ export class SaihmProClient {
     }
     if (onPaidPlan) await this.givenPlanEnded();
     const paid = await this.paidPlanOnKey(onPaidPlan ? 'unanswered' : 'limit');
-    if (paid !== undefined) throw await this.alreadyHeld(paid.tier);
+    if (paid !== undefined) throw await this.alreadyHeld(paid.tier, paid.paymentMethod);
     return this.checkoutUrlForTier(target);
   }
 
-  /** The refusal of a second plan for a key that holds `tier` (0.15.0): see {@link heldPlanText}. */
-  private async alreadyHeld(tier: string): Promise<SaihmEndpointError> {
-    return new SaihmEndpointError(409, 'already_subscribed', heldPlanText(tier, await this.portalLoginUrl()));
+  /** The refusal of a second plan for a key that holds `tier`, paid through `paymentMethod` (0.15.0): see {@link heldPlanText}. */
+  private async alreadyHeld(tier: string, paymentMethod: string | undefined): Promise<SaihmEndpointError> {
+    return new SaihmEndpointError(409, 'already_subscribed', heldPlanText(tier, await this.portalLoginUrl(paymentMethod)));
   }
 
   /**
@@ -6804,16 +7496,18 @@ export class SaihmProClient {
       if (onboardRefusedFor(e, 'no_active_subscription')) return;
       throw e;
     }
-    throw await this.alreadyHeld(displayablePlan(this.tier ?? '') ?? 'a paid plan');
+    throw await this.alreadyHeld(displayablePlan(this.tier ?? '') ?? 'a paid plan', this.paymentMethod);
   }
 
   /**
    * The billing portal's sign-in page, as the service's checkout settings name it (0.16.0), for a refusal that sends a
    * buyer there; undefined - and the address is named instead - when the settings cannot be read, name none, or name one
    * that is not a plain https address of at most {@link MAX_PORTAL_URL_CHARS} characters (no query, fragment, space or
-   * control character, so it renders whole and cannot carry text of its own). Asked only when such a refusal is made.
+   * control character, so it renders whole and cannot carry text of its own). Asked only when such a refusal is made, and
+   * only for a plan paid through Stripe, whose page it is (0.18.0).
    */
-  private async portalLoginUrl(): Promise<string | undefined> {
+  private async portalLoginUrl(paymentMethod: string | undefined): Promise<string | undefined> {
+    if (paymentMethod !== 'stripe') return undefined;
     try {
       const cfg = await this.onboardFetch<{ portalLoginUrl?: unknown }>(this.onboardBase + '/api/stripe/config', { method: 'GET' });
       const u = cfg.portalLoginUrl;
@@ -6831,33 +7525,11 @@ export class SaihmProClient {
    * without it the route 401s. Underpins both {@link requestCheckoutUrl} and {@link requestUpgradeUrl}.
    */
   private async checkoutUrlForTier(tier: string): Promise<string> {
-    const ch = await this.onboardFetch<{ nonce?: unknown }>(
-      this.onboardBase + '/api/onboard/challenge',
-      { method: 'GET' },
-    );
-    const nonce = ch.nonce;
-    if (typeof nonce !== 'string' || nonce.length === 0) {
-      throw new SaihmEndpointError(
-        502,
-        'checkout_no_nonce',
-        'onboard challenge returned no nonce',
-      );
-    }
-    let nonceBytes: Uint8Array;
-    try {
-      nonceBytes = signInNumber(nonce);
-    } catch {
-      throw new SaihmEndpointError(
-        502,
-        'checkout_bad_nonce',
-        'onboard challenge nonce is not 32 bytes in hex',
-      );
-    }
-    const signature = toHex(signChallenge(this.identity.mldsaSecretKey, nonceBytes));
+    const signed = await this.signedNumber('checkout');
     // A server that refuses a second checkout for a key that already pays answers 409 `already_subscribed` with the plan
     // (0.15.0 review 2): said as the check before the checkout says it, the plan named only from the closed set, and the
     // server's own words not shown.
-    const refused: { held?: { tier: string | undefined; enterprise: boolean } } = {};
+    const refused: { held?: { tier: string | undefined; paymentMethod: string | undefined; reason: string; enterprise: boolean } } = {};
     let out: { url?: unknown };
     try {
       out = await this.onboardFetch<{ url?: unknown }>(
@@ -6868,8 +7540,7 @@ export class SaihmProClient {
           body: JSON.stringify({
             tier,
             mldsaPubKey: toHex(this.identity.mldsaPubKey),
-            nonce,
-            signature,
+            ...signed,
             uiMode: 'hosted',
           }),
         },
@@ -6877,19 +7548,23 @@ export class SaihmProClient {
           if (status === 409 && body.error === 'already_subscribed')
             refused.held = {
               tier: typeof body.tier === 'string' && PAID_PLAN_TIERS.includes(body.tier) ? body.tier : undefined,
+              paymentMethod: body.paymentMethod === 'stripe' ? 'stripe' : undefined,
+              reason: typeof body.reason === 'string' ? body.reason : '',
               // An Enterprise key's refusal carries a reason and no tier (0.16.0); a plan bought with the key, its tier.
               enterprise: body.tier === undefined && typeof body.reason === 'string',
             };
         },
       );
     } catch (e) {
-      if (refused.held !== undefined && e instanceof SaihmEndpointError && e.status === 409)
-        throw new SaihmEndpointError(
-          409,
-          'already_subscribed',
-          refused.held.enterprise ? ENTERPRISE_KEY_REFUSAL : alreadySubscribedText(refused.held.tier, await this.portalLoginUrl()),
-        );
-      throw e;
+      if (refused.held === undefined || !(e instanceof SaihmEndpointError) || e.status !== 409) throw e;
+      const { tier: held, paymentMethod, reason, enterprise } = refused.held;
+      const said = HELD_PLAN_REASONS.find(([opening]) => reason.startsWith(opening))?.[1];
+      const portal = enterprise ? undefined : await this.portalLoginUrl(paymentMethod);
+      throw new SaihmEndpointError(
+        409,
+        'already_subscribed',
+        enterprise ? ENTERPRISE_KEY_REFUSAL : held !== undefined && said !== undefined ? said(held, portal) : alreadySubscribedText(held, portal),
+      );
     }
     if (typeof out.url !== 'string' || !out.url.startsWith('https://')) {
       throw new SaihmEndpointError(
@@ -6899,32 +7574,6 @@ export class SaihmProClient {
       );
     }
     return out.url;
-  }
-
-  /** GET a fresh single-use onboard challenge nonce (validated hex). Shared by the FREE poll loop. */
-  private async fetchChallengeNonce(base: string): Promise<string> {
-    const ch = await this.onboardFetch<{ nonce?: unknown }>(
-      base + '/api/onboard/challenge',
-      { method: 'GET' },
-    );
-    const nonce = ch.nonce;
-    if (typeof nonce !== 'string' || nonce.length === 0) {
-      throw new SaihmEndpointError(
-        502,
-        'onboard_no_nonce',
-        'onboard challenge returned no nonce',
-      );
-    }
-    try {
-      signInNumber(nonce); // fail HERE on anything else, not inside signChallenge
-    } catch {
-      throw new SaihmEndpointError(
-        502,
-        'onboard_bad_nonce',
-        'onboard challenge nonce is not 32 bytes in hex',
-      );
-    }
-    return nonce;
   }
 
   /**
@@ -6961,6 +7610,10 @@ export class SaihmProClient {
     const provider = (opts.provider ?? 'github').trim() || 'github';
     const base = this.onboardBase;
     const pubkey = toHex(this.identity.mldsaPubKey);
+
+    // The first number to sign BEFORE anything is asked of the person (0.18.0): where the address does not take this
+    // client's sign-in, there is nothing to approve.
+    let signed = await this.signedNumber('free-start');
 
     // Step 1 — start the SERVER-SIDE device flow. The client receives only a display prompt + an opaque
     // flow handle; it never receives the provider device_code or any provider token.
@@ -7022,12 +7675,8 @@ export class SaihmProClient {
     // Surface the one-tap prompt to the human (open verificationUri, enter userCode).
     opts.onPrompt({ userCode, verificationUri, expiresIn });
 
-    // Step 2 — sign a fresh challenge nonce; it is BOTH proof-of-possession AND the single-use
-    // identity-binding nonce (F6). The signature (not the master secret) is all that crosses the wire.
-    let nonce = await this.fetchChallengeNonce(base);
-    let signature = toHex(
-      signChallenge(this.identity.mldsaSecretKey, fromHex(nonce)),
-    );
+    // Step 2 — the signed challenge nonce is BOTH proof-of-possession AND the single-use identity-binding
+    // nonce (F6). The signature (not the master secret) is all that crosses the wire.
 
     // Step 3 — CLAIM-FIRST poll loop. The re-mint decision is robust to BOTH shapes a Phase-7 handler
     // might use for a stale/consumed nonce, so the client is not load-bearing on a single contract:
@@ -7062,7 +7711,7 @@ export class SaihmProClient {
         }>(base + '/api/free-onboard/claim', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ flowId, pubkey, nonce, signature }),
+          body: JSON.stringify({ flowId, pubkey, ...signed }),
         });
         consecutive401 = 0; // any 2xx response clears the 401 streak
         const status = claim.status;
@@ -7157,12 +7806,7 @@ export class SaihmProClient {
       }
       if (terminal) throw terminal;
       opts.onClaimAnswered?.();
-      if (refresh) {
-        nonce = await this.fetchChallengeNonce(base);
-        signature = toHex(
-          signChallenge(this.identity.mldsaSecretKey, fromHex(nonce)),
-        );
-      }
+      if (refresh) signed = await this.signedNumber('free-start');
       if (Date.now() + pollMs > deadline) {
         throw new SaihmEndpointError(
           408,
@@ -7210,6 +7854,7 @@ export class SaihmProClient {
         } catch {
           /* non-JSON error body — leave code undefined */
         }
+        if (code === 'address_not_known') throw addressNotTaken(res.status, code, this.onboardBase);
         // A LIMIT WITH NO BODY - the edge's own, which sends only `retry-after` - is named for what it is, with the
         // wait. It read as an `[unknown]` error with no way forward. A 429 that carries a code keeps it.
         if (res.status === 429 && code === undefined)
@@ -7325,11 +7970,13 @@ export class SaihmProClient {
     }
   }
 
-  private async call<T>(method: string, params: unknown): Promise<T> {
+  /** `seen.bytes` takes the size of the answer. */
+  private async call<T>(method: string, params: unknown, seen?: AnswerSize): Promise<T> {
+    if (method !== 'saihm_status') this.leaveNoCopy();
     const header = await this.currentAuthHeader();
     let result: T;
     try {
-      result = await this.doCall<T>(method, params, header);
+      result = await this.doCall<T>(method, params, header, seen);
     } catch (e) {
       // Self-onboard mode: a 401 means the cached JWT expired or was revoked mid-flight. Drop it,
       // re-onboard once, and retry. Static-auth mode surfaces the 401 to the caller unchanged.
@@ -7341,19 +7988,21 @@ export class SaihmProClient {
         this.tokenRefused(header);
         const fresh = await this.currentAuthHeader();
         try {
-          result = await this.doCall<T>(method, params, fresh);
+          result = await this.doCall<T>(method, params, fresh, seen);
         } catch (e2) {
           // The fresh token refused too: it is not kept for the next session either.
           if (e2 instanceof SaihmEndpointError && e2.status === 401) this.tokenRefused(fresh);
           this.maybeNagFromError(method, e2); // advisory; never swallows e2
           throw e2;
         }
+        this.noteAllowance(method, result);
         this.maybeNagFromResult(method, result); // advisory; never throws
         return result;
       }
       this.maybeNagFromError(method, e); // advisory; never swallows e
       throw e;
     }
+    this.noteAllowance(method, result);
     this.maybeNagFromResult(method, result); // advisory; never throws
     return result;
   }
@@ -7373,6 +8022,29 @@ export class SaihmProClient {
       default:
         return 'usage';
     }
+  }
+
+  /**
+   * `method` was refused because its allowance is used up: keep that for {@link allowance}, and return what the refusal says
+   * next: how to renew a plan that ended (0.17.0), or how to go on from the free plan (0.18.0). The second only where
+   * nothing here says that the key has, or had, a plan: not with a static sign-in, whose plan is not known, not on a paid
+   * plan, and not beside a plan an answer named.
+   */
+  private allowanceUsed(method: string): string {
+    const known = ALLOWANCE_KINDS[method];
+    if (known !== undefined) this.allowanceSaid.set(known, { used: null, limit: null, ...this.allowance[known], usedUp: true, tier: this.tier });
+    if (this.refusedPlan?.ended) return ` ${asSentence(this.endedPlan(this.refusedPlan, true))} ${RENEWED_ON_FREE}`;
+    if (this.staticAuthHeader !== undefined || this.tier !== 'FREE' || this.planNote !== undefined || this.planNamed) return '';
+    return freeAllowanceUsedSaid(known ?? 'this', this.agentIdHashHex, this.upgradePending());
+  }
+
+  /** Keep what the answer to `method` says of the allowance: `quota`, its counts as decimal strings, a `limit` of "0" for none. */
+  private noteAllowance(method: string, result: unknown): void {
+    const kind = ALLOWANCE_KINDS[method];
+    const q = ownField(result, 'quota');
+    const [used, limit] = [parseDecimalBig(ownField(q, 'used')), parseDecimalBig(ownField(q, 'limit'))];
+    if (kind === undefined || used === null || limit === null || used > MAX_COUNT || limit > MAX_COUNT) return;
+    this.allowanceSaid.set(kind, { used: Number(used), limit: limit === 0n ? null : Number(limit), usedUp: limit > 0n && used >= limit, tier: this.tier });
   }
 
   /**
@@ -7415,9 +8087,9 @@ export class SaihmProClient {
    * FREE tier only: if a 2xx tool response carried optional quota telemetry
    * (`quota: { callType?, used, limit }`, decimal-string counters; `limit` "0" = unlimited), nag at the
    * highest crossed 80/95/100 threshold. Additive + optional: paid responses and telemetry-free bridges
-   * carry no `quota` field, so this is a silent no-op there. Note `recall`'s all-memories response is a
-   * bare JSON array with nowhere to carry `quota`, so recall surfaces upgrade pressure only via the 429
-   * hard-cap path in {@link maybeNagFromError}, not at 80/95%.
+   * carry no `quota` field, so this is a silent no-op there. A step of a recall carries it (0.18.0). An endpoint
+   * without steps answers with a bare JSON array that has nowhere to carry it, so there a recall surfaces upgrade
+   * pressure only via the 429 hard-cap path in {@link maybeNagFromError}, not at 80/95%.
    */
   private maybeNagFromResult<T>(method: string, result: T): void {
     if (!this.onQuotaNag || this.tier !== 'FREE') return;
@@ -7462,6 +8134,7 @@ export class SaihmProClient {
     method: string,
     params: unknown,
     authHeader: string,
+    seen?: AnswerSize,
   ): Promise<T> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.requestTimeoutMs);
@@ -7479,10 +8152,13 @@ export class SaihmProClient {
       });
       const text = await readBodyCapped(res, MAX_RESPONSE_BYTES, method);
       const totalMs = performance.now() - sentAt;
+      if (seen !== undefined) seen.bytes = Buffer.byteLength(text);
       if (!res.ok) {
         let code: string | undefined;
+        let held: string | undefined;
         try {
           const j = JSON.parse(text) as Record<string, unknown>;
+          if (typeof j.version === 'string' && VERSION_NUMBER.test(j.version)) held = j.version;
           // TRUNCATED AT THE MINT. `error` is endpoint-chosen and was previously unbounded: it lands
           // in `code` AND, below, inside `message`, so a 16MiB error body became a ~32MiB string that
           // every consumer of this error then rendered. Bounding it here fixes it for ALL consumers
@@ -7492,6 +8168,11 @@ export class SaihmProClient {
         } catch {
           /* non-JSON error body — leave code undefined */
         }
+        if (code === 'address_not_known') throw addressNotTaken(res.status, code, this.endpoint, 'Nothing was erased.');
+        // An erase goes unsigned only at SAIHM_OLD_SIGN_IN_ADDRESS, whatever the token; anything else is refused for the token.
+        const older = UPDATE_FIRST.exec(code ?? '')?.[1];
+        if (older !== undefined && this.staticAuthHeader !== undefined && older !== 'erase') throw olderSignIn(res.status, 'SAIHM_AUTH_HEADER');
+        if (older !== undefined && [this.endpoint, this.onboardBase].some((a) => originOf(a) === this.oldSignInAt)) throw olderSignIn(res.status, 'SAIHM_OLD_SIGN_IN_ADDRESS');
         // A limit with no body, as on the onboard path: named, with the wait.
         if (res.status === 429 && code === undefined)
           throw new SaihmEndpointError(
@@ -7499,17 +8180,17 @@ export class SaihmProClient {
             'rate_limited',
             `SAIHM endpoint ${method} failed: 429 ${res.statusText.slice(0, MAX_ERROR_CODE_CHARS)}. Wait ${retryAfterWait(res)}, then try again.`,
           );
-        throw new SaihmEndpointError(
+        const refused = new SaihmEndpointError(
           res.status,
           code,
           // `statusText` is endpoint-chosen — sliced at the mint, same invariant as the `code` arm.
           `SAIHM endpoint ${method} failed: ${res.status} ${res.statusText.slice(0, MAX_ERROR_CODE_CHARS)}` +
             (code ? ` (${code})` : '') +
-            // THE FREE ALLOWANCE IS USED UP ON A KEY WHOSE PLAN ENDED (0.17.0): how to renew it, where nothing said so.
-            (code === 'quota_hard_cap' && this.refusedPlan?.ended
-              ? ` ${asSentence(this.endedPlan(this.refusedPlan, true))} ${RENEWED_ON_FREE}`
-              : ''),
+            (ERASE_REFUSED.get(code ?? '') ?? '') +
+            (code === 'quota_hard_cap' ? this.allowanceUsed(method) : ''),
         );
+        if (code === 'erase_version_differs' && held !== undefined) versionsHeld.set(refused, held);
+        throw refused;
       }
       let parsed: unknown;
       try {
@@ -7662,11 +8343,13 @@ export class SaihmProClient {
     if (!unmarked) this.observeMark(env.cellId, env.seq, envCommitment);
     // This process's own write, stored though its answer was lost: its caller wrote this text (see `unanswered`).
     if (this.unanswered.get(env.cellId) === envCommitment) this.noteShown(env.cellId, env.seq);
+    this.shut.delete(env.cellId); // it opens
     return {
       cellId: env.cellId,
       plaintext,
       seq: env.seq.toString(10),
       commitmentHash: envCommitment,
+      ...savedAtOf(env.publicMeta.createdAt),
     };
   }
 
@@ -7951,18 +8634,16 @@ export class SaihmProClient {
     // is a convenience: a successful write must never be reported as failed because of it. An open
     // failure, which only a newer version read while this write's answer was on its way brings about,
     // leaves that newer version in the cache.
-    if (this.recallCache.configured) {
-      try {
-        this.recallCache.upsert(this.openRow(cellId, wire), before, 'saved');
-      } catch {
-        // Nothing to recover: `upsert` holds in memory what it could not save, and the next save writes
-        // it. A `remove` here used to persist again and fail identically. That second throw escaped, and
-        // the tool reported a FAILED WRITE for a cell the endpoint had accepted and stored. The line
-        // three comments up says a successful write must never be reported as failed because of the
-        // cache; an empty catch is what enforces it rather than intending it. The agent's likely
-        // response to a false failure is to write the content again, which is how a duplicate cell gets
-        // created for a cell that was already there.
-      }
+    try {
+      this.recallCache.upsert(this.openRow(cellId, wire), before, 'saved');
+    } catch {
+      // Nothing to recover: `upsert` holds in memory what it could not save, and the next save writes
+      // it. A `remove` here used to persist again and fail identically. That second throw escaped, and
+      // the tool reported a FAILED WRITE for a cell the endpoint had accepted and stored. The line
+      // three comments up says a successful write must never be reported as failed because of the
+      // cache; an empty catch is what enforces it rather than intending it. The agent's likely
+      // response to a false failure is to write the content again, which is how a duplicate cell gets
+      // created for a cell that was already there.
     }
     // The receipt is composed from what WE authenticated, not from `r`. Returning the endpoint's echo
     // was the wider mistake: the cache three lines up was already careful to take seq + commitmentHash
@@ -8018,83 +8699,343 @@ export class SaihmProClient {
   }
 
   /**
-   * The request a recall makes while the copy is on, and what it was made against. What another session on this device has
-   * put in the file is taken in first, so that it is not asked for again (0.17.0). The ids it sends as known are only those
-   * {@link knownHere} names: a cell updated in place elsewhere keeps its id, so sending every cached id would leave its new
-   * version out of the delta for good. A copy with nothing in it has nothing to check, so it asks for everything without a
-   * listing. A listing that could not be read throws (see {@link copyCheckFailed}); it never ends in a delta over ids
-   * whose versions were not checked.
-   *
-   * ONE SESSION AT A TIME ASKS FOR WHAT IS MISSING HERE (0.17.0, see {@link loadingAlone}): two would each read, and count,
-   * the same. One that waited starts over (`waited`), and then finds in the file what the other has read.
+   * Read what a search found missing (0.18.0), with the load that is under way in this process or a new one. Searches made
+   * at once thus read each memory once between them, and none waits for another where nothing is missing.
    */
-  private async copyRecallRequest(waited = false): Promise<CopyRecall> {
-    const turn = this.gone.sent();
-    const erasedBefore = this.recallCache.erasedNow();
-    this.recallCache.takeIn();
-    if (this.recallCache.size === 0) {
-      if (!waited && (await this.loadingAlone())) return this.copyRecallRequest(true);
-      const since = this.recallCache.version;
-      return { resp: await this.call<unknown>('saihm_recall', { knownCellIds: [] }), since, turn, erasedBefore };
+  private loadOf(missing: readonly string[], listed: Listed, since: number): MemoryLoad {
+    const under = this.loading;
+    const load = under ?? new MemoryLoad();
+    for (const id of missing) load.want(id, { v: listed.versions.get(id)!, since, heard: listed.heard });
+    load.listed = listed.versions;
+    if (under === undefined) {
+      this.loading = load;
+      // Begun once the search that asked for it waits for it. A step's answer is nobody's own: kept from the notes of the call
+      // that began the load (see `answerNotes`). Where the endpoint knows no steps, its answer is that call's, as it always was.
+      const run = (): void => queueMicrotask(() => void this.runLoad(load, listed.steps));
+      if (listed.steps === undefined) run();
+      else answerNotes.run(new Map(), run);
     }
-    const listedAt = this.recallCache.version;
-    const marked = new Set(this.seq.marked());
-    const listed = await this.ownVersions();
-    if (listed.kind === 'recall-all') return { resp: listed.rows, since: listed.since, turn, erasedBefore };
-    this.recallCache.listed(listed.versions, listedAt, erasedBefore);
-    this.recallCache.takeIn();
-    const known = this.knownHere(listed.versions, listedAt);
-    let missing = false;
-    for (const [id] of listed.versions) if (!known.has(id)) missing = true;
-    if (missing && !waited && (await this.loadingAlone())) return this.copyRecallRequest(true);
-    const since = this.recallCache.version;
-    const resp = await this.call<unknown>('saihm_recall', { knownCellIds: [...known] });
-    return { resp, since, turn, erasedBefore, known, listed: { versions: listed.versions, marked } };
+    return load;
   }
 
   /**
-   * The cached cells a recall may answer from the copy. A cell is known only
-   * when the listing states the very version the copy holds - its commitment AND a sequence number equal to the copy's -
-   * and nothing this process saw contradicts that: no mark above it, and no other version pinned at it. That version is
-   * marked with the answer, so an edit built on it is checked as after a full recall: without the mark the edit re-read the
-   * live version and was stored over another device's newer one, where with the copy off it is refused (measured).
-   * It cannot refuse a valid edit: the listing's number is the one the endpoint's stale check compares (measured in
-   * its source), so an edit at the next number is refused only if a write landed after the listing. A cell listed
-   * with no number (a version whose number was not yet recorded) is known at the copy's number when its commitment is
-   * the copy's: the commitment pins the ciphertext, and the ciphertext's seal binds the number the copy read from it.
-   * A cell listed with a number other than the copy's, or one whose mark here is higher (an endpoint rolled back below
-   * what this identity has seen), is asked for again: read and marked from its own version, where the read path's
-   * rollback check sees it. No pin check is needed: every path that pins
-   * a version here also puts that version in the copy (see `keepInCopy`), and the read path refuses a second envelope
-   * at a pinned number, so the copy never holds another version at a number pinned here.
-   *
-   * Known as well (0.17.0): a cell this process saved after it asked for the listing (when the copy's count was
-   * `listedAt`), which the listing does not have yet, or has at an older version.
+   * Read the memories of `load`, a step at a time (0.18.0): each step is opened, put into the copy and saved before the next
+   * one is asked for, so what was read, and counted, is here whatever comes after it. A step that did not come whole is
+   * asked for again, half as large, under the same number, which costs nothing more. Never throws: how it ended is said
+   * to the searches that wait.
    */
-  private knownHere(listed: ReadonlyMap<string, ListedVersion>, listedAt: number): Set<string> {
-    const known = new Set<string>();
-    for (const cell of this.recallCache.all()) {
-      const v = listed.get(cell.cellId);
-      const later = this.recallCache.settledSince(cell.cellId, listedAt) && (v === undefined || numberOf(cell) > numberListed(v));
-      if (later || (v !== undefined && this.atListedVersion(cell, v))) known.add(cell.cellId);
+  private async runLoad(load: MemoryLoad, offer: StepsOffer | undefined): Promise<void> {
+    const ended = this.recallCache.underWay();
+    const size = new StepSize(offer?.maxBytes);
+    const number = stepNumber();
+    let byName = offer !== undefined;
+    let [failures, barren] = [0, 0];
+    let end: LoadEnd = 'done';
+    let failure: unknown;
+    try {
+      if (!byName && load.queue.size > size.memories) await this.inOrder(load);
+      for (;;) {
+        if (!load.wanted) {
+          end = 'unwanted';
+          break;
+        }
+        if (load.queue.size === 0) {
+          if (!load.looking) break;
+          await this.lastLook(load);
+          continue;
+        }
+        if (!(await this.turnToLoad(load))) continue;
+        this.recallCache.takeIn();
+        this.dropRead(load);
+        if (load.queue.size === 0) continue;
+        const ids = this.stepIds(load, byName ? Math.ceil(size.maxBytes / LEAST_ROW_BYTES) : size.memories);
+        const before = this.asking();
+        const seen: AnswerSize = {};
+        const sentAt = performance.now();
+        const beat = setInterval(() => this.loadLease?.refresh(), LOAD_BEAT_MS).unref();
+        let step: TakenStep | null;
+        try {
+          step = byName ? await this.askStep(ids, size.maxBytes, number, seen) : await this.askDelta(ids, load.listed, seen);
+        } catch (e) {
+          failures++;
+          if (failures >= STEP_TRIES || !mayAskAgain(e, byName) || (!size.failed() && !byName)) throw e;
+          clearInterval(beat);
+          if (failures > 1) load.defer(ids[0]!); // one too long for this connection holds up no other
+          await new Promise((r) => setTimeout(r, failures * STEP_PAUSE_MS));
+          continue;
+        } finally {
+          clearInterval(beat);
+        }
+        if (step === null) {
+          byName = false; // switched off at the endpoint since it listed: nothing was read, and nothing counted
+          continue;
+        }
+        failures = 0;
+        this.loadLease?.refresh(); // fresh again for as long as opening and saving the step takes
+        const brought = this.takeStep(load, ids, step, before);
+        if (!brought) load.turn();
+        size.came(performance.now() - sentAt, seen.bytes ?? 0);
+        load.steps++;
+        this.loadLease?.refresh();
+        if (load.queue.size === 0) this.lookAgain(load);
+        load.progress();
+        if (step.stopped === 'allowance' && load.queue.size > 0) {
+          end = 'allowance';
+          break;
+        }
+        barren = brought ? 0 : barren + 1;
+        if (barren >= STEP_TRIES) {
+          end = 'unreadable';
+          break;
+        }
+      }
+    } catch (e) {
+      end = 'failed';
+      failure = e;
+    } finally {
+      if (load.order !== undefined) this.recallCache.arrange(load.order);
+      this.loading = undefined;
+      this.loadLease?.release();
+      ended();
+      load.finish(end, failure);
     }
-    return known;
+  }
+
+  /**
+   * Put what is still to be read in the order the memories were first saved, from an endpoint whose listing does not state it:
+   * its answer to a recall that reads nothing names every memory in that order.
+   */
+  private async inOrder(load: MemoryLoad): Promise<void> {
+    const { live, beside } = await this.askDelta([], load.listed);
+    load.beside = beside;
+    const queued = new Map(load.queue);
+    load.queue.clear();
+    for (const id of live ?? []) if (queued.has(id)) load.queue.set(id, queued.get(id)!);
+    for (const [id, w] of queued) load.queue.set(id, w); // the rest, where it was
+  }
+
+  /** The ids the next step names: `most` of them, and no more than a request carries. */
+  private stepIds(load: MemoryLoad, most: number): string[] {
+    const ids: string[] = [];
+    let bytes = 0;
+    for (const [id] of load.queue) {
+      bytes += Buffer.byteLength(JSON.stringify(id)) + 1;
+      if (ids.length > 0 && (ids.length >= Math.min(most, MAX_STEP_IDS) || bytes > STEP_IDS_BYTES)) break;
+      ids.push(id);
+    }
+    return ids;
+  }
+
+  /** Whether a listing is due once nothing is left to read: after several steps, or some seconds (see {@link lastLook}). */
+  private lookAgain(load: MemoryLoad): void {
+    load.looking = load.steps > 1 || performance.now() - load.started > LOOK_AGAIN_MS;
+  }
+
+  /** Leave out of `load` what is here by now: read by another session on this device, or read or saved by another call of this one. */
+  private dropRead(load: MemoryLoad): void {
+    const n = load.queue.size;
+    for (const [id, { v, since, heard }] of load.queue) {
+      const held = this.recallCache.held(id);
+      if (held !== undefined && this.currentHere(held, v, since, heard)) load.queue.delete(id);
+    }
+    if (load.queue.size === n) return;
+    if (load.queue.size === 0) this.lookAgain(load);
+    load.progress();
+  }
+
+  /**
+   * The listing once more at the end of a load that took a while (0.18.0): a memory erased elsewhere meanwhile leaves the
+   * copy before the searches that waited answer. When it cannot be had they answer as of their own listing.
+   */
+  private async lastLook(load: MemoryLoad): Promise<void> {
+    try {
+      const askedAt = performance.now();
+      const before = this.recallCache.before();
+      const marked = new Set(this.seq.marked());
+      const listed = await this.checkedVersions(before, (cause) => cause);
+      if (listed.kind === 'complete') load.last = { versions: this.settledList(listed, before, marked), askedAt };
+    } catch {
+      /* as of the listing each search began with */
+    }
+    load.steps = 0;
+    load.looking = false;
+    load.progress();
+  }
+
+  /** What is known when a step is asked for: as for any other read, and the turn (see {@link GoneRecords}). */
+  private asking(): Before & { readonly turn: number } {
+    return { ...this.recallCache.before(), turn: this.gone.sent() };
+  }
+
+  /** One step by the ids of the memories (0.18.0), or null from an endpoint that does not know steps. */
+  private async askStep(ids: readonly string[], maxBytes: number, number: string, seen: AnswerSize): Promise<TakenStep | null> {
+    const r = await this.call<unknown>('saihm_recall', { listOnly: true, cellIds: ids, maxBytes, step: number }, seen);
+    return stepAnswerFrom(r, new Set(ids), malformedStep);
+  }
+
+  /**
+   * The same from an endpoint that knows no steps: a recall that names every other memory as held here, so that it reads
+   * these alone. With no ids it reads nothing, and answers with the pointers to memories shared with this identity. An
+   * endpoint without that recall either answers with every memory, and that is taken as it is. One saved elsewhere since the
+   * listing comes with it, was counted, and is kept.
+   */
+  private async askDelta(ids: readonly string[], listed: ReadonlyMap<string, ListedVersion>, seen?: AnswerSize): Promise<TakenStep> {
+    const asked = new Set(ids);
+    const known = new Set<string>();
+    for (const [id] of listed) if (!asked.has(id)) known.add(id);
+    for (const c of this.recallCache.all()) if (!asked.has(c.cellId)) known.add(c.cellId);
+    const r = await this.call<unknown>('saihm_recall', { knownCellIds: [...known] }, seen);
+    const o = r as { mode?: unknown; added?: unknown; liveCellIds?: unknown } | null;
+    const delta = typeof o === 'object' && o !== null && !Array.isArray(o) && o.mode === 'delta' && Array.isArray(o.added) && Array.isArray(o.liveCellIds) ? o : undefined;
+    const all: unknown = delta?.added ?? r;
+    if (!Array.isArray(all)) throw new SaihmEndpointError(502, 'malformed_response', 'endpoint returned a malformed recall response');
+    const live = delta === undefined ? undefined : new Set((delta.liveCellIds as unknown[]).filter((id): id is string => typeof id === 'string'));
+    const rows = (all as unknown[]).filter((x) => !isPointer(x));
+    const named = new Set(rows.map((x) => (x as { cellId?: unknown } | null)?.cellId));
+    const absent = ids.filter((id) => !named.has(id));
+    return {
+      rows,
+      gone: live === undefined ? [] : absent.filter((id) => !live.has(id)),
+      unreadable: live === undefined ? absent : absent.filter((id) => live.has(id)),
+      stopped: 'end',
+      left: undefined,
+      beside: { ...this.pointersFrom((all as unknown[]).filter(isPointer)), ...announcedAs(r) },
+      ...(live !== undefined ? { live } : {}),
+    };
+  }
+
+  /**
+   * Take in what a step brought, in one run that nothing interrupts: its memories, opened, go into the copy, and the copy is
+   * saved. An answer with a memory that was not asked for, or with one twice, is refused whole, as a recall's is: the endpoint
+   * could put an older version next to the live one. A memory that does not open is kept from `load`'s searches, with its
+   * error, and holds up no other. Returns whether anything came of the step.
+   */
+  private takeStep(load: MemoryLoad | undefined, ids: readonly string[], step: TakenStep, before: Before & { readonly turn: number }): boolean {
+    const asked = new Set(ids);
+    const cells: RecalledCell[] = [];
+    const settled = new Set<string>(step.gone);
+    const refused = new Map<string, unknown>();
+    for (const raw of step.rows) {
+      const label: unknown = (raw as { cellId?: unknown } | null)?.cellId;
+      let id: string | undefined;
+      try {
+        const { cells: opened, passed } = this.openRecallRows([raw], before.since);
+        id = opened[0]?.cellId ?? passed[0];
+        if (id === undefined) continue; // no envelope in it: left out, as a recall's row is
+        cells.push(...opened);
+      } catch (e) {
+        if (typeof label !== 'string' || !asked.has(label)) throw e;
+        refused.set((id = label), alone(e));
+      }
+      if (settled.has(id) || (step.beside === undefined && !asked.has(id))) throw malformedStep('a memory not asked for, or sent twice');
+      settled.add(id);
+    }
+    this.recallCache.step({ rows: cells, gone: step.gone, since: before.since, erasedBefore: before.erased });
+    for (const id of step.gone) this.gone.found(id);
+    this.markSearched(cells, before.turn); // whoever still waits: an older version sent after them is refused, also without a copy
+    try {
+      this.recallCache.save();
+    } catch {
+      // What it read stays here, and the save stays due: the next one tries it again (see `copyNotice`).
+    }
+    if (load === undefined) return settled.size > 0;
+    if (step.beside !== undefined) load.beside = step.beside;
+    // Not one that a search wants by a list that came after this step was sent, unless what the step brought is what that list
+    // states: this answer may be older than the list, and the memory is asked for once more.
+    const over = (id: string): boolean => {
+      const [w, held] = [load.queue.get(id), this.recallCache.held(id)];
+      return w !== undefined && (w.heard < before.since || (held !== undefined && this.currentHere(held, w.v, w.since, w.heard))) && load.queue.delete(id);
+    };
+    for (const id of settled) {
+      const v = load.queue.get(id)?.v;
+      if (v === undefined || !over(id) || !refused.has(id)) continue;
+      load.refused.set(id, refused.get(id));
+      this.shut.set(id, { commitment: v.commitment, why: refused.get(id) });
+    }
+    // Asked for, and at the end of the step neither sent nor gone: not readable just now, whether the endpoint names it or not.
+    for (const id of step.stopped === 'end' ? ids : step.unreadable) if (!settled.has(id) && over(id)) load.unreadable.add(id);
+    return settled.size > 0;
+  }
+
+  /**
+   * End the reading that goes on after a search has answered with a part ({@link ReadOpts.withinMs}), before its next step
+   * (0.18.0), and let none go on from here: a later search reads while its caller waits. What was read stays in the copy. The
+   * MCP server calls it once its host has gone.
+   */
+  stopLoading(): void {
+    this.readsOn = false;
+    this.loading?.stop();
+  }
+
+  /** The listed memories this device does not hold in their current version, in the listing's order (see {@link currentHere}). */
+  private lacking(versions: ReadonlyMap<string, ListedVersion>, since: number, heard: number): string[] {
+    const out: string[] = [];
+    for (const [id, v] of versions) {
+      const held = this.recallCache.held(id);
+      if (held === undefined || !this.currentHere(held, v, since, heard)) out.push(id);
+    }
+    return out;
+  }
+
+  /** The listed memories held here in their current version, each a copy of its own, in the order they came here. */
+  private heldNow(versions: ReadonlyMap<string, ListedVersion>, since: number, heard: number): RecalledCell[] {
+    const out: RecalledCell[] = [];
+    for (const c of this.recallCache.all()) {
+      const v = versions.get(c.cellId);
+      if (v !== undefined && this.currentHere(c, v, since, heard)) out.push({ ...c });
+    }
+    return out;
+  }
+
+  /**
+   * Whether `cell`, the version the copy holds, is current by a list asked for when the count was `since` and complete when it
+   * was `heard`: the version `v` it states ({@link atListedVersion}); or a later word, never below a mark held here: the one
+   * the service answered when it was asked for this memory once that list was here (0.18.0), or a newer one that came here
+   * after it was asked for. One newer than listed that was here before is asked for again: an endpoint rolled back below what
+   * this device holds is seen where its version is read.
+   */
+  private currentHere(cell: RecalledCell, v: ListedVersion, since: number, heard: number): boolean {
+    if (this.atListedVersion(cell, v)) return true;
+    if (numberOf(cell) < (this.seq.current(cell.cellId) ?? 0n)) return false;
+    return this.recallCache.readSince(cell.cellId, heard) || (numberOf(cell) > numberListed(v) && this.recallCache.changedSince(cell.cellId, since));
   }
 
   /**
    * What an answer says when the copy on this device could not be saved (0.17.0): once, until a save succeeds or there is
    * worse to say, which is that an erased memory may still be in the file. No call fails for it.
    */
-  private copyNotice(): CopyNotice {
+  private copyNotice(whole = true): CopyNotice {
     const now = this.recallCache.unsaved;
     if (now === undefined) this.copySaid = undefined;
     if (now === undefined || now === this.copySaid || this.copySaid === 'erased') return {};
     this.copySaid = now;
     const file = this.recallCache.cachePath ?? 'its file';
-    return { localCacheResidual: now === 'erased' ? copyMayRemain('an erased memory', file) : copyUnsaved(file) };
+    return { localCacheResidual: now === 'erased' ? copyMayRemain('an erased memory', file) : copyUnsaved(file, whole) };
   }
 
-  /** Whether `cell`, the version the copy holds, is the very version `v` lists (see {@link knownHere}). */
+  /**
+   * What a search's answer says of what could not be saved here: the marks file the operator named (0.18.0), once until it
+   * can be written, or else the copy. `whole`: every memory was looked at.
+   */
+  private notSaved(whole: boolean): CopyNotice {
+    const code = this.seq.unsaved;
+    const said = code === this.marksSaid;
+    this.marksSaid = code;
+    return said || code === undefined ? this.copyNotice(whole) : { localCacheResidual: marksUnsaved(code, whole) };
+  }
+
+  /**
+   * Whether `cell`, the version the copy holds, is the very version `v` lists: its commitment AND a sequence number equal to
+   * the copy's, with no mark here above it. Such a cell is answered from the copy, and marked with the answer, so an edit
+   * built on it is checked as after a read: without the mark the edit re-read the live version and was stored over another
+   * device's newer one, where with the copy off it is refused (measured). It cannot refuse a valid edit: the listing's
+   * number is the one the endpoint's stale check compares (measured in its source), so an edit at the next number is
+   * refused only if a write landed after the listing. A cell listed with a number other than the copy's, or one whose mark
+   * here is higher (an endpoint rolled back below what this identity has seen), is asked for again: read and marked from its
+   * own version, where the read path's rollback check sees it. No pin check is needed: every path that pins a version here
+   * also puts that version in the copy (see `keepInCopy`), and the read path refuses a second envelope at a pinned number, so
+   * the copy never holds another version at a number pinned here.
+   */
   private atListedVersion(cell: RecalledCell, v: ListedVersion): boolean {
     // A version listed with no number is the copy's own version at the copy's number (0.14.3): the commitment is the
     // hash of its ciphertext, whose seal binds its number, and the copy took that number from the version it opened.
@@ -8115,11 +9056,9 @@ export class SaihmProClient {
    * ({@link SHARES_PASS_DEADLINE_MS}, checked when each page arrives: the time between pages is this client's own).
    * A full recall in its place would charge every memory, and past the answer size limit fail after that.
    * `failed` is what a failure is thrown as: for a recall with the copy on, one that says the copy was not used.
+   * `steps` is what the last page says of reading in steps (0.18.0).
    */
-  private async ownVersions(failed: (cause: unknown) => unknown = copyCheckFailed): Promise<
-    | { kind: 'complete'; versions: Map<string, ListedVersion>; asOf?: string }
-    | { kind: 'recall-all'; rows: unknown[]; since: number }
-  > {
+  private async ownVersions(failed: (cause: unknown) => unknown): Promise<Omit<Listed, 'twice' | 'heard'> | AllRead> {
     const versions = new Map<string, ListedVersion>();
     const deadline = Date.now() + SHARES_PASS_DEADLINE_MS;
     const overdue = (): unknown =>
@@ -8128,6 +9067,7 @@ export class SaihmProClient {
       );
     let after: string | undefined;
     let asOf: string | undefined;
+    let needNewer = 0;
     for (let pages = 0; pages < MAX_COPY_LISTING_PAGES; pages++) {
       const since = this.recallCache.version;
       let r: unknown;
@@ -8145,13 +9085,17 @@ export class SaihmProClient {
         throw failed(e);
       }
       if (pages === 0) asOf = page.asOf;
+      needNewer = Math.max(needNewer, needNewerIn(r) ?? 0);
       for (const c of page.cells) {
         if (versions.has(c.cellId)) {
           throw failed(new SaihmEndpointError(502, 'malformed_response', "the service's list of your memories named one twice"));
         }
         versions.set(c.cellId, c);
       }
-      if (page.next === null) return { kind: 'complete', versions, ...(asOf !== undefined ? { asOf } : {}) };
+      if (page.next === null) {
+        const steps = stepsOfferOf(r);
+        return { kind: 'complete', versions: inPlace(versions), ...(asOf !== undefined ? { asOf } : {}), ...(steps !== undefined ? { steps } : {}), ...(needNewer > 0 ? { needNewer } : {}) };
+      }
       if (after !== undefined && page.next <= after) {
         throw failed(
           new SaihmEndpointError(502, 'malformed_response', "the service's list of your memories did not move forward from one page to the next"),
@@ -8162,6 +9106,28 @@ export class SaihmProClient {
     throw failed(
       new SaihmEndpointError(502, 'malformed_response', `the service's list of your memories ran past ${MAX_COPY_LISTING_PAGES} pages`),
     );
+  }
+
+  /**
+   * {@link ownVersions}, asked for a second time when the first one leaves out a memory this device holds (0.18.0): a page
+   * that was lost on the endpoint's side reads like the erasure of every memory on it. A memory on either list is there, and
+   * the later one has the word on its version. What both leave out is gone (see {@link settledList}).
+   */
+  private async checkedVersions(before: Before, failed: (cause: unknown) => unknown): Promise<Listed | AllRead> {
+    const first = await this.ownVersions(failed);
+    if (first.kind === 'recall-all') {
+      this.lastList = undefined; // its listing is switched off: a read by id would be answered, and counted, with every memory
+      return first;
+    }
+    const lacks = (c: RecalledCell): boolean => !first.versions.has(c.cellId) && !this.recallCache.changedSince(c.cellId, before.since);
+    if (!this.recallCache.all().some(lacks)) return { ...first, twice: false, heard: this.recallCache.version };
+    const second = await this.ownVersions(failed);
+    if (second.kind === 'recall-all') {
+      this.lastList = undefined;
+      return second;
+    }
+    for (const [id, v] of second.versions) first.versions.set(id, v);
+    return { ...second, versions: inPlace(first.versions), twice: true, heard: this.recallCache.version };
   }
 
   /**
@@ -8193,45 +9159,67 @@ export class SaihmProClient {
     this.recallCache.takeIn();
     const before = this.recallCache.before();
     const marked = new Set(this.seq.marked());
-    const listed = await this.ownVersions((cause) => cause);
+    const listed = await this.checkedVersions(before, (cause) => cause);
     if (listed.kind === 'recall-all') {
-      return { kind: 'recall', recall: await this.recallAnswer(undefined, opts, { resp: listed.rows, since: listed.since, turn, erasedBefore: before.erased }) };
+      return { kind: 'recall', recall: await this.recallAnswer(undefined, opts, { rows: listed.rows, since: listed.since, turn, erasedBefore: before.erased }) };
     }
     // NOTHING BELOW AWAITS, so the page is one moment's.
-    const versions = this.settledList(listed.versions, before, marked);
+    const versions = this.settledList(listed, before, marked);
     this.lastList = versions;
-    return { ...this.firstLinesPage(versions, after, before.erased), ...(listed.asOf !== undefined ? { asOf: listed.asOf } : {}), ...this.copyNotice() };
+    const left = listed.steps?.left;
+    return {
+      ...this.firstLinesPage(versions, after, before.erased),
+      ...(left === undefined ? {} : { readsLeft: left === null ? null : Number(left) }),
+      ...(listed.asOf !== undefined ? { asOf: listed.asOf } : {}),
+      ...(listed.needNewer !== undefined ? { needNewer: listed.needNewer } : {}),
+      ...this.copyNotice(),
+    };
   }
 
   /**
    * A complete listing with what this process has learnt since it was asked for (after `before`): a memory saved meanwhile
-   * is on it, one erased meanwhile is not. What it leaves out is gone: it is read from the key records, which a storage
-   * fault leaves alone. It leaves the copy, as at a recall, and is known erased here if this device had read or saved it by
-   * then (`marked`; see {@link GoneRecords}). A copy that cannot be written fails nothing: the text is gone from memory now,
-   * and from the file at the next save that succeeds.
+   * is on it, one erased meanwhile is not. It is read from the key records, which a storage fault leaves alone, so what two
+   * listings leave out is gone (0.18.0: one alone may have lost a page). It leaves the copy, and is known erased here if this
+   * device had read or saved it by then (`marked`; see {@link GoneRecords}). One held here is asked about twice at once
+   * ({@link checkedVersions}); one this device only has a mark for is known erased at the second listing in a row that lacks
+   * it, and until then an edit of it asks. A copy that cannot be written fails nothing: the text is gone from memory now, and
+   * from the file at the next save that succeeds.
    */
   private settledList(
-    versions: Map<string, ListedVersion>,
+    { versions, twice, heard }: Listed,
     before: Before,
     marked: ReadonlySet<string>,
-  ): ReadonlyMap<string, ListedVersion> {
+  ): Map<string, ListedVersion> {
     const { since } = before;
-    this.recallCache.listed(versions, since, before.erased);
-    for (const [id] of versions) if (this.recallCache.leftSince(id, since)) versions.delete(id);
+    this.upToDate(versions, before, heard);
     const gone: string[] = [];
-    for (const c of this.recallCache.all()) {
-      const v = versions.get(c.cellId);
-      if (this.recallCache.savedSince(c.cellId, since) && (v === undefined || numberOf(c) > numberListed(v))) {
-        versions.set(c.cellId, { cellId: c.cellId, seq: c.seq, commitment: c.commitmentHash });
-      } else if (v === undefined && !this.recallCache.changedSince(c.cellId, since)) gone.push(c.cellId);
-    }
-    for (const id of marked) if (!versions.has(id) && !this.recallCache.changedSince(id, since)) this.gone.found(id);
+    for (const c of this.recallCache.all()) if (!versions.has(c.cellId) && !this.recallCache.changedSince(c.cellId, since)) gone.push(c.cellId);
+    const absent = new Set<string>();
+    for (const id of marked) if (!versions.has(id) && !this.recallCache.changedSince(id, since)) absent.add(id);
+    for (const id of absent) if (twice || this.absentOnce.has(id)) this.gone.found(id);
+    this.absentOnce = absent;
     try {
       this.recallCache.remove(gone);
     } catch {
       /* unwritable: see above */
     }
     return versions;
+  }
+
+  /**
+   * Put into a listing asked for after `before`, and complete when the count was `heard`, what this process has saved or erased
+   * since it asked, or asked for by its id since it came: see {@link settledList}.
+   */
+  private upToDate(versions: Map<string, ListedVersion>, before: Before, heard: number): void {
+    this.recallCache.listed(versions, before.since, before.erased);
+    for (const [id] of versions) if (this.recallCache.leftSince(id, before.since)) versions.delete(id);
+    for (const c of this.recallCache.all()) {
+      const v = versions.get(c.cellId);
+      const later = this.recallCache.savedSince(c.cellId, before.since) || this.recallCache.readSince(c.cellId, heard);
+      if (later && (v === undefined || numberOf(c) > numberListed(v))) {
+        versions.set(c.cellId, { cellId: c.cellId, seq: c.seq, commitment: c.commitmentHash });
+      }
+    }
   }
 
   /**
@@ -8254,13 +9242,16 @@ export class SaihmProClient {
     const lines: string[] = [];
     const notHeld: string[] = [];
     const inCopy = new Set<string>();
-    for (const cell of this.recallCache.newestHereFirst()) {
+    for (const cell of this.recallCache.configured ? this.recallCache.newestHereFirst() : []) {
       const v = versions.get(cell.cellId);
       if (v === undefined) continue;
       inCopy.add(cell.cellId);
       (startsAsProfile(cell.plaintext) ? profiles : this.holdsNewest(cell, v) ? lines : notHeld).push(cell.cellId);
     }
-    for (const [id] of versions) if (!inCopy.has(id)) notHeld.push(id);
+    const lacking: string[] = [];
+    for (const [id] of versions) if (!inCopy.has(id)) lacking.push(id);
+    // The last one saved first (0.18.0), where the listing says so, as among the lines.
+    for (const id of lacking.length > 0 && versions.get(lacking[0]!)!.n !== undefined ? lacking.reverse() : lacking) notHeld.push(id);
     const first = [...profiles, ...notHeld.slice(0, NOT_LOADED_FIRST), ...lines];
     const walk = { ids: [...first, ...notHeld.slice(NOT_LOADED_FIRST)], rest: first.length };
     const fresh = randomBytes(4).toString('hex');
@@ -8276,16 +9267,21 @@ export class SaihmProClient {
     // whose id only the endpoint words, and longer than one is shown, are counted alone.
     const apart = new Map<string, FirstLineRow>();
     const unnamed = new Set<string>();
+    const refused: Array<{ cellId: string; why: unknown }> = [];
     const idAlone = new Set<string>();
-    // By its id alone, too: one an erasure line has named since the list was asked for (see `RecallCache.apply`).
+    // By its id alone, too: one an erasure line has named since the list was asked for (see `RecallCache.apply`); and every one
+    // where no copy is kept, also while a search holds them for its own answer (0.18.0).
     const named = this.recallCache.erasedNow();
     for (const [cellId, v] of versions) {
-      const held = named?.has(cellId) === true && named.get(cellId) !== erasedBefore?.get(cellId) ? undefined : this.recallCache.held(cellId);
+      const apartOnly = !this.recallCache.configured || (named?.has(cellId) === true && named.get(cellId) !== erasedBefore?.get(cellId));
+      const held = apartOnly ? undefined : this.recallCache.held(cellId);
       if (held !== undefined && this.holdsNewest(held, v)) continue;
       const profile = held !== undefined && startsAsProfile(held.plaintext);
       apart.set(cellId, { cellId, seq: v.seq, copy: held === undefined ? 'none' : 'older', ...(profile ? { profile } : {}) });
       if (!profile) idAlone.add(cellId);
+      const shut = this.shut.get(cellId);
       if (held === undefined && cellId.length > FIRST_LINES_ID_MAX_CHARS) unnamed.add(cellId);
+      else if (shut?.commitment === v.commitment) refused.push({ cellId, why: shut.why });
     }
     this.idAloneAtList = idAlone;
     const there = (id: string): boolean => versions.has(id) && !unnamed.has(id);
@@ -8310,6 +9306,7 @@ export class SaihmProClient {
       next: left.length === 0 ? null : name === '' ? BY_ID_CURSOR + rows[rows.length - 1]!.cellId : `${FIRST_LINES_CURSOR}${name}:${next}`,
       linesFollow: left.some((id) => !apart.has(id)),
       unnamed: unnamed.size,
+      ...(refused.length === 0 ? {} : { refused }),
     };
   }
 
@@ -8340,7 +9337,9 @@ export class SaihmProClient {
    * Recall + open ALL of this agent's cells, optionally keyword-filtered (client-side) by `query`.
    * All-or-nothing: a cell that fails read-integrity (malformed / foreign / undecryptable) throws a
    * typed {@link SaihmEndpointError} naming it, rather than being silently dropped (silent drops
-   * would hide data loss). `forget` such a cell to exclude it.
+   * would hide data loss). `forget` such a cell to exclude it. So does a recall that could not look at every memory
+   * (0.18.0): `quota_hard_cap` when the plan has no reads left, `memories_unreadable` when the service could not read some
+   * just now, or the failure that stopped the reading. What was read stays on this device, and is not counted again.
    */
   async recall(query?: string): Promise<RecalledCell[]> {
     return (await this.recallWithShared(query)).cells;
@@ -8370,118 +9369,213 @@ export class SaihmProClient {
   /**
    * {@link recallWithShared}. `given` is every memory already read: what an endpoint without the version listing answered
    * when the list of first lines asked for one (see {@link firstLines}), with what was noted before that request.
+   *
+   * THE FREE LIST FIRST, THEN ONLY WHAT IS MISSING HERE (0.18.0). The list says which memories there are and in which version,
+   * and costs no read. What this device holds in that version is answered from here; the rest is read by its ids, a step at a
+   * time ({@link runLoad}), however many there are. Until 0.17.0 it was asked for in one answer, which failed past some 1,300
+   * memories and was counted at every try. The list is asked for afresh by every search: `remember`, `forget`, a read by id
+   * and other sessions change the copy at any moment, and the endpoint picks the interleaving simply by choosing when to
+   * answer, so what the answer holds is worked out at the end, in one run that nothing interrupts, against what this
+   * process has learnt since it asked.
    */
-  private async recallAnswer(
-    query: string | undefined,
-    opts: ReadOpts,
-    given?: CopyRecall,
-  ): Promise<RecallWithShared> {
+  private async recallAnswer(query: string | undefined, opts: ReadOpts, given?: Omit<AllRead, 'kind'> & AskedWith, round = 1): Promise<RecallWithShared> {
     this.noticeIfRecallIsUncached();
+    const until = performance.now() + (opts.withinMs ?? Infinity);
     const matches = recallQueryMatcher(query);
     // The memories the answer holds: these and no others are shown to the caller by it (see `shown`), so it is made last.
-    const answer = (cells: RecalledCell[]): Pick<RecallWithShared, 'cells' | 'searched' | 'profiles'> => {
+    const answer = (cells: RecalledCell[]): Pick<RecallWithShared, 'cells' | 'searched' | 'words' | 'profiles'> => {
       const kept = matches === undefined ? cells : cells.filter((c) => matches(c.plaintext));
+      const words = kept.length > 0 || cells.length === 0 ? [] : wordCounts(query, cells);
       const profiles =
         matches === undefined ? [] : cells.filter((c) => this.idAloneAtList.has(c.cellId) && startsAsProfile(c.plaintext) && !matches(c.plaintext));
       if (opts.signal?.aborted !== true) {
         if (this.recallsCountAsShown) this.countAsShown(kept);
-        this.idAloneAtList = new Set();
+        for (const c of cells) this.idAloneAtList.delete(c.cellId);
       }
-      return { cells: kept, searched: cells.length, ...(profiles.length > 0 ? { profiles: profiles.map(lineRowOf) } : {}) };
+      return { cells: kept, searched: cells.length, ...(words.length > 0 ? { words } : {}), ...(profiles.length > 0 ? { profiles: profiles.map(lineRowOf) } : {}) };
     };
-
-    // DELTA PATH (dark; active only when a recall cache is configured). Send the endpoint the
-    // cellIds we already hold AT THE VERSION THE ENDPOINT HOLDS (see `copyRecallRequest`); it fans
-    // out reads over only the others (server work O(changed) not O(all)) and returns `liveCellIds` so
-    // we can prune anything since forgotten. We answer the caller from the copy it completes. If the
-    // endpoint's delta gate is off (or it is an older build), it returns the legacy array instead —
-    // we treat that as a full recall and rebuild the cache, so a delta-configured client is always
-    // correct against any endpoint.
-    if (this.recallCache.configured) {
-      // `knownSharedKeys` is deliberately NOT sent, and the response's `liveSharedKeys` is deliberately
-      // ignored. That pair is the delta protocol for ANNOUNCEMENTS, and it presupposes a client-side
-      // shared cache — which does not exist here by design. Sending it would make the endpoint omit
-      // already-echoed announcements from `added`, leaving this client with nothing to serve them from
-      // and silently TRUNCATING the listing. Full re-announcement every recall is what makes the list
-      // complete and lets it be replaced wholesale; the cost is a few hundred bytes per grant.
-      //
-      // `remember`, `forget` and a read by id change the copy directly, and any of them can land while this request is in
-      // flight: the SDK does not serialise tool handlers and this client is a process-wide singleton, so the endpoint
-      // picks the interleaving simply by choosing when to answer. An answer applied whole would undo them — measured, both
-      // directions: a `forget` during an in-flight recall had the erased cell's PLAINTEXT written back to disk after the
-      // tool reported `complete: true`, and a `remember` during one had the new cell dropped from the cache entirely. So it
-      // is applied memory by memory, against what this process learnt after the request was sent (see `RecallCache.apply`).
-      const done = given === undefined ? await this.myTurn() : undefined;
+    const ended = this.recallCache.underWay();
+    try {
+      if (given !== undefined) return this.allAtOnce(given, answer);
+      opts.signal?.throwIfAborted();
+      const turn = this.gone.sent();
+      const before = this.recallCache.before();
+      const marked = new Set(this.seq.marked());
+      const listed = await this.checkedVersions(before, this.recallCache.configured ? copyCheckFailed : (cause) => cause);
+      if (listed.kind === 'recall-all') return this.allAtOnce({ rows: listed.rows, since: listed.since, turn, erasedBefore: before.erased }, answer);
+      opts.signal?.throwIfAborted();
+      const listedAt = performance.now();
+      const versions = this.settledList(listed, before, marked);
+      this.lastList = versions; // a read by id after a search asks as one after the list does (0.18.0)
+      let missing = this.lacking(versions, before.since, listed.heard);
+      // What another search has asked for, such as a loadAll, is on its way and not this one's to weigh.
+      const coming = this.loading?.wanted === true ? this.loading.queue : undefined;
+      const shut = (id: string): unknown => (opts.parts === true && opts.readAll !== true && this.shut.get(id)?.commitment === versions.get(id)?.commitment ? this.shut.get(id)?.why : undefined);
+      const ask = missing.filter((id) => shut(id) === undefined);
+      const tooMany = opts.parts === true && opts.readAll !== true ? tooManyReads(ask.filter((id) => coming?.has(id) !== true).length, listed.steps) : undefined;
+      const pointers = listed.steps === undefined ? undefined : this.pointersAlone();
+      pointers?.catch(() => undefined); // heard below, once the memories are here
+      let load: MemoryLoad | undefined;
+      if (ask.length > 0 && tooMany === undefined) {
+        const asked = ask;
+        load = this.loadOf(asked, listed, before.since);
+        await load.settled(asked, until, () => this.readsOn && this.recallCache.configured, opts.signal);
+        if (opts.parts !== true && load.end === 'failed' && asked.some((id) => load!.queue.has(id))) throw load.failure;
+      }
+      const beside = (await pointers) ?? load?.beside ?? (await this.pointersByDelta(versions));
+      opts.signal?.throwIfAborted();
+      // NOTHING BELOW AWAITS. First, what has become of the listed memories since: erased while the load ran, by its last
+      // listing; saved or erased by this process; or named by an erasure line since the list was asked for, which may be of
+      // now. Where that line is of an earlier erasure, and the memory was written again, the next list or search has it, and
+      // reads it no second time.
+      const last = load?.last;
+      if (last !== undefined && last.askedAt > listedAt) for (const [id] of versions) if (!last.versions.has(id)) versions.delete(id);
+      this.upToDate(versions, before, listed.heard);
       try {
-        const { resp, since, turn, erasedBefore, known, listed } = given ?? (await this.copyRecallRequest());
-        this.loadLease?.refresh(); // fresh again for as long as opening and saving the answer takes
-        // NOTHING BELOW AWAITS. The answer is opened, applied to the copy and marked in one synchronous run, so no write of
-        // this process lands between them.
-        // `liveCellIds` is narrowed to `unknown[]`, NOT `string[]`, because `Array.isArray` is all this
-        // predicate checks and claiming otherwise would be a type-level lie in exactly the place a
-        // reader looks for reassurance. `added` was already honestly typed `unknown[]`, which made the
-        // asymmetry read as deliberate rather than as an oversight. The elements are filtered below
-        // before they reach the cache; the claim and the check now agree.
-        const isDelta = (r: unknown): r is { mode: 'delta'; added: unknown[]; liveCellIds: unknown[] } =>
-          typeof r === 'object' &&
-          r !== null &&
-          !Array.isArray(r) &&
-          (r as { mode?: unknown }).mode === 'delta' &&
-          Array.isArray((r as { added?: unknown }).added) &&
-          Array.isArray((r as { liveCellIds?: unknown }).liveCellIds);
-        const delta = isDelta(resp) ? resp : undefined;
-        const rows = delta?.added ?? resp;
-        if (!Array.isArray(rows)) {
-          throw new SaihmEndpointError(
-            502,
-            'malformed_response',
-            'endpoint returned a malformed recall response',
-          );
-        }
-        const { cells, passed, announcements, announcementsTruncated, announcementsSkipped } = this.openRecallRows(rows, since);
-        // Non-strings are dropped rather than coerced. `new Set([...])` on a mixed array would treat
-        // every non-string as an id that is NOT live, and a memory missing from that set leaves the copy
-        // — so a response of `[null]` would evict the whole cache while looking well-formed.
-        // The endpoint can already prune by sending `[]`, so this bounds a type confusion, not a
-        // capability; it is here because the cast is what made the confusion invisible.
-        const live = new Set(delta?.liveCellIds.filter((id): id is string => typeof id === 'string') ?? [...cells.map((c) => c.cellId), ...passed]);
-        const own = this.recallCache.apply({ rows: cells, passed, live, known: known ?? new Set(), since, erasedBefore });
-        try {
-          this.recallCache.save();
-        } catch {
-          // The answer is whole all the same (0.17.0), and says it (see `copyNotice`). What it read stays here with its
-          // marks, and the save stays due: the next call tries it again, and reads none of it a second time.
-        }
-        this.markAnswered(own, turn);
-        // The complete listing names every memory that exists (it is read from the key records, which a storage fault
-        // leaves alone), so one marked here before it was asked for that it leaves out, and the delta did not bring back, is
-        // gone. Not one this process saved since: left out of the delta because its stored copy could not be read, it is
-        // there all the same.
-        if (listed !== undefined) {
-          for (const id of listed.marked) if (!listed.versions.has(id) && this.recallCache.held(id) === undefined) this.gone.found(id);
-        }
-        return { ...answer(own), announcements, announcementsTruncated, announcementsSkipped, ...this.copyNotice() };
-      } finally {
-        if (done !== undefined) this.loadLease?.release();
-        done?.();
+        this.recallCache.heedErasures();
+      } catch {
+        // The answer is whole all the same (0.17.0), and says it (see `copyNotice`). The save stays due.
+      }
+      const [named, gone] = [this.recallCache.erasedNow(), this.gone.foundSince(turn)];
+      for (const [id] of versions) if ((named?.has(id) === true && named.get(id) !== before.erased?.get(id)) || gone.has(id)) versions.delete(id);
+      missing = this.lacking(versions, before.since, listed.heard);
+      // One that is not here, though everything was read, came and has left again: another session erased it, or an earlier
+      // version of it, while this search was on its way. Whether it is there says the list, asked for once more.
+      const left = (id: string): boolean => load?.refused.has(id) !== true && load?.unreadable.has(id) !== true && shut(id) === undefined;
+      if (round < SEARCH_ROUNDS && tooMany === undefined && (load === undefined || load.end === 'done') && missing.some(left)) {
+        const now = performance.now();
+        if (now < until) return await this.recallAnswer(query, { ...opts, withinMs: until - now }, undefined, round + 1);
+      }
+      const here = this.heldNow(versions, before.since, listed.heard);
+      let part: Pick<RecallWithShared, 'complete' | 'missing' | 'reason' | 'tooMany' | 'moreReads' | 'failure' | 'refused' | 'notRead'> = { complete: true, missing: 0 };
+      if (missing.length > 0) {
+        // ONE THAT DOES NOT OPEN HOLDS UP NO OTHER: a part names it, and the rest is answered.
+        const refused = missing.map((cellId) => ({ cellId, why: load?.refused.get(cellId) ?? shut(cellId) })).filter((r) => r.why !== undefined);
+        const closed = new Set(refused.map((r) => r.cellId));
+        const others = missing.filter((id) => !closed.has(id));
+        const reason: Unsearched =
+          others.length === 0
+            ? 'refused'
+            : tooMany !== undefined
+              ? listed.steps?.left === 0n
+                ? 'allowance'
+                : 'not-loaded'
+              : load?.end === 'allowance' || load?.end === 'failed' || load?.end === 'unreadable'
+                ? load.end
+                : others.every((id) => load?.unreadable.has(id) === true)
+                  ? 'unreadable'
+                  : 'loading';
+        const failure = reason === 'refused' ? refused[0]!.why : reason === 'failed' ? load!.failure : this.notWhole(reason, others.length, here.length + missing.length);
+        if (opts.parts !== true) throw refused[0]?.why ?? failure;
+        if (here.length === 0 && (reason === 'failed' || (reason === 'refused' && opts.readAll !== true))) throw failure;
+        part = { complete: false, missing: missing.length, reason, ...(reason === 'allowance' ? { moreReads: this.moreReads() } : {}), ...(reason === 'not-loaded' ? { tooMany: tooMany! } : {}), ...(reason === 'not-loaded' ? {} : { failure }), ...(refused.length > 0 ? { refused } : {}), ...(others.length > 0 ? { notRead: others } : {}) };
+      }
+      this.markSearched(here, turn);
+      return { ...answer(here), ...beside, ...part, ...(listed.needNewer === undefined ? {} : { needNewer: listed.needNewer }), ...this.notSaved(part.complete) };
+    } finally {
+      ended();
+    }
+  }
+
+  /**
+   * The answer to a recall that an endpoint without the version listing answered with every memory it could read (see
+   * {@link ownVersions}), in one run that nothing interrupts. A memory it leaves out is not taken for gone (see
+   * {@link GoneRecords}): such an endpoint leaves out one whose stored copy could not be read.
+   */
+  private allAtOnce(
+    { rows, since, turn, erasedBefore }: Omit<AllRead, 'kind'> & AskedWith,
+    answer: (cells: RecalledCell[]) => Pick<RecallWithShared, 'cells' | 'searched' | 'profiles'>,
+  ): RecallWithShared {
+    const { cells, passed, announcements, announcementsTruncated, announcementsSkipped } = this.openRecallRows(rows, since);
+    let own: RecalledCell[] = cells;
+    if (this.recallCache.configured) {
+      const live = new Set([...cells.map((c) => c.cellId), ...passed]);
+      own = this.recallCache.apply({ rows: cells, passed, live, known: new Set(), since, erasedBefore });
+      try {
+        this.recallCache.save();
+      } catch {
+        // The answer is whole all the same (0.17.0), and says it (see `copyNotice`). What it read stays here with its
+        // marks, and the save stays due: the next call tries it again, and reads none of it a second time.
       }
     }
+    this.markSearched(own, turn);
+    return { ...answer(own), announcements, announcementsTruncated, announcementsSkipped, complete: true, missing: 0, ...this.notSaved(true) };
+  }
 
-    // FULL PATH (default): recall-all, open every row, filter client-side. The marks move once every row is open, so
-    // they name exactly what the answer carries; a response refused part way moves none. A memory it leaves out is not
-    // taken for gone (see GoneRecords): the endpoint leaves out one whose stored copy could not be read.
-    const turn = given?.turn ?? this.gone.sent();
-    const rows = given?.resp ?? (await this.call<unknown>('saihm_recall', {}));
-    if (!Array.isArray(rows)) {
-      throw new SaihmEndpointError(
-        502,
-        'malformed_response',
-        'endpoint returned a malformed recall-all response',
-      );
+  /**
+   * {@link markAnswered} for a search (0.18.0). A marks file the operator named and that cannot be written fails no search:
+   * its memories are read, and counted, by then. They are marked in this process, and the answer says what could not be saved
+   * (see {@link notSaved}).
+   */
+  private markSearched(cells: readonly RecalledCell[], turn: number): void {
+    try {
+      this.markAnswered(cells, turn);
+    } catch {
+      /* said with the answer */
     }
-    const { cells, announcements, announcementsTruncated, announcementsSkipped } = this.openRecallRows(rows);
-    this.markAnswered(cells, turn);
-    return { ...answer(cells), announcements, announcementsTruncated, announcementsSkipped };
+  }
+
+  /**
+   * How this key gets more reads (0.18.0): as the refusal of a single read says it, so that a plan that ended is renewed, a
+   * free key finds its command, and a company's key its owner; {@link MORE_READS} where there is nothing closer to say.
+   */
+  private moreReads(): string {
+    return this.allowanceUsed('saihm_recall').trim() || MORE_READS;
+  }
+
+  /** What a search that must look at every memory fails with when it could not (0.18.0): what is so, and the way forward. */
+  private notWhole(reason: Unsearched, missing: number, total: number): SaihmEndpointError {
+    const [n, here, all] = [missing, total - missing, total].map((x) => x.toLocaleString('en-US'));
+    const [only, one] = [total === 1, missing === 1];
+    if (reason === 'loading') {
+      const loaded = `${here} of your ${all} memories are loaded`;
+      const text = !this.recallCache.configured
+        ? `Allow more time: ${only ? 'your one memory was not' : `${here} of your ${all} memories were`} read, and this client keeps no copy to go on from.`
+        : only
+          ? `Call again${this.readsOn ? ' in a minute: your one memory is on its way' : ': your one memory is not loaded yet'}.`
+          : this.readsOn
+            ? `Call again in a minute: ${loaded}, and ${one ? 'the other one is on its way' : 'the others are on their way'}.`
+            : `Call again: ${loaded}, and the next call goes on from there.`;
+      return new SaihmEndpointError(0, 'still_loading', text);
+    }
+    if (reason === 'allowance')
+      return new SaihmEndpointError(
+        429,
+        'quota_hard_cap',
+        `${only ? 'Your one memory is' : one ? `One of your ${all} memories is` : `${n} of your ${all} memories are`} not loaded: no reads are left for ${one ? 'it' : 'them'}. ${this.moreReads()}`,
+      );
+    return new SaihmEndpointError(0, 'memories_unreadable', `Try again later: SAIHM could not read ${only ? 'your one memory' : `${n} of your ${all} memories`} just now.`);
+  }
+
+  /**
+   * The pointers to memories shared with this identity, from an endpoint that knows steps (0.18.0): asked for alone, in a
+   * step that names no memory, so nothing is read or counted. Undefined where steps were switched off since the listing.
+   */
+  private async pointersAlone(): Promise<Pointers | undefined> {
+    const r = await this.call<unknown>('saihm_recall', { listOnly: true, cellIds: [], maxBytes: 1, step: stepNumber(), shares: MAX_SHARED_ANNOUNCEMENTS });
+    if (stepAnswerFrom(r, new Set(), malformedStep) === null) return undefined;
+    const { shared, sharedTotal } = r as { shared?: unknown; sharedTotal?: unknown };
+    const rows: unknown[] = Array.isArray(shared) ? shared : [];
+    const told = this.pointersFrom(rows.filter(isPointer));
+    return {
+      announcements: told.announcements,
+      announcementsTruncated: told.announcementsTruncated || (typeof sharedTotal === 'number' && sharedTotal > rows.length),
+      announcementsSkipped: told.announcementsSkipped || rows.some((x) => !isPointer(x)),
+      ...announcedAs(r),
+    };
+  }
+
+  /** The same from an endpoint that knows none, where nothing had to be read: a recall that names every memory as held here. */
+  private async pointersByDelta(versions: ReadonlyMap<string, ListedVersion>): Promise<Pointers> {
+    const before = this.asking();
+    const step = await this.askDelta([], versions);
+    this.takeStep(undefined, [], step, before);
+    return step.beside!;
+  }
+
+  private pointersFrom(rows: unknown[]): Pointers {
+    const { announcements, announcementsTruncated, announcementsSkipped } = this.openRecallRows(rows);
+    return { announcements, announcementsTruncated, announcementsSkipped };
   }
 
   /**
@@ -8528,7 +9622,7 @@ export class SaihmProClient {
    * and are handled under weaker rules — see the comment at the `row.shared` branch. The two streams
    * never share a key: a shared cellId may equal one this agent owns, and both must survive.
    */
-  private openRecallRowsUnbatched(rows: unknown[], since?: number): RecallWithShared & { readonly passed: readonly string[] } {
+  private openRecallRowsUnbatched(rows: unknown[], since?: number): Pointers & { readonly cells: RecalledCell[]; readonly passed: readonly string[] } {
     const out: RecalledCell[] = [];
     const passed: string[] = [];
     const announcements: SharedAnnouncement[] = [];
@@ -8702,7 +9796,7 @@ export class SaihmProClient {
       seen.add(cell.cellId);
       out.push(cell);
     }
-    return { cells: out, passed, searched: out.length, announcements, announcementsTruncated, announcementsSkipped };
+    return { cells: out, passed, announcements, announcementsTruncated, announcementsSkipped };
   }
 
   /**
@@ -8712,7 +9806,8 @@ export class SaihmProClient {
   async listVersions(after?: string): Promise<VersionListing> {
     // Alone, as the endpoint requires: a listing request carries nothing but `listOnly` and `after`.
     const r = await this.call<unknown>('saihm_recall', after === undefined ? { listOnly: true } : { listOnly: true, after });
-    return versionListingFrom(r);
+    const needNewer = needNewerIn(r);
+    return { ...versionListingFrom(r), ...(needNewer === undefined ? {} : { needNewer }) };
   }
 
   /**
@@ -8802,6 +9897,51 @@ export class SaihmProClient {
     return cell === null ? null : { ...cell, ...this.copyNotice() };
   }
 
+  /**
+   * One of this identity's own memories, for its owner to be shown before it is erased (0.18.0): its current version, from the
+   * copy on this device where that is the current one, else read. It does not count as shown to the caller, so no update
+   * starts from it. A memory the service cannot give just now is `unread`, with the last version this device held, if any:
+   * it can still be erased. Only what is not about this memory throws.
+   */
+  async lookAt(cellId: string): Promise<MemoryLook> {
+    let cell: RecalledCell | null;
+    try {
+      cell = await this.readOne(cellId, NOT_SHOWN);
+    } catch (e) {
+      if (notAboutOneMemory(e)) throw e;
+      const held = this.recallCache.held(cellId);
+      return { cellId, state: 'unread', ...(held === undefined ? {} : { cell: { ...held } }) };
+    }
+    if (cell === null) return { cellId, state: 'gone' };
+    if (cell.savedAt === undefined) {
+      // A copy made before 0.18.0 does not hold when a version was saved: its envelope says it, and the copy then keeps it.
+      try {
+        const { wire } = await this.recallRawOne(cellId);
+        const held = this.recallCache.held(cellId);
+        if (wire?.seq === cell.seq) for (const c of [cell, held]) if (c?.seq === cell.seq) Object.assign(c, savedAtOf(decodeEnvelope(wire).publicMeta.createdAt));
+      } catch {
+        /* the text is here, and the day stays unsaid */
+      }
+    }
+    return { cellId, state: 'current', cell };
+  }
+
+  /**
+   * How many agents each of these own memories is shared with (0.18.0), as far as the service says: its number for each where
+   * it gives one, else 0 for all of them when it says that this identity shares nothing. One it says nothing of is left out. It
+   * is asked for ids of up to 64 characters alone: one longer, and it would answer for none.
+   */
+  async sharedWith(cellIds: readonly string[]): Promise<ReadonlyMap<string, number>> {
+    const s = await this.call<unknown>('saihm_status', { sharesOf: cellIds.filter((id) => id.length <= 64) });
+    const nothingShared = ownField(s, 'activeSharingContracts') === 0;
+    const counts = new Map<string, number>();
+    for (const id of cellIds) {
+      const n = nothingShared ? 0 : ownField(ownField(s, 'sharesOf'), id);
+      if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) counts.set(id, n);
+    }
+    return counts;
+  }
+
   private async readOne(cellId: string, opts: ReadOpts): Promise<RecalledCell | null> {
     const kept = await this.fromCopyIfNewest(cellId);
     if (kept !== undefined) {
@@ -8839,13 +9979,13 @@ export class SaihmProClient {
   }
 
   /**
-   * A memory held here at the newest version known, answered from the copy when that still is its newest, or undefined:
-   * then the read is made. The version listing says so NOW, from the page that starts at this memory, and reads nothing,
-   * so an agent that starts with the list and then reads a few memories by id uses no more of its allowance than the
-   * recall of everything that it replaces (0.17.0), which answered an unchanged memory from the copy too. One that this
-   * session, or another on this device, has read or saved since the list counts as held. The answer is checked and marked
-   * exactly as a recall's. Only after a list: it showed that this endpoint has the version listing, without which this
-   * question would be answered, and counted, with a read of every memory.
+   * A memory held here at the newest version known, answered from the copy when that still is its newest, or undefined: then
+   * the read is made. The version listing says so NOW, from the page that starts at this memory, and reads nothing, so an
+   * agent that starts with the list and then reads a few memories by id uses no more of its allowance than the recall of
+   * everything that it replaces (0.17.0), which answered an unchanged memory from the copy too. One that this session, or
+   * another on this device, has read or saved since the list counts as held. The answer is checked and marked exactly as a
+   * recall's. Only after a list, or a search that began with one (0.18.0): it showed that this endpoint has the version
+   * listing, without which this question would be answered, and counted, with a read of every memory.
    */
   private async fromCopyIfNewest(cellId: string): Promise<RecalledCell | undefined> {
     if (this.lastList === undefined) return undefined;
@@ -8872,9 +10012,44 @@ export class SaihmProClient {
     return { ...cell };
   }
 
-  /** Crypto-shred a cell (GDPR Art.17): the endpoint destroys the wrapped DEK + tombstones. */
-  async forget(cellId: string): Promise<ForgetResult> {
-    const r = await this.call<ForgetResult>('saihm_forget', { id: cellId });
+  /**
+   * Whether an erase is signed for one version of a memory (0.18.0), so that the service refuses it once another has been saved:
+   * everywhere but at the one address where this client signs in as versions before it did (SAIHM_OLD_SIGN_IN_ADDRESS).
+   */
+  get signsErases(): boolean {
+    return originOf(this.endpoint) !== this.oldSignInAt;
+  }
+
+  /**
+   * The erase, signed with the agent's own key (0.18.0), beside a token pasted into the settings too: for this memory at the
+   * version this device knows, 0 when it knows none. The service erases that version and no other; where it holds another it
+   * says which, and that one is signed for, twice at most: the order is to erase this memory, whatever was last saved in it.
+   * With `only`, the order is for one version alone (see {@link forget}), and no other is signed for.
+   */
+  private async sendErase(cellId: string, only: string | undefined): Promise<ForgetResult> {
+    if (!this.signsErases) return this.call<ForgetResult>('saihm_forget', { id: cellId });
+    const address = originOf(this.endpoint);
+    let version = only === undefined || only === 'known' ? String(this.seq.current(cellId) ?? 0n) : only;
+    for (let again = only === undefined ? 2 : 0; ; again--) {
+      const text = eraseText({ address, agent: this.agentIdHashHex, version, memory: cellId });
+      const sig = signText(this.identity.mldsaSecretKey, text, ERASE_CONTEXT);
+      try {
+        return await this.call<ForgetResult>('saihm_forget', { id: cellId, seq: version, aud: address, pubkey: toHex(this.identity.mldsaPubKey), sig });
+      } catch (e) {
+        const held = e instanceof SaihmEndpointError ? versionsHeld.get(e) : undefined;
+        if (held === undefined || again === 0) throw e;
+        version = held;
+      }
+    }
+  }
+
+  /**
+   * Crypto-shred a cell (GDPR Art.17): the endpoint destroys the wrapped DEK + tombstones. With `version`, only that version
+   * of it, a `seq`, or "known" for the newest one this device knows: when the service knows another, nothing is erased and
+   * `erase_version_differs` is thrown.
+   */
+  async forget(cellId: string, opts: { readonly version?: string } = {}): Promise<ForgetResult> {
+    const r = await this.sendErase(cellId, opts.version);
     // Known erased in this process from here on, feed or no feed: an edit of it is refused before its write.
     this.gone.found(cellId);
     // Out of this process's copy too, whatever becomes of the file below: a recall's answer that was on its way does not

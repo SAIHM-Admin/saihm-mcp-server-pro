@@ -141,11 +141,11 @@ describe('the list reads no memory', () => {
     }
   });
 
-  it('with no copy: each memory by its id and number, and no line', async () => {
+  it('with no copy: each memory by its id and number, the last one saved first, and no line', async () => {
     const ep = await service();
     try {
       const writer = device(ep);
-      const ids = [await saved(writer, 'one'), await saved(writer, 'two')].sort();
+      const ids = [await saved(writer, 'one'), await saved(writer, 'two')].reverse();
       const { value, requests, reads } = await measured(ep, () => list(device(ep)));
       assert.deepEqual([requests, reads], [['list'], 0]);
       assert.deepEqual(value.rows, ids.map((cellId) => ({ cellId, seq: '1', copy: 'none' })));
@@ -286,7 +286,7 @@ describe('pages', () => {
       const B = device(ep); // elsewhere: this device does not hold these
       const theirs: string[] = [];
       for (let i = 0; i < 70; i++) theirs.push(await saved(B, `elsewhere ${i}`));
-      const last = [...theirs].sort().at(-1)!; // on the last page
+      const last = theirs[0]!; // on the last page: of those not loaded, the last one saved comes first (0.18.0)
       const [edited, gone] = theirs.filter((id) => id !== last); // two others
       const erased = [mine[3]!, gone!];
       const between: Array<() => Promise<unknown>> = [
