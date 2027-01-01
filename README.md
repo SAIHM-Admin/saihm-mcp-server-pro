@@ -62,7 +62,19 @@ In a terminal with no browser, open the link on any device that has one. The com
 for your approval until the code expires, about 15 minutes. Ctrl+C stops it safely, and
 running it again reuses the key it created.
 
-Then [add SAIHM to your AI client](#add-saihm-to-your-ai-client) and restart it. Say
+**Or sign in and add SAIHM to your AI client in one paste**, here for Claude Code:
+
+```sh
+npx -y --engine-strict @saihm/mcp-server-pro@latest free-join &&
+npx -y --engine-strict @saihm/mcp-server-pro@latest add-client claude
+```
+
+For another client, put its name in place of `claude`: `claude-desktop`, `cursor`, `codex`, `gemini`,
+`antigravity`, `copilot`, `cline` or `vscode`. In Windows PowerShell, write `npx.cmd` in place of
+`npx` and run the two lines one after the other, without `&&`.
+
+If you ran only `free-join`, [add SAIHM to your AI client](#add-saihm-to-your-ai-client) next.
+Either way, restart the client. Say
 **"Remember in SAIHM that our release day is Friday,"** or a fact of your own, then
 **"Recall my SAIHM memories."** You're running.
 
