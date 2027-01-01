@@ -14,7 +14,7 @@ memory with someone else's agent, take it back, or erase it for good.
 
 <table>
   <tr>
-    <td width="50%"><a href="https://www.youtube.com/watch?v=yCWfsGnp0rE"><img src="https://img.youtube.com/vi/yCWfsGnp0rE/maxresdefault.jpg" alt="Watch on YouTube: SAIHM Short Overview, 6 minutes" width="100%"></a></td>
+    <td width="50%"><a href="https://www.youtube.com/watch?v=3b0VVFRR7O8"><img src="https://img.youtube.com/vi/3b0VVFRR7O8/maxresdefault.jpg" alt="Watch on YouTube: SAIHM Short Overview, 6 minutes" width="100%"></a></td>
     <td width="50%"><a href="https://www.youtube.com/watch?v=t3rXudDKank"><img src="https://img.youtube.com/vi/t3rXudDKank/maxresdefault.jpg" alt="Watch on YouTube: SAIHM Detailed Overview, 30 minutes" width="100%"></a></td>
   </tr>
   <tr>
