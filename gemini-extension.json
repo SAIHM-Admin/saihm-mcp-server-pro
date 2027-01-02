@@ -1,6 +1,6 @@
 {
   "name": "saihm",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "description": "SAIHM is a memory service for AI agents that encrypts each memory on the machine where the agent runs.",
   "mcpServers": {
     "saihm": {

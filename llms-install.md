@@ -7,6 +7,10 @@ a browser and a GitHub account for a one-time sign-in (step 4). Without GitHub,
 or with a new GitHub account or one with nothing public on it, the user starts at
 https://saihm.net/free instead and signs in with Google or Microsoft.
 
+A user who would rather do it alone runs one line in their own terminal, and it does
+all of the steps below: `npx -y --engine-strict @saihm/mcp-server-pro@latest start`.
+It asks questions, so it does nothing in yours.
+
 ## What this server is
 
 Sovereign, client-side-sealed persistent memory. Cells are sealed **in the

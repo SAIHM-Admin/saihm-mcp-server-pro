@@ -14,6 +14,8 @@
  *
  * Run as an MCP server (the usual case):
  *   npx -y @saihm/mcp-server-pro
+ * Set SAIHM up in one run, for a person at a terminal: sign in, add SAIHM to the AI apps here, save a first memory:
+ *   npx -y @saihm/mcp-server-pro start
  * Join SAIHM (one-off, OAuth device flow) — the default entry point. Needs NO configuration:
  * it generates and persists your identity, defaults the tier FREE and the endpoint to the
  * hosted operator, so this is a complete join on a bare machine:
@@ -105,21 +107,18 @@ import {
   ADD_CLIENT_TITLES,
   PASSES_NO_INSTRUCTIONS,
   SHOWS_NO_QUESTION,
-  addClientSettings,
+  addTo,
   clientConfigPath,
   codexByHand,
-  entrySettings,
+  type AddClientFacts,
   type AddClientName,
-  entryNamesKey,
   isAddClientName,
   keyWith,
   namesKey,
   oldVsCodeEntry,
-  settingsNamedHere,
-  writeClientEntry,
   type AddClientWrite,
-  type SwitchOff,
 } from './add-client.js';
+import type { JoinSettled } from './start.js';
 import {
   DEFAULT_ENDPOINT,
   SaihmProClient,
@@ -129,7 +128,9 @@ import {
   identityTokenConfigured,
   identityTokenSet,
   displayableKeyPath,
+  shownPath,
   SaihmEndpointError,
+  refusedForNoEntitlement,
   causeMessageOf,
   SIGN_IN_LIMITED,
   identityHomeName,
@@ -453,17 +454,6 @@ class JoinPendingError extends Error {}
 /** Where the status says a plan came from (0.15.0): the same words as the structured `plan.from`. */
 const PLAN_FROM_LABEL = { settings: 'settings', identity: 'identity', server: 'server', default: 'default' } as const;
 
-/**
- * The endpoint's refusal of an identity with no free memory yet: what a join waiting for approval looks like from a tool.
- * Also `plan_inactive` (0.15.0 review 2): once a plan lapses on a key with no free plan, the client says every later
- * refusal of the free plan that way, and a free join started since in this process is then what waits; read as the
- * join, the memory tools give its link and code and stop signing in, as they do for the refusal's own words.
- */
-const refusedForNoEntitlement = (e: unknown): boolean =>
-  e instanceof SaihmEndpointError &&
-  e.status === 401 &&
-  ((e.code === 'verification_failed' && e.message.includes(': no_free_entitlement)')) || e.code === 'plan_inactive');
-
 /** Surface any error as a typed MCP tool error (never crash the server). */
 function fail(thrown: unknown) {
   // A warm-start payload file's refusal carries its code like the endpoint's do, with no answer behind it (status 0).
@@ -574,11 +564,6 @@ function mintTierRefusal(): string | null {
         ' Leave SAIHM_TIER unset for it.';
 }
 
-/** A path under SAIHM_HOME as a reply may show it: withheld, as every key-file setting is, when it has the shape of a key. */
-function shownPath(p: string, what = 'the key file'): string {
-  return displayableKeyPath(p) ?? `${what} (its path has the shape of a key, so it is not shown)`;
-}
-
 /**
  * The answer to a join where the tier configured here settles it, or `null` to go on. An identity
  * already on a PAID plan has nothing to join: the free activation is for the FREE tier, and running it
@@ -644,7 +629,7 @@ const NOTHING_TO_JOIN = 'There is nothing to join: the memory tools use it, and 
  * otherwise (no key yet, a paid plan in the settings, a static auth header, a configuration the flow below reports, an
  * unmarked key the probe found nothing on, or an unmarked key on FREE named in the settings): the join goes on as before.
  */
-async function joinPlanAnswer(): Promise<string | null> {
+async function joinPlanAnswer(): Promise<JoinSettled | null> {
   if (selfJoinWouldMint()) return null;
   let c: SaihmProClient;
   try {
@@ -658,8 +643,8 @@ async function joinPlanAnswer(): Promise<string | null> {
   if (plan.source !== 'default' && !marked) return null;
   const paid = await c.planBeforeJoin();
   if (paid !== undefined)
-    return `This key holds the ${safeScalar(displayablePlan(paid.tier) ?? 'paid')} plan, found from the server. ${NOTHING_TO_JOIN}`;
-  return marked ? enterpriseWaitingText(c.agentIdHash) : null;
+    return { is: 'plan', text: `This key holds the ${safeScalar(displayablePlan(paid.tier) ?? 'paid')} plan, found from the server. ${NOTHING_TO_JOIN}` };
+  return marked ? { is: 'waits', text: enterpriseWaitingText(c.agentIdHash) } : null;
 }
 
 /**
@@ -3403,7 +3388,7 @@ if (selfJoinEnabled()) {
         if (tierAnswer !== null) return ok(tierAnswer.text);
         // A KEY ALREADY HERE (0.16.0): its saved or found plan, or its Enterprise mark, answers before any activation.
         const planAnswer = await joinPlanAnswer();
-        if (planAnswer !== null) return ok(planAnswer);
+        if (planAnswer !== null) return ok(planAnswer.text);
 
         // ASK BEFORE MINTING, and only then: a join that would ACTIVATE an identity already here (a key
         // file from an earlier join, a configured secret or token) creates nothing and is not gated.
@@ -3652,6 +3637,57 @@ async function runJoin(): Promise<void> {
 }
 
 /**
+ * What settles a join at a terminal before a key is made, or `null` to go on: one resolution for `free-join` and `start` (0.19.0).
+ */
+async function joinSettled(): Promise<JoinSettled | null> {
+  // The tool's temporary-home refusal, on the verb. An agent in a hosted session follows the README
+  // into a shell as readily as into the tool, and the key it would mint dies with that session all
+  // the same. No "already have one?" question here: a human typing this verb has already answered it.
+  // No flag past it either - the same `SAIHM_EPHEMERAL_HOME=0` the tool needs, set by whoever owns the
+  // environment.
+  if (selfJoinEnabled() && selfJoinWouldMint()) {
+    const temporary = ephemeralHomeSignal();
+    if (temporary !== null) return { is: 'refused', text: ephemeralJoinRefusal(temporary) };
+  }
+  // The tool's answer for a paid identity, on the verb: nothing to join, and not a failure - unless the
+  // plan cannot onboard as configured, which is.
+  const tierAnswer = tierJoinAnswer();
+  if (tierAnswer !== null) return { is: tierAnswer.ready ? 'plan' : 'refused', text: tierAnswer.text };
+  // The tool's answer for a key already here, on the verb (0.16.0): its saved or found plan, or its Enterprise mark.
+  const planAnswer = await joinPlanAnswer();
+  if (planAnswer !== null) return planAnswer;
+  // The tool's refusal for a SAIHM_HOME with the shape of a key, on the verb: no key is created there.
+  if (selfJoinEnabled() && selfJoinWouldMint() && pathHoldsIdentitySecret(defaultIdentityPath()))
+    return { is: 'refused', text: 'saihm: not joined - ' + keyShapedHomeRefusal('join') };
+  // The tool's refusal of a free join under a paid SAIHM_TIER, on the verb: nothing is minted.
+  if (selfJoinEnabled() && selfJoinWouldMint()) {
+    const tierRefusal = mintTierRefusal();
+    if (tierRefusal !== null) return { is: 'refused', text: 'saihm: not joined - ' + tierRefusal };
+  }
+  return null;
+}
+
+/** The link and the code that a person signs in with on any device, at the terminal where the join waits. */
+function showJoinCode(p: FreeDevicePrompt): void {
+  process.stdout.write(
+    [
+      '',
+      'SAIHM — activate your FREE memory. In a browser:',
+      '',
+      // Fenced for the same reason as the MCP copy in `joinPendingText`, even though this one
+      // goes to a terminal rather than to an agent: the bridge chooses both strings, and a bare
+      // CR here lets it overwrite the code it just printed with a different one while the human
+      // watches. A terminal is a rendering surface too.
+      `  1. open   ${safeField(p.verificationUri, MAX_JOIN_FIELD_CHARS)}`,
+      `  2. enter  ${safeScalar(p.userCode)}`,
+      '',
+      `  (code expires in ~${expiryMins(p.expiresIn)} min) — waiting for authorization…`,
+      '',
+    ].join('\n'),
+  );
+}
+
+/**
  * Self-serve FREE activation: derive this identity from the env master secret and onboard it to the
  * FREE tier via the operator bridge's OAuth device flow (RFC 8628). Prints the one-tap prompt (open a
  * URL, enter a code) and waits for authorization; the provider token stays server-ephemeral and this
@@ -3665,79 +3701,24 @@ async function runJoin(): Promise<void> {
  * generated and bootFromEnv raises its own guided error, which is the point of that switch.
  */
 async function runFreeJoin(): Promise<void> {
-  // Called for its SIDE EFFECT - it mints the key file and points SAIHM_MASTER_SECRET_FILE at it
-  // - and no longer for its return value. What to TELL the operator is resolved once, by
-  // `identityKeyFile()`, so this verb and `join` cannot drift apart again.
-  // The tool's temporary-home refusal, on the verb. An agent in a hosted session follows the README
-  // into a shell as readily as into the tool, and the key it would mint dies with that session all
-  // the same. No "already have one?" question here: a human typing this verb has already answered it.
-  // No flag past it either - the same `SAIHM_EPHEMERAL_HOME=0` the tool needs, set by whoever owns the
-  // environment.
-  if (selfJoinEnabled() && selfJoinWouldMint()) {
-    const temporary = ephemeralHomeSignal();
-    if (temporary !== null) {
-      process.stderr.write(ephemeralJoinRefusal(temporary) + '\n');
+  const settled = await joinSettled();
+  if (settled !== null) {
+    if (settled.is === 'refused') {
+      process.stderr.write(settled.text + '\n');
       process.exitCode = 1;
-      return;
-    }
-  }
-  // The tool's answer for a paid identity, on the verb: nothing to join, and not a failure - unless the
-  // plan cannot onboard as configured, which is.
-  const tierAnswer = tierJoinAnswer();
-  if (tierAnswer !== null) {
-    if (tierAnswer.ready) process.stdout.write(tierAnswer.text + '\n');
-    else {
-      process.stderr.write(tierAnswer.text + '\n');
-      process.exitCode = 1;
-    }
+    } else process.stdout.write(settled.text + '\n');
     return;
-  }
-  // The tool's answer for a key already here, on the verb (0.16.0): its saved or found plan, or its Enterprise mark.
-  const planAnswer = await joinPlanAnswer();
-  if (planAnswer !== null) {
-    process.stdout.write(planAnswer + '\n');
-    return;
-  }
-  // The tool's refusal for a SAIHM_HOME with the shape of a key, on the verb: no key is created there.
-  if (selfJoinEnabled() && selfJoinWouldMint() && pathHoldsIdentitySecret(defaultIdentityPath())) {
-    process.stderr.write('saihm: not joined - ' + keyShapedHomeRefusal('join') + '\n');
-    process.exitCode = 1;
-    return;
-  }
-  // The tool's refusal of a free join under a paid SAIHM_TIER, on the verb: nothing is minted.
-  if (selfJoinEnabled() && selfJoinWouldMint()) {
-    const tierRefusal = mintTierRefusal();
-    if (tierRefusal !== null) {
-      process.stderr.write('saihm: not joined - ' + tierRefusal + '\n');
-      process.exitCode = 1;
-      return;
-    }
   }
   // SAID AT ONCE (0.14.3, customer F1): the key, the sign-in challenge and the device code take a few seconds after a
   // first start that may itself have spent a minute downloading, and a terminal that showed nothing read as hung.
   process.stdout.write('SAIHM: starting your free join. This takes a few seconds.\n');
+  // Called for its SIDE EFFECT - it mints the key file and points SAIHM_MASTER_SECRET_FILE at it
+  // - and no longer for its return value. What to TELL the operator is resolved once, by
+  // `identityKeyFile()`, so this verb and `join` cannot drift apart again.
   const made = selfJoinEnabled() ? ensureSelfJoinIdentityEnv() : undefined;
   if (made?.created && made.keyPath !== null) writeJoinSettings(made.keyPath, process.env);
   const c = SaihmProClient.bootFromEnv({ savedPlan: false });
-  const r = await c.acquireFreeEntitlement({
-    onPrompt: (p) =>
-      process.stdout.write(
-        [
-          '',
-          'SAIHM — activate your FREE memory. In a browser:',
-          '',
-          // Fenced for the same reason as the MCP copy in `joinPendingText`, even though this one
-          // goes to a terminal rather than to an agent: the bridge chooses both strings, and a bare
-          // CR here lets it overwrite the code it just printed with a different one while the human
-          // watches. A terminal is a rendering surface too.
-          `  1. open   ${safeField(p.verificationUri, MAX_JOIN_FIELD_CHARS)}`,
-          `  2. enter  ${safeScalar(p.userCode)}`,
-          '',
-          `  (code expires in ~${expiryMins(p.expiresIn)} min) — waiting for authorization…`,
-          '',
-        ].join('\n'),
-      ),
-  });
+  const r = await c.acquireFreeEntitlement({ onPrompt: showJoinCode });
   // Resolved ONCE, as in `join` above.
   const keyFile = identityKeyFile();
   process.stdout.write(
@@ -4065,6 +4046,16 @@ function settingsFileWayOn(e: unknown): string {
   return '';
 }
 
+/** What an AI client's entry is made from: this terminal's identity and settings, and what the join that made its key set. */
+const addClientFacts = (): AddClientFacts => ({
+  env: process.env,
+  selfJoin: selfJoinEnabled(),
+  defaultKeyPath: defaultIdentityPath(),
+  defaultKeyExists: existsSync(defaultIdentityPath()),
+  defaultEndpoint: DEFAULT_ENDPOINT,
+  joined: joinSet(),
+});
+
 /**
  * `add-client <client>` (0.16.0): add SAIHM to another AI client on this computer with this identity's own settings
  * (see add-client.ts), then say what to do next: restart it, ask it to recall, and never join again in it. Writes only
@@ -4089,60 +4080,23 @@ async function runAddClient(): Promise<void> {
   };
   // Every path here would count from the folder this runs in.
   if (!isAbsolute(homedir())) return stop('this terminal names no home folder: its HOME is empty. Set it, then run add-client again.');
-  const settings = addClientSettings({
-    env: process.env,
-    selfJoin: selfJoinEnabled(),
-    defaultKeyPath: defaultIdentityPath(),
-    defaultKeyExists: existsSync(defaultIdentityPath()),
-    defaultEndpoint: DEFAULT_ENDPOINT,
-    joined: joinSet(),
+  const did = await addTo(name, addClientFacts(), async () => {
+    // Asked at a terminal alone: with nobody at one, the setting stays as it is, and everything else is done.
+    const answer = process.stdin.isTTY && process.stderr.isTTY ? await answerTo('Let SAIHM erase memories without asking you first? [y/N] ') : 'n';
+    return answer === undefined ? undefined : saysYes(answer);
   });
-  const named = settingsNamedHere(process.env);
-  // AN ENTRY THAT NAMES ITS OWN KEY needs none here (0.18.0): one of its settings can be changed from any terminal, but not its
-  // key, for one the terminal names and that is not there.
-  if ('refused' in settings && !(settings.noKey === true && entryNamesKey(name) && !('env' in named && namesKey(named.env)))) {
-    process.stderr.write(`saihm: nothing written - ${settings.refused}\n`);
-    process.exitCode = 1;
-    return;
-  }
-  if ('refused' in named) {
-    process.stderr.write(`saihm: nothing written - ${named.refused}\n`);
-    process.exitCode = 1;
-    return;
-  }
+  if ('refused' in did) return stop(did.refused);
+  if ('stopped' in did) return stop('stopped at the question. Run add-client again to go on.');
   const title = ADD_CLIENT_TITLES[name];
-  // SOMEBODY WHO HAS SAIHM IN VS CODE'S OWN FILE, where an entry went before 0.18.0, gets a new one in GitHub Copilot's: what the
-  // old one says of the question before an erase, and of saving, goes with it, not what a new set-up has. An update changes
-  // nothing for them.
-  const oldEntry = name === 'vscode' || name === 'copilot' ? oldVsCodeEntry() : undefined;
-  const there = entrySettings(name);
-  const moved = there === undefined && oldEntry?.ours === true;
-  const here = moved ? (oldEntry.settings ?? {}) : there;
-  const saidThere = String(here?.SAIHM_ERASE_CONFIRM ?? '').trim();
-  // From a terminal that finds no key, the entry's own settings stay, with the address it lacks or has from before.
-  const fresh: Readonly<Record<string, string>> = 'refused' in settings ? { SAIHM_ENDPOINT_URL: DEFAULT_ENDPOINT } : settings.env;
-  const { SAIHM_ERASE_CONFIRM: _, SAIHM_AUTO_SAVE: __, ...unasked } = fresh;
-  const savesThere = autoSave(here?.SAIHM_AUTO_SAVE);
-  const env: Readonly<Record<string, string>> = !moved
-    ? fresh
-    : { ...unasked, ...(saidThere === '' ? {} : { SAIHM_ERASE_CONFIRM: asksFirst(saidThere) ? '1' : '0' }), ...(savesThere === undefined ? {} : { SAIHM_AUTO_SAVE: savesThere }) };
-  const write = (switchOff: SwitchOff): ReturnType<typeof writeClientEntry> => writeClientEntry(name, env, clientConfigPath(name), named.env, keyWith, switchOff);
-  let wrote: ReturnType<typeof writeClientEntry>;
-  try {
-    wrote = write('ask');
-    if (wrote === 'asks-now') {
-      // Asked at a terminal alone: with nobody at one, the setting stays as it is, and everything else is done.
-      const answer = process.stdin.isTTY && process.stderr.isTTY ? await answerTo('Let SAIHM erase memories without asking you first? [y/N] ') : 'n';
-      if (answer === undefined) return stop('stopped at the question. Run add-client again to go on.');
-      wrote = write(saysYes(answer) ? 'allow' : 'keep');
-    }
-  } catch (e) {
+  if ('failed' in did) {
+    const e = did.failed;
     const { copyLeft } = e as { copyLeft?: string };
     const copy = copyLeft === undefined ? '' : `  The file as it was is saved as ${safePathField(shownPath(copyLeft, 'its backup'), MAX_PATH_FIELD_CHARS)}\n`;
     process.stderr.write(`saihm: nothing written - ${failText(markPathBearing(e))}${settingsFileWayOn(e)}\n${copy}`);
     process.exitCode = 1;
     return;
   }
+  const { wrote, env, named, oldEntry } = did;
   if (wrote === 'busy' || wrote === 'asks-now') return stop(`${title} is writing its settings file, too. Close ${title}, or wait a moment, then run add-client again.`);
   if (wrote === 'link-to-nothing') {
     process.stderr.write(
@@ -4164,7 +4118,7 @@ async function runAddClient(): Promise<void> {
     return;
   }
   if (wrote === 'by-hand') {
-    const names = Object.keys(named.env).join(', ');
+    const names = Object.keys(named).join(', ');
     process.stderr.write(
       `saihm: nothing written - the saihm entry of ${title} takes settings from its command or an env file, or starts SAIHM in a container or on ` +
         `another system, so the ones add-client writes may not count there. ${names === '' ? 'To change it, do so by hand' : `Set ${names} by hand, where its other SAIHM settings are`}: ${safePathField(shownPath(clientConfigPath(name), 'its settings file'), MAX_PATH_FIELD_CHARS)}\n`,
@@ -4176,7 +4130,7 @@ async function runAddClient(): Promise<void> {
     // CODEX CLI'S FILE IS NEVER CHANGED (0.16.0): what adds the entry is printed instead, with the settings
     // add-client would have written. Each value is shown only when the path fence leaves the whole line as it is, so
     // what is printed is exactly what runs; otherwise the settings are named, as the success text names them.
-    const byHand = codexByHand({ ...env, ...named.env });
+    const byHand = codexByHand({ ...env, ...named });
     const envLine = byHand === null ? null : safePathField(byHand.envLine, MAX_PATH_FIELD_CHARS);
     const exact = byHand !== null && envLine === byHand.envLine;
     process.stderr.write(
@@ -4200,7 +4154,7 @@ async function runAddClient(): Promise<void> {
             ]
           : [
               "  the README's table at the end of the file, with these settings as your first client has them",
-              `  (one holds a value add-client does not show): ${Object.keys({ ...env, ...named.env }).join(', ')}.`,
+              `  (one holds a value add-client does not show): ${Object.keys({ ...env, ...named }).join(', ')}.`,
             ]),
         eraseSaid(name, { asks: env.SAIHM_ERASE_CONFIRM !== '0', olderVersion: undefined, stillAsks: false }),
         savingSaid(name, { saves: autoSave(env.SAIHM_AUTO_SAVE), olderVersion: undefined }),
@@ -4232,7 +4186,7 @@ async function runAddClient(): Promise<void> {
             // An entry that was there keeps what this run does not name (0.18.0): said, so that nobody looks for the rest.
             set === ''
               ? '  Its saihm entry keeps its settings. To change one, name it in this terminal and run this again.'
-              : `  Set in its saihm entry: ${set}. Its other settings stay${namesKey(named.env) && wrote.was === 'changed' ? ', but not the key, plan and sign-in it had' : ''}.`,
+              : `  Set in its saihm entry: ${set}. Its other settings stay${namesKey(named) && wrote.was === 'changed' ? ', but not the key, plan and sign-in it had' : ''}.`,
             wrote.keepsKey
               ? '  It keeps the SAIHM key it names itself.'
               : keyKnown
@@ -4271,7 +4225,7 @@ async function runAddClient(): Promise<void> {
       // Whose key a terminal names, another client's or nobody's yet, is not known here.
       ...(stays && !keyKnown
         ? []
-        : wrote.keepsKey || namesKey(named.env)
+        : wrote.keepsKey || namesKey(named)
           ? ['  Do not join again in it: it has its key.']
           : ['  Do not join again in it: it already uses the same key and memory as your other clients here.']),
       '',
@@ -4579,15 +4533,16 @@ function writeIdentityRecord(create: boolean, given: string | undefined, recordF
 
 /**
  * The answer to `question` from a terminal or a pipe; undefined where nobody answers: a Ctrl-C or Ctrl-D, a closed input, or a
- * pipe that nobody writes to for 20 seconds (some terminals on Windows give a program a pipe, with a person behind it).
+ * pipe that nobody writes to for 20 seconds (some terminals on Windows give a program a pipe, with a person behind it). Asked
+ * at `to`, which the person has to see; what follows a question left at another place than stderr opens a line by itself.
  */
-function answerTo(question: string): Promise<string | undefined> {
+function answerTo(question: string, to: NodeJS.WriteStream = process.stderr): Promise<string | undefined> {
   return new Promise((done) => {
-    const lines = createInterface({ input: process.stdin, output: process.stderr });
+    const lines = createInterface({ input: process.stdin, output: to });
     let answered = false;
     const finish = (answer?: string): void => {
       if (answer !== undefined) answered = true;
-      else if (!answered && process.stdin.isTTY) process.stderr.write('\n'); // what follows starts on a line of its own
+      else if (!answered && process.stdin.isTTY && to === process.stderr) process.stderr.write('\n'); // what follows starts on a line of its own
       done(answer); // the first one counts: closing the input calls this once more
       clearTimeout(waiting);
       lines.close();
@@ -4932,6 +4887,80 @@ async function runUpgrade(): Promise<void> {
   c.markUpgradePending();
 }
 
+/**
+ * Drop what was typed while nothing was asked: an Enter pressed while the browser was open is no yes to the question after it.
+ * The terminal gives unread lines only to a program that reads, so this reads for a moment.
+ */
+async function dropTyped(): Promise<void> {
+  const drop = (): void => undefined;
+  process.stdin.setRawMode(true);
+  process.stdin.on('data', drop).resume();
+  await new Promise((r) => setTimeout(r, 50));
+  process.stdin.off('data', drop).pause();
+  // The pause reaches the terminal a moment later. A change of its mode before that makes Windows read a whole line that nobody
+  // takes: the next question would lose its first answer.
+  await new Promise((r) => setImmediate(r));
+  process.stdin.setRawMode(false);
+}
+
+/**
+ * `start` (0.19.0): SAIHM set up in one run, by a person at a terminal (see start.ts, which this hands the terminal, the browser
+ * and this process's own identity). Loaded here, and not at the top: a start as an MCP server has no use for it.
+ */
+async function runStart(): Promise<void> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    process.stderr.write("saihm: start asks questions, so it runs in a person's own terminal (on Windows: PowerShell). An agent uses free-join, or the tool saihm_join.\n");
+    process.exitCode = 2;
+    return;
+  }
+  // By sudo the key would belong to the administrator: in the person's own home, which a Mac keeps, or in the administrator's.
+  const caller = Number(process.env.SUDO_UID);
+  const bySudo = (): boolean =>
+    process.getuid?.() === 0 && caller > 0 && (/saihm.*\sstart\b/.test(process.env.SUDO_COMMAND ?? '') || statSync(homedir(), { throwIfNoEntry: false })?.uid === caller);
+  const why = !isAbsolute(homedir())
+    ? 'this terminal names no home folder: its HOME is empty. Set it, then run the same command again.' // every path here would count from the folder this runs in
+    : bySudo()
+      ? 'run the same command without sudo, in a new terminal window. With sudo, your key would belong to the administrator, and your AI apps could not read it.'
+      : undefined;
+  if (why !== undefined) {
+    process.stderr.write(`saihm: nothing done - ${why}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const [{ start }, { browserHere, fetchForApps, openLink }] = [await import('./start.js'), await import('./start-signin.js')];
+  const left = new AbortController();
+  process.once('SIGINT', () => left.abort()); // a second one ends this at once
+  const code = await start({
+    ask: async (question) => {
+      process.stdin.ref(); // an answer before this one let go of it
+      await dropTyped();
+      return answerTo(question, process.stdout);
+    },
+    say: (text) => void process.stdout.write(text + '\n'),
+    stop: left.signal,
+    now: () => new Date(),
+    open: browserHere() ? openLink : undefined,
+    showCode: showJoinCode,
+    settled: joinSettled,
+    client: () => {
+      // What the join sets for its own boot is not this terminal's word: an app's entry would take it for that.
+      const own = { file: process.env.SAIHM_MASTER_SECRET_FILE, tier: process.env.SAIHM_TIER };
+      try {
+        const made = selfJoinEnabled() ? ensureSelfJoinIdentityEnv() : undefined;
+        if (made?.created && made.keyPath !== null) writeJoinSettings(made.keyPath, process.env);
+        return SaihmProClient.bootFromEnv({ savedPlan: false });
+      } finally {
+        if (!own.file) delete process.env.SAIHM_MASTER_SECRET_FILE;
+        if (!own.tier) delete process.env.SAIHM_TIER;
+      }
+    },
+    facts: addClientFacts,
+    fetchForApps: fetchForApps(),
+  });
+  // A sign-in that the person left is still asked for: this ends with it, once all its words are out.
+  process.stdout.write('', () => process.exit(code));
+}
+
 // argv[2] absent means "run as an MCP server" — the package's primary job, and the default that must
 // not change. An argv[2] that is PRESENT but unrecognized is a different situation: someone mistyped
 // a verb, or reached for `--help`. Matching only the known verbs and letting everything else fall
@@ -4946,6 +4975,9 @@ const CLI_USAGE: string = [
   '',
   'Usage:',
   '  npx -y @saihm/mcp-server-pro                  run as an MCP server over stdio (default)',
+  '  npx -y @saihm/mcp-server-pro start            set SAIHM up in one run, at your terminal: sign in,',
+  '                                                add SAIHM to the AI apps on this computer, and save',
+  '                                                a first memory',
   '  npx -y @saihm/mcp-server-pro free-join        join the free tier — nothing to configure',
   '  npx -y @saihm/mcp-server-pro join             join a paid tier directly',
   '  npx -y @saihm/mcp-server-pro upgrade [TIER] [AGENT_ID]',
@@ -4972,6 +5004,7 @@ const CLI_USAGE: string = [
   '                                                (no device flow), then write its record',
   '',
   'Environment:',
+  '  start            nothing — it asks you what it needs',
   '  free-join        nothing — it generates and stores your key for you',
   '  join             SAIHM_MASTER_SECRET_HEX or SAIHM_MASTER_SECRET_FILE (or SAIHM_IDENTITY and',
   '                   SAIHM_IDENTITY_PASSPHRASE), plus SAIHM_TIER and SAIHM_PAYMENT_METHOD',
@@ -5007,6 +5040,10 @@ async function main(): Promise<void> {
         try { getClient(); } catch { /* reported on first use */ }
       });
     }
+    return;
+  }
+  if (verb === 'start') {
+    await runStart();
     return;
   }
   if (verb === 'join') {

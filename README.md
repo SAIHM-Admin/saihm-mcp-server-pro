@@ -43,26 +43,36 @@ off.
 
 ## Start free — one command
 
-Connecting an agent to your company's Enterprise plan? Skip the join and see
+Connecting an agent to your company's Enterprise plan? Skip the start and see
 [Connect an agent to a company Enterprise plan](#connect-an-agent-to-a-company-enterprise-plan).
 
+Open a terminal on the computer where your AI app runs, and paste this line:
+
 ```sh
-npx -y @saihm/mcp-server-pro free-join
+npx -y --engine-strict @saihm/mcp-server-pro@latest start
 ```
 
-No card and no wallet. You need Node.js 24.13.1 or later and, once, a browser and a GitHub
-account, for a quick sign-in that confirms you're a real person:
+No card and no wallet. You need Node.js 24.13.1 or later. The first run downloads the package,
+which can take a minute before anything appears. Then you answer two questions:
 
-1. The command creates your key on this machine and shows a link and a short code. Its
-   first run downloads the package, which can take a minute before anything appears.
-2. Open the link, sign in to GitHub, enter the code and approve.
-3. The command finishes by itself and shows where your key is saved.
+1. **Sign in with Google, Microsoft or GitHub?** You do it once, to confirm that you're a real
+   person. Your key is made on your computer and stays there.
+2. **Add SAIHM to your AI apps?** It names the ones it finds: Claude Code, Claude Desktop, Cursor,
+   VS Code with GitHub Copilot, GitHub Copilot CLI, Codex CLI, Gemini CLI, Antigravity CLI and Cline.
 
-In a terminal with no browser, open the link on any device that has one. The command waits
-for your approval until the code expires, about 15 minutes. Ctrl+C stops it safely, and
-running it again reuses the key it created.
+It ends by saving a first memory and showing it to you. Restart your AI app and say
+**"Recall my SAIHM memories."** You're running.
 
-**Or sign in and add SAIHM to your AI client in one paste**, here for Claude Code:
+Keep a copy of your key somewhere safe: it is the only key to your memory. Ctrl+C stops the
+command at any time. Run it again, and it goes on from there with the same key. In Windows
+PowerShell, write `npx.cmd` in place of `npx`.
+[What the command does, step by step](./REFERENCE.md#the-one-command-start).
+
+### Other ways to start
+
+**A computer with no browser, or an agent that does it for you?** `free-join` shows a link and a
+short code. You approve it on any device with your GitHub account (not a new one, or one with
+nothing public on it). Then `add-client` adds SAIHM to one app, here Claude Code:
 
 ```sh
 npx -y --engine-strict @saihm/mcp-server-pro@latest free-join &&
@@ -71,19 +81,14 @@ npx -y --engine-strict @saihm/mcp-server-pro@latest add-client claude
 
 For another client, put its name in place of `claude`: `claude-desktop`, `cursor`, `codex`, `gemini`,
 `antigravity`, `copilot`, `cline` or `vscode`. In Windows PowerShell, write `npx.cmd` in place of
-`npx` and run the two lines one after the other, without `&&`.
+`npx` and run the two lines one after the other, without `&&`. `free-join` waits for your approval
+until the code expires, about 15 minutes. If you ran it alone,
+[add SAIHM to your AI client](#add-saihm-to-your-ai-client) next.
 
-If you ran only `free-join`, [add SAIHM to your AI client](#add-saihm-to-your-ai-client) next.
-Either way, restart the client. Say
-**"Remember in SAIHM that our release day is Friday,"** or a fact of your own, then
-**"Recall my SAIHM memories."** You're running.
-
-**No GitHub account, or a new one, or one with nothing public on it?** Start at
-<https://saihm.net/free> instead: you sign in with Google or Microsoft, and the page gives
-you your key and the steps to connect your assistant. Follow them, then save and recall a
-first memory as above. Keep your key safe: it is the only key to your memory.
-Your key is already active, so skip *"Join SAIHM"* and *"Add SAIHM"*: there is nothing to
-join.
+**An assistant in the cloud, or no terminal?** Start at <https://saihm.net/free>: you sign in with
+Google or Microsoft, and the page gives you your key and the steps to connect your assistant. Keep
+your key safe: it is the only key to your memory. It is already active, so skip *"Join SAIHM"* and
+*"Add SAIHM"*: there is nothing to join.
 
 **Coming from Microsoft Marketplace?** Start at <https://saihm.net/microsoft>: sign in
 with your Microsoft account on the computer where your AI client runs, and create your
@@ -95,9 +100,9 @@ clients are [below](#add-saihm-to-your-ai-client). Restart the client, then say 
 SAIHM"** to your assistant. It asks whether you already have a SAIHM identity, then runs
 the same setup and gives you the same link and code to approve.
 
-**If a join is interrupted**, join again on the same machine: it reuses the key it
-already created, so you keep the same identity. To cancel a join, stop it and don't
-enter the code; the code expires on its own. Keep the key file either way.
+**If a start or a join is interrupted**, run it again on the same machine: it reuses the key it
+already created, so you keep the same identity. To cancel it, stop it and don't approve the
+sign-in; its code or link expires on its own. Keep the key file either way.
 [Joining in detail](./REFERENCE.md#joining-in-detail).
 
 ## Connect an agent to a company Enterprise plan
@@ -416,7 +421,7 @@ allow SAIHM:
      ```
 
      VS Code's MCP server gallery installs SAIHM pinned to the current version and
-     without `-y`, for example `["npx", "@saihm/mcp-server-pro@0.18.0"]`. Copilot matches
+     without `-y`, for example `["npx", "@saihm/mcp-server-pro@0.19.0"]`. Copilot matches
      the command and each argument exactly, so list each form your users run.
    - In a list without command entries, add `{ "serverName": "saihm" }`, and have your
      users add SAIHM with this README's setup blocks, which give it that name. A copy
@@ -629,13 +634,15 @@ with a new key.
   Don't say *"Join SAIHM"* or *"Add SAIHM"* there. Together the two values **are** your
   identity: keep them in a password manager, never in a chat or a repository, and delete
   the export file ([details](./REFERENCE.md#exporting-your-identity)).
-- **Same memory on another computer of yours** — if SAIHM was never set up there, copy the
-  key file to `~/.saihm/free-identity.key` there (or into your `SAIHM_HOME`), readable
-  only by you, before the server starts, and the `join-settings.json` beside it, if there is
-  one. If SAIHM was set up there, a key is there already: leave it, copy yours to another
-  folder, and point `SAIHM_MASTER_SECRET_FILE` at that copy's full path. Use the same
-  settings as the first machine, and say *"Recall my SAIHM memories."* If you have a
-  Recovery Key file instead, make the key file from its `masterSecret` value alone.
+- **Same memory on another computer of yours** — run the [one-command
+  start](#start-free--one-command) there, too: before the sign-in, it says where to put a
+  copy of your key's file, `free-identity.key`. Then run it again. Bring that copy by a USB
+  stick or from device to device, never by mail or chat. If a key with a memory of its own
+  is in use there, `start` goes on with that one: leave it, copy yours to another folder,
+  and point `SAIHM_MASTER_SECRET_FILE` at that copy's full path. If you changed a SAIHM
+  setting on the first computer, set it there, too. If you have a Recovery Key file instead,
+  make the key file from its `masterSecret` value alone. Then say *"Recall my SAIHM
+  memories."*
 - **Keep work and personal apart** — start fresh on the second machine (the free start is
   one per person) and share across instead: *"Share my SAIHM notes on the launch with the agent in
   ./identities/work-agent.json until 17:00 UTC."* A share can
@@ -1091,7 +1098,6 @@ codes in the promotion-code box at checkout:
 
 | Code | Offer | Valid through |
 |---|---|---|
-| `SAIHM-90-OFF` | 90% off your first payment, for new customers | December 2026 |
 | `SAIHM-75-OFF` | 75% off your first payment | March 2027 |
 | `SAIHM-50-OFF` | 50% off for four months | June 2027 |
 | `SAIHM-25-OFF` | 25% off for six months | December 2027 |

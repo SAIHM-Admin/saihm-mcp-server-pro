@@ -104,6 +104,7 @@ test('dispatch: --help, -h and help all print usage to stdout and exit 0', async
     assert.equal(r.code, 0, `${flag} is a successful request for help, not an error`);
     assert.match(r.stdout, /Usage:/, `${flag} must print usage on stdout`);
     assert.match(r.stdout, /free-join/, `${flag} must advertise the free tier entry point`);
+    assert.match(r.stdout, /^ {2}npx -y .*@saihm\/mcp-server-pro\S* start\b/m, `${flag} must list start (0.19.0)`);
     assert.match(r.stdout, /identity-record \[FILE\]\n +write your public identity record/, `${flag} must list identity-record (0.14.3)`);
     assert.equal(r.stderr, '', `${flag} is not a failure, so stderr stays empty`);
   }

@@ -173,6 +173,39 @@ export function clientConfigPath(client: AddClientName, env: NodeJS.ProcessEnv =
   }
 }
 
+/** Whether `path` is a folder. */
+const isFolder = (path: string): boolean => {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The clients on this computer (0.19.0), by the folders they make for themselves when they first run; nothing in one is read.
+ * Gemini CLI and Antigravity CLI share `~/.gemini`, and each is known there by a folder that the other does not make. GitHub
+ * Copilot and VS Code share one settings file, so they are one client here, VS Code where it is there.
+ */
+export function clientsHere(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): AddClientName[] {
+  const home = homedir();
+  const folderOf = (client: AddClientName): string => dirname(clientConfigPath(client, env, platform));
+  const desktop = folderOf('claude-desktop');
+  const folders: Readonly<Record<AddClientName, readonly string[]>> = {
+    claude: [env.CLAUDE_CONFIG_DIR || pathJoin(home, '.claude')],
+    'claude-desktop': [desktop],
+    cursor: [folderOf('cursor')],
+    codex: [folderOf('codex')],
+    gemini: [pathJoin(folderOf('gemini'), 'tmp')],
+    antigravity: [pathJoin(home, '.gemini', 'antigravity-cli'), folderOf('antigravity')],
+    copilot: [folderOf('copilot')],
+    cline: [env.CLINE_DIR || pathJoin(home, '.cline'), ...(env.CLINE_DATA_DIR || env.CLINE_MCP_SETTINGS_PATH ? [folderOf('cline')] : [])],
+    vscode: [pathJoin(dirname(desktop), 'Code', 'User')],
+  };
+  const here = ADD_CLIENT_NAMES.filter((client) => folders[client].some(isFolder));
+  return here.filter((client) => client !== 'copilot' || !here.includes('vscode'));
+}
+
 /** `text` as JSON, with or without a byte order mark; throws when it is not JSON. */
 const parsed = (text: string): unknown => JSON.parse(text.replace(/^\ufeff/, ''));
 
@@ -508,6 +541,66 @@ export function entrySettings(client: AddClientName, path: string = clientConfig
  */
 export const entryNamesKey = (client: AddClientName, path?: string): boolean => namesKey(entrySettings(client, path) ?? {});
 
+/** The entries that start this package in Claude Code for one folder alone, and in the file that VS Code had before 0.18.0. */
+function otherEntries(client: AddClientName): Array<Readonly<Record<string, unknown>>> {
+  if (client === 'vscode') return [oldVsCodeEntry()].flatMap((old) => (old?.ours === true && old.settings !== undefined ? [old.settings] : []));
+  if (client !== 'claude') return [];
+  try {
+    const folders = (parsed(readFileSync(clientConfigPath('claude'), 'utf-8')) as Record<string, unknown> | null)?.projects;
+    return Object.values(isObject(folders) ? folders : {}).flatMap((folder) => {
+      const entry = isObject(folder) && isObject(folder.mcpServers) ? folder.mcpServers.saihm : undefined;
+      return isObject(entry) && startsThisPackage(entry) ? [settingsIn(entry)] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether Claude Code has SAIHM by its plugin (0.19.0), installed and switched on for all its projects. The plugin brings a server of
+ * its own: an entry beside it would start a second one, with the same tools. It names no key, so it starts with the one in its usual place.
+ */
+export function pluginInClaude(env: NodeJS.ProcessEnv = process.env): boolean {
+  const named = (file: string, list: string): Record<string, unknown> => {
+    try {
+      const said = parsed(readFileSync(pathJoin(env.CLAUDE_CONFIG_DIR || pathJoin(homedir(), '.claude'), file), 'utf-8'));
+      return isObject(said) && isObject(said[list]) ? said[list] : {};
+    } catch {
+      return {}; // not there, or not as Claude Code writes it
+    }
+  };
+  const [on, installed] = [named('settings.json', 'enabledPlugins'), named(pathJoin('plugins', 'installed_plugins.json'), 'plugins')];
+  return Object.keys(on).some((name) => name.startsWith('saihm@') && on[name] === true && name in installed);
+}
+
+/**
+ * The keys that an app names itself (0.19.0), for whoever would start a second memory beside them: the `files` that this user can
+ * read, and whether there is one that is `closed`, not to be taken from there, as a key in the settings themselves.
+ */
+export function keysOfApp(client: AddClientName): { readonly files: readonly string[]; readonly closed: boolean } {
+  const files: string[] = [];
+  let closed = false;
+  for (const settings of client === 'codex' ? [codexSays().settings] : [entrySettings(client), ...otherEntries(client)]) {
+    if (settings === undefined || !namesKey(settings)) continue;
+    const inline = ['SAIHM_IDENTITY', 'SAIHM_IDENTITY_PASSPHRASE', 'SAIHM_MASTER_SECRET_HEX'].some((k) => filled(settings[k]));
+    const file = filled(settings.SAIHM_MASTER_SECRET_FILE) ? String(settings.SAIHM_MASTER_SECRET_FILE) : joinedKeyIn(settings);
+    if (!inline && isAbsolute(file) && readableFile(file) && !keyShaped(file)) files.push(file);
+    else closed = true;
+  }
+  return { files, closed };
+}
+
+/**
+ * Whether the server in an app's entry starts with the key that is in use here (0.19.0): one that the entry names, or else the one
+ * in its usual place. Undefined where this cannot tell, as of a setting that the app fills in.
+ */
+export function sharesKeyHere(client: AddClientName): boolean | undefined {
+  const here = keyWith(Object.fromEntries(DECIDES_THE_KEY.map((k) => [k, process.env[k]])));
+  const its = keyWith(client === 'codex' ? codexSays().settings : (entrySettings(client) ?? {}));
+  if (its === undefined || here === undefined || !('agentIdHash' in here)) return undefined;
+  return 'agentIdHash' in its && its.agentIdHash === here.agentIdHash;
+}
+
 /** The key file that a join makes, in the folder `settings` name for it. */
 const joinedKeyIn = (settings: Readonly<Record<string, unknown>>): string =>
   pathJoin(filled(settings.SAIHM_HOME) ? String(settings.SAIHM_HOME) : pathJoin(homedir(), '.saihm'), 'free-identity.key');
@@ -581,7 +674,7 @@ function codexEnvLine(env: Readonly<Record<string, string>>): string {
 }
 
 /** The `[mcp_servers.saihm]` table for Codex CLI. */
-function tomlTable(env: Readonly<Record<string, string>>): string {
+export function tomlTable(env: Readonly<Record<string, string>>): string {
   return ['[mcp_servers.saihm]', 'command = "npx"', 'args = ["-y", "@saihm/mcp-server-pro"]', codexEnvLine(env), 'startup_timeout_sec = 60', ''].join('\n');
 }
 
@@ -593,6 +686,49 @@ function tomlTable(env: Readonly<Record<string, string>>): string {
 export function codexByHand(env: Readonly<Record<string, string>>): { readonly envLine: string } | null {
   if (Object.values(env).some((val) => displayableKeyPath(val) === null)) return null;
   return { envLine: codexEnvLine(env) };
+}
+
+/** A text in TOML, in each of its four forms. */
+const TOML_TEXT = /("""[^]*?"""|'''[^]*?'''|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')/.source;
+
+/**
+ * What Codex CLI's own file says of SAIHM (0.19.0). Its own command writes over an entry without a word, key and all, and TOML has
+ * many ways to write one. So only a file without the word itself is `free`; `entry`: one of this package is there, in the form that
+ * Codex CLI and this client write; `unsure`: the word stands there in another way, or for another program. And the SAIHM settings in
+ * it, wherever they stand, and whether that entry is switched `off`.
+ */
+export function codexSays(path: string = clientConfigPath('codex')): {
+  readonly saihm: 'free' | 'entry' | 'unsure';
+  readonly settings: Readonly<Record<string, string>>;
+  readonly off: boolean;
+} {
+  const settings: Record<string, string> = {};
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf-8');
+  } catch (e) {
+    return { saihm: nodeErrorCode(e) === 'ENOENT' ? 'free' : 'unsure', settings, off: false };
+  }
+  if (!/saihm/i.test(text)) return { saihm: 'free', settings, off: false };
+  const bare = text.replace(new RegExp(`${TOML_TEXT}|#[^\\n]*`, 'g'), (_, words?: string) => words ?? ''); // without what is only a comment
+  let inside = false;
+  const own = bare
+    .split('\n')
+    .filter((line) => (/^\s*\[/.test(line) ? (inside = /^\s*\[\s*mcp_servers\s*\.\s*["']?saihm["']?\s*[\].]/.test(line)) : inside))
+    .join('\n');
+  const ours = /@saihm[\\/]+mcp-server-pro(?![\w-])|saihm-mcp-server-pro|SAIHM_(?:MASTER_SECRET|IDENTITY|HOME)/.test(own);
+  // Of its own entry where there is one; else of the whole file, in which one may stand in another form.
+  for (const [, name, value] of (ours ? own : bare).matchAll(new RegExp(`(SAIHM_[A-Z_]+)["']?\\s*=\\s*${TOML_TEXT}`, 'g'))) {
+    let said = '$'; // as a value that an app fills in: what it is, this cannot tell
+    try {
+      const one = /^(?:"""|''')/.test(value!) ? value!.slice(2, -2) : value!; // Codex CLI writes a path with a ' in it between three
+      said = one.startsWith("'") ? one.slice(1, -1) : String(JSON.parse(one));
+    } catch {
+      // an escape that JSON does not have
+    }
+    settings[name!] = (settings[name!] ?? said) === said ? said : '$';
+  }
+  return { saihm: ours ? 'entry' : 'unsure', settings, off: /^\s*enabled\s*=\s*false\b/m.test(own) };
 }
 
 /** Whether the question before an erase may be switched off (0.18.0): `ask` a person first, `keep` it, or `allow` it. */
@@ -1006,4 +1142,61 @@ export function writeClientEntry(
     return 'busy';
   };
   return withFileLock(`${file}.saihm-lock`, LOCK_WAIT_MS, write, 'that settings file');
+}
+
+/**
+ * What adding SAIHM to a client came to (0.19.0), for whoever says it: `add-client` says all of it, and `start` one line. `refused`:
+ * the terminal's settings are not ones that this copies, and why; `failed`: a file that could not be read or written; `stopped`:
+ * the person left at the question; else what {@link writeClientEntry} did, with the settings of a new entry, those named in the
+ * terminal, and the entry that VS Code's own file has from before 0.18.0, if any.
+ */
+export type Added =
+  | { readonly refused: string }
+  | { readonly failed: unknown }
+  | { readonly stopped: true }
+  | {
+      readonly wrote: AddClientWrite | AddClientRefusal;
+      readonly env: Readonly<Record<string, string>>;
+      readonly named: Readonly<Record<string, string>>;
+      readonly oldEntry: ReturnType<typeof oldVsCodeEntry>;
+    };
+
+/**
+ * Add SAIHM to `name` with the identity that `facts` describe, or change the entry it has. `mayErase` asks the person, and only
+ * where this run would switch off the question before an erase: undefined where they leave it unanswered.
+ */
+export async function addTo(name: AddClientName, facts: AddClientFacts, mayErase: () => Promise<boolean | undefined>): Promise<Added> {
+  const settings = addClientSettings(facts);
+  const named = settingsNamedHere(facts.env);
+  // AN ENTRY THAT NAMES ITS OWN KEY needs none here (0.18.0): one of its settings can be changed from any terminal, but not its
+  // key, for one the terminal names and that is not there.
+  if ('refused' in settings && !(settings.noKey === true && entryNamesKey(name) && !('env' in named && namesKey(named.env)))) return { refused: settings.refused };
+  if ('refused' in named) return { refused: named.refused };
+  // SOMEBODY WHO HAS SAIHM IN VS CODE'S OWN FILE, where an entry went before 0.18.0, gets a new one in GitHub Copilot's: what the
+  // old one says of the question before an erase, and of saving, goes with it, not what a new set-up has. An update changes
+  // nothing for them.
+  const oldEntry = name === 'vscode' || name === 'copilot' ? oldVsCodeEntry() : undefined;
+  const there = entrySettings(name);
+  const moved = there === undefined && oldEntry?.ours === true;
+  const here = moved ? (oldEntry.settings ?? {}) : there;
+  const saidThere = String(here?.SAIHM_ERASE_CONFIRM ?? '').trim();
+  // From a terminal that finds no key, the entry's own settings stay, with the address it lacks or has from before.
+  const fresh: Readonly<Record<string, string>> = 'refused' in settings ? { SAIHM_ENDPOINT_URL: facts.defaultEndpoint } : settings.env;
+  const { SAIHM_ERASE_CONFIRM: _, SAIHM_AUTO_SAVE: __, ...unasked } = fresh;
+  const savesThere = autoSave(here?.SAIHM_AUTO_SAVE);
+  const env: Readonly<Record<string, string>> = !moved
+    ? fresh
+    : { ...unasked, ...(saidThere === '' ? {} : { SAIHM_ERASE_CONFIRM: asksFirst(saidThere) ? '1' : '0' }), ...(savesThere === undefined ? {} : { SAIHM_AUTO_SAVE: savesThere }) };
+  const write = (switchOff: SwitchOff): ReturnType<typeof writeClientEntry> => writeClientEntry(name, env, clientConfigPath(name), named.env, keyWith, switchOff);
+  try {
+    let wrote = write('ask');
+    if (wrote === 'asks-now') {
+      const may = await mayErase();
+      if (may === undefined) return { stopped: true };
+      wrote = write(may ? 'allow' : 'keep');
+    }
+    return { wrote, env, named: named.env, oldEntry };
+  } catch (failed) {
+    return { failed };
+  }
 }

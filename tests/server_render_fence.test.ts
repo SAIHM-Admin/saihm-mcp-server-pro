@@ -427,6 +427,11 @@ const RENDER_SITES_PIN: Record<string, number> = {
   // carries no value, and returns what it opened; its callers decide what reaches anyone.
   'identity-token.ts': 0,
   'join-settings.ts': 0,
+  // 0 (0.19.0) - `start` hands each line to its caller, which writes it (`text` in the table below): its values from outside go through
+  // the fences where they go into a line, and tests/start.test.ts drives a hostile one. The listener answers a browser, in fixed words.
+  'start.ts': 0,
+  'start-fetch.ts': 0,
+  'start-signin.ts': 0,
   // 0 - the tool argument mapping renders nothing: it maps values before validation and wraps a transport.
   'signed-text.ts': 0,
   'tool-input.ts': 0,
@@ -490,7 +495,7 @@ const RENDER_SITES_PIN: Record<string, number> = {
   // wrote nothing, how many memories it reads and how many it could not (`stderr`), and what it wrote (`stdout`): fixed text,
   // counts of this client, the agent ID through `hexOrMarker`, and the file's path through `shownPath` and `safePathField`.
   // One fewer: `export-identity` no longer refuses a plan name that is written another way.
-  'server.ts': 91, // +1 0.18.0: export-memories names what it could not remove (`stderr`, its path through `shownPath` and `safePathField`); +1 0.18.0: export-memories says that it removed what a run cut short had left (`stderr`, fixed text); +1 0.18.0: export-memories names the memories that only a newer version reads; +2 0.18.0: why add-client writes nothing (one helper), and the end of the line after a question that was left; +2 0.18.0: add-client writes no entry that would find no key, and none whose settings do not come from it; +2 0.18.0: saihm_forget's answers for several memories and for one that was kept (`ok`), ids fenced in label position, the rest its own fixed words;// +1 0.17.0: the list of first lines (`ok` in `saihm_recall`), ids, numbers and cursor fenced in label position;// +1 0.16.0: --create refuses a FILE that exists before any key is made
+  'server.ts': 89, // 0.19.0: -2, what settles a join at a terminal is one answer for `free-join`, where each had a sink of its own (-4), and why add-client writes nothing goes through its one helper (-2); `start` says that it needs a terminal and a home folder (`stderr`, fixed text), and writes its own lines (`stdout`, `text` in the table below) and an empty one before it ends (+4);// +1 0.18.0: export-memories names what it could not remove (`stderr`, its path through `shownPath` and `safePathField`); +1 0.18.0: export-memories says that it removed what a run cut short had left (`stderr`, fixed text); +1 0.18.0: export-memories names the memories that only a newer version reads; +2 0.18.0: why add-client writes nothing (one helper), and the end of the line after a question that was left; +2 0.18.0: add-client writes no entry that would find no key, and none whose settings do not come from it; +2 0.18.0: saihm_forget's answers for several memories and for one that was kept (`ok`), ids fenced in label position, the rest its own fixed words;// +1 0.17.0: the list of first lines (`ok` in `saihm_recall`), ids, numbers and cursor fenced in label position;// +1 0.16.0: --create refuses a FILE that exists before any key is made
 };
 // Values rendered WITHOUT a fence, each with the reason it cannot carry the grammar. The bar for an
 // entry is a sentence explaining why a delimiter, a label or a newline cannot reach it - no count is
@@ -571,17 +576,6 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
   'server.ts:JOIN_EXISTING_IDENTITY_QUESTION':
     'a module constant of string literals: the question `saihm_join` asks before minting. Nothing ' +
     'interpolated, so no caller- or endpoint-chosen value can reach it',
-  "server.ts:ephemeralJoinRefusal(temporary) + '\\n'":
-    'the temporary-home refusal on the free-join verb. `temporary` is the NAME of a variable from ' +
-    'the fixed list `ephemeralHomeSignal` checks, never its value',
-  "server.ts:tierAnswer.text + '\\n'":
-    'the free-join verb\'s tier answer, on stdout when the plan is ready and stderr when it is not, ' +
-    'from `tierJoinAnswer`: fixed text whose one value is a plan name from the package\'s own list ' +
-    'of known plans, `safeScalar`-fenced besides',
-  "server.ts:'saihm: not joined - ' + keyShapedHomeRefusal('join') + '\\n'":
-    'the free-join refusal for an identity folder with the shape of a key: a fixed prefix and ' +
-    '`keyShapedHomeRefusal`, which returns one of two fixed sentences chosen by whether SAIHM_HOME is set. ' +
-    'The refusal exists so that the value is never printed, and it is not',
   "server.ts:'saihm: not exported - ' + keyShapedHomeRefusal('export') + ":
     'the export-identity refusal for an identity folder with the shape of a key: a fixed prefix and one ' +
     'of the two fixed sentences of `keyShapedHomeRefusal`. It names the variable, never its value',
@@ -596,32 +590,34 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
   'server.ts:identityHomeName()':
     'the identity folder as an export message names it: the literal `SAIHM_HOME` when that variable is ' +
     'set, otherwise the literal `~/.saihm` - a name we wrote, never a value anyone set',
-  "server.ts:'saihm: not joined - ' + tierRefusal + '\\n'":
-    'the free-join refusal to start a FREE identity under a paid SAIHM_TIER: a fixed prefix and ' +
-    '`mintTierRefusal()`, which returns one of two fixed sentences. It names the variable, never its value',
   "server.ts:'saihm: not exported - ' + e.message + '\\n'":
     'export-identity relaying the refusal of the token module itself, of a value no token can carry: `e` ' +
     'is an `IdentityTokenError` - anything else is rethrown - whose message is fixed text naming a variable ' +
     'from a fixed list, never a value. It is the text `failText` rendered for it before, now with the prefix ' +
     'every other refusal of this verb carries',
-  'server.ts:planAnswer':
+  'server.ts:planAnswer.text':
     "0.16.0: a join's answer on a key already here, composed by `joinPlanAnswer`: fixed text with a plan name from the " +
     'closed set (safeScalar over displayablePlan), or the Enterprise mark text, whose only values are the first 16 hex ' +
     "characters of this client's own agent ID and the identity folder's name (SAIHM_HOME or ~/.saihm), never a path",
-  "server.ts:planAnswer + '\\n'":
-    'the same answer on `free-join`, on stdout',
+  "server.ts:settled.text + '\\n'":
+    '0.19.0: what settles a join at a terminal, from `joinSettled`: the answer above; the temporary-home refusal, which names ' +
+    'the variable from the fixed list of `ephemeralHomeSignal`; the tier answer of `tierJoinAnswer`, whose one value is a plan ' +
+    "name from the package's own list, `safeScalar`-fenced besides; or a fixed prefix and a fixed sentence of " +
+    '`keyShapedHomeRefusal` or `mintTierRefusal`. Each names a variable, never its value',
+  "server.ts:text + '\\n'":
+    "0.19.0: a line of `start`, as src/start.ts composed it: its own fixed words, clients' names from the closed " +
+    'ADD_CLIENT_TITLES map, paths through `safePathField`, the link through `safeField`, an error through `failText` and the ' +
+    "service's word through `safeScalar`; tests/start.test.ts drives a hostile one",
+  'server.ts:did.refused':
+    "0.16.0: why `add-client` writes nothing, a fixed sentence of addClientSettings' or settingsNamedHere's own; they name variables, never a value",
   "server.ts:ADD_CLIENT_NAMES.join(', ')":
     "0.16.0: `add-client`'s list of the client names it knows, a constant of this package",
-  'server.ts:settings.refused':
-    "0.16.0: why `add-client` writes nothing, one of addClientSettings' own fixed sentences; they name variables, never a value",
   'server.ts:`saihm: nothing written - ${title} would start SAIHM with no':
     "0.18.0: `add-client`'s refusal of an entry that would find no key; `title` is a client's name from the closed ADD_CLIENT_TITLES map, and the reason is fixed words or goes through failText",
   'server.ts:`saihm: nothing written - the saihm entry of ${title} takes ':
     "0.18.0: `add-client`'s refusal of an entry whose settings do not come from it; `title` as above, and the path goes through safePathField",
   'server.ts:`saihm: nothing written - the ${title} settings file is not ':
     "0.16.0: `add-client`'s refusal of a file it cannot keep; `title` is a client's name from the closed ADD_CLIENT_TITLES map",
-  'server.ts:named.refused':
-    "0.18.0: why `add-client` writes nothing: one of its own fixed sentences on a setting named in the terminal, which name the variable, never its value",
   'server.ts:set':
     '0.18.0: the NAMES of the settings `add-client` gave an entry, `AddClientWrite.set`: those named in the terminal, from a ' +
     'closed list of SAIHM_* names, and those this package adds itself; never a value',
@@ -634,7 +630,7 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
   'server.ts:client':
     '0.18.0: the client in the command that switches that question on: one of ADD_CLIENT_NAMES, admitted by isAddClientName ' +
     'before anything is printed',
-  "server.ts:Object.keys({ ...env, ...named.env }).join(', ')":
+  "server.ts:Object.keys({ ...env, ...named }).join(', ')":
     '0.16.0: the NAMES of the settings `add-client` would have written to a Codex CLI file that is there already: each a ' +
     'SAIHM_* name addClientSettings chose, or (0.18.0) one named in the terminal, from a closed list; never a value',
   'server.ts:`saihm: the file lacks ${numberSaid(lacks)} of your ${memori':
@@ -680,7 +676,7 @@ const RENDER_ALLOWED_TABLE: Record<string, string> = {
     'if a fourth occurrence appeared unfenced. Reported only because the predicate cannot see ' +
     'through a call boundary to the fence on the other side',
 };
-const SAFESCALAR_SITES_PIN = 58; // +1 (0.18.0): the older version that an entry pins, in what add-client says of saving;// +2 (0.18.0): the ids of memories that a search could not open, and the older version that an entry pins; +6 (0.18.0): the id of a memory that was kept, and of one whose erase failed, as the caller gave it; the ids the question names where a text cannot be read, for one memory, among several and in a list; and `saihm_status`'s count of erases nobody answered;// -1 (0.18.0): `saihm_status` without its R and M, a plan name asked for again and a tier not known no longer repeated; and three more, `saihm_status`'s own version and the Node error codes of a record's folder and of the file of all memories that cannot be written;// +5 (0.17.0): the list of first lines - a row's id and number, those of a memory not loaded here, and how many memories are shared with this identity;// +1 (0.17.0): `saihm_status`'s longest memory, this client's own number;// +1 (0.16.0): the --create record-write failure that keeps the key and mark, the Node error code;// +1 (0.16.0): `identity-record --create`'s refusal of a FILE it could not create, the Node error code; +1 (0.16.0): `saihm_status`'s Enterprise plan period end, an ISO time this client wrote; +1 (0.16.0): a join's answer naming the plan found on the key, from the closed set; +1 (0.16.0): `saihm_status`'s old-recall-copy, words from a closed set; +1 (0.15.0): `saihm_status`'s local plan name, from a closed set; +1 (0.14.3): `identity-record`'s file error, the Node error code; +1 (warm start): a listed snapshot's `created=` time; +1 (0.13.0 review): the version listing tests whether the next page's `after` renders EXACTLY, and says so instead when it would not; +1: `saihm_status`'s local seq-state degradation token; +2: `saihm_remember`'s two local share re-issue counts; +1: `export-identity`'s tier in its summary; +1: `saihm_join`'s paid-plan answer; +2: the plan name meant, in the join's tier answer and in `export-identity`'s refusal of a tier slip; +2 (0.13.0): the own-cell read by id, its cellId and seq in label position as on every own-memory line; +3 (0.13.0): the version listing, each entry's cellId and seq and the next page's `after`, all endpoint claims
+const SAFESCALAR_SITES_PIN = 59; // +1 (0.19.0): the service's own word for why a free start was not taken, in `start`;// +1 (0.18.0): the older version that an entry pins, in what add-client says of saving;// +2 (0.18.0): the ids of memories that a search could not open, and the older version that an entry pins; +6 (0.18.0): the id of a memory that was kept, and of one whose erase failed, as the caller gave it; the ids the question names where a text cannot be read, for one memory, among several and in a list; and `saihm_status`'s count of erases nobody answered;// -1 (0.18.0): `saihm_status` without its R and M, a plan name asked for again and a tier not known no longer repeated; and three more, `saihm_status`'s own version and the Node error codes of a record's folder and of the file of all memories that cannot be written;// +5 (0.17.0): the list of first lines - a row's id and number, those of a memory not loaded here, and how many memories are shared with this identity;// +1 (0.17.0): `saihm_status`'s longest memory, this client's own number;// +1 (0.16.0): the --create record-write failure that keeps the key and mark, the Node error code;// +1 (0.16.0): `identity-record --create`'s refusal of a FILE it could not create, the Node error code; +1 (0.16.0): `saihm_status`'s Enterprise plan period end, an ISO time this client wrote; +1 (0.16.0): a join's answer naming the plan found on the key, from the closed set; +1 (0.16.0): `saihm_status`'s old-recall-copy, words from a closed set; +1 (0.15.0): `saihm_status`'s local plan name, from a closed set; +1 (0.14.3): `identity-record`'s file error, the Node error code; +1 (warm start): a listed snapshot's `created=` time; +1 (0.13.0 review): the version listing tests whether the next page's `after` renders EXACTLY, and says so instead when it would not; +1: `saihm_status`'s local seq-state degradation token; +2: `saihm_remember`'s two local share re-issue counts; +1: `export-identity`'s tier in its summary; +1: `saihm_join`'s paid-plan answer; +2: the plan name meant, in the join's tier answer and in `export-identity`'s refusal of a tier slip; +2 (0.13.0): the own-cell read by id, its cellId and seq in label position as on every own-memory line; +3 (0.13.0): the version listing, each entry's cellId and seq and the next page's `after`, all endpoint claims
 const RENDER_HELPER_EXPORTS: string[] = [
   'ABBREV_CHARS', 'BLANK_SYMBOLS', 'MALFORMED', 'MAX_ERROR_MESSAGE_CHARS',
   'MAX_JOIN_FIELD_CHARS', 'MAX_PATH_FIELD_CHARS', 'MAX_PATH_MESSAGE_CHARS', 'MAX_SCALAR_CHARS',
@@ -1671,6 +1667,10 @@ test('EVERY declared budget is pinned — the enumeration is derived, not rememb
     },
     // The tool argument mapping declares no bound: it reads blankness, not size.
     'signed-text.ts': {},
+    // 0.19.0, the sign-in of `start` in a browser: how long it is waited for, and the most of an answer that is kept.
+    'start-fetch.ts': {},
+    'start-signin.ts': { WAIT_MS: 900000, MOST_BYTES: 16384, waitMs: 90000 },
+    'start.ts': {},
     'tool-input.ts': {},
     // 0.14.3, the record file saihm_share reads: the largest file read. An identity record is about 13 KB; this leaves
     // room for any indentation and refuses anything else unread.
@@ -2609,6 +2609,12 @@ test('EVERY safeField call site carries a PINNED budget - the defect class, mech
     'join-settings.ts': {},
     // {} - the tool argument mapping calls no fence: it returns values and renders nothing.
     'signed-text.ts': {},
+    // {} - what gets the package for the apps (0.19.0) calls no fence: it says nothing, and ends with a code.
+    'start-fetch.ts': {},
+    // {} - the listener of `start` (0.19.0) calls no fence: it answers a browser in fixed words, and hands back a token that is shown nowhere.
+    'start-signin.ts': {},
+    // 0.19.0: the link of the sign-in, whose site comes from the settings; and the paths that `start` names, through one helper.
+    'start.ts': { 'safeField:MAX_URL_FIELD_CHARS': 1, 'safePathField:MAX_PATH_FIELD_CHARS': 2 },
     'tool-input.ts': {},
     // {} - the warm-start module calls no fence: it renders nothing.
     'warm-start.ts': {},
@@ -2761,6 +2767,9 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // THREE (0.16.0), and none is the cache: the identity folder, the key's temporary file (`wx`, 0600), and the
     // unlink of that temporary file once the key is published or refused. The publish itself is `publishWithoutReplacing`.
     'client.ts:ensureSelfJoinIdentityEnv': 3,
+    // FOUR (0.19.0), and none is the cache: for a key from before, the same folder and temporary file, its rename over the key that stood there,
+    // once that one has its other name, and the unlink of a temporary file that could not be renamed.
+    'client.ts:putKeyInPlace': 4,
     // TWO (0.16.0), and neither is the cache: the link that publishes the self-join key under its name, never over
     // a file there, and where links fail the exclusive copy (`COPYFILE_EXCL`) that does the same. Its one caller's catch
     // renders a failure as the key writer always has, through `markPathBearing`.
@@ -3405,7 +3414,7 @@ test('EVERY persist-reaching call is CONTAINED by a markPathBearing wrapper', ()
     // `persist()`.
     // `record-file.ts: 0` - it reads one file and reaches no `persist()`. `session-token-file.ts: 0` - it writes its own
     // file (censused in `FS_WRITES`) and reaches no `persist()`.
-    { 'add-client.ts': 0, 'change-feed.ts': 0, 'client.ts': 3, 'erase-form.ts': 0, 'erasure-feed.ts': 0, 'feed-state-file.ts': 0, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'join-settings.ts': 0, 'memory-file.ts': 0, 'plan-file.ts': 0, 'recall-steps.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 0, 'session-token-file.ts': 0, 'share-events.ts': 0, 'share-states-file.ts': 0, 'signed-text.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 0 },
+    { 'add-client.ts': 0, 'change-feed.ts': 0, 'client.ts': 3, 'erase-form.ts': 0, 'erasure-feed.ts': 0, 'feed-state-file.ts': 0, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'join-settings.ts': 0, 'memory-file.ts': 0, 'plan-file.ts': 0, 'recall-steps.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 0, 'session-token-file.ts': 0, 'share-events.ts': 0, 'share-states-file.ts': 0, 'signed-text.ts': 0, 'start-fetch.ts': 0, 'start-signin.ts': 0, 'start.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 0 },
     'a persist-reaching call site was added, removed, or moved between modules',
   );
   assert.equal(total, 3, 'the number of persist-reaching call sites changed');
@@ -3536,14 +3545,26 @@ test('every tmp-then-rename arm unlinks ITS OWN tmp — at its own site, not by 
   // file made for that. What it was written by goes in the `finally` around both, through `removeFile`, which tries for a moment.
   const links: string[] = [];
   let linkArms = 0;
+  let kept = 0;
   for (const { file, sf } of SOURCES()) {
     for (const n of walk(sf)) {
       const at = isFsCall(n, 'linkSync') || isRename(n) ? `${file}:${enclosingFn(n)}` : '';
       if (isFsCall(n, 'linkSync')) links.push(at);
       if (!isCallTo(n, 'publishWithoutReplacing') && at !== 'server.ts:writeMemoryFile') continue;
-      linkArms++;
       const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
       const tmpArg = (n as ts.CallExpression).arguments[0];
+      // THE KEY THAT STANDS WHERE ONE FROM BEFORE GOES (0.19.0) is no tmp: it gets another name by the same publish, and the other key goes
+      // over its own name only once it has that one. Nothing in between removes it.
+      if (enclosingFn(n) === 'putKeyInPlace' && tmpArg?.getText(sf) === 'place') {
+        kept++;
+        const over = walk(sf).filter((u) => isRename(u) && enclosingFn(u) === 'putKeyInPlace');
+        let only: ts.Node | undefined = over[0];
+        while (only !== undefined && !(ts.isIfStatement(only) && only.expression.getText(sf) === 'kept !== undefined')) only = only.parent;
+        const gone = walk(sf).some((u) => (isFsCall(u, 'unlinkSync') || isCallTo(u, 'removeFile')) && enclosingFn(u) === 'putKeyInPlace' && (u as ts.CallExpression).arguments[0]?.getText(sf) === 'place');
+        assert.ok(over.length === 1 && only !== undefined && !gone, `${file}:${line}: the key that stood there loses its name before it has another`);
+        continue;
+      }
+      linkArms++;
       assert.ok(tmpArg !== undefined && ts.isIdentifier(tmpArg), `${file}:${line}: the publish's tmp is not a plain identifier`);
       const tmpSym = CHECKER().getSymbolAtLocation(tmpArg as ts.Identifier);
       let t: ts.Node | undefined = n;
@@ -3560,7 +3581,8 @@ test('every tmp-then-rename arm unlinks ITS OWN tmp — at its own site, not by 
     }
   }
   assert.deepEqual(links, ['client.ts:publishWithoutReplacing', 'server.ts:writeMemoryFile'], 'a link anywhere else is a new arm');
-  assert.equal(linkArms, 3, 'one publish of a key by link, and the link and the rename of the file of all memories (0.18.0)');
+  assert.equal(linkArms, 4, 'two publishes of a key by link, and the link and the rename of the file of all memories (0.18.0)');
+  assert.equal(kept, 1, 'and the one that keeps the key it replaces (0.19.0)');
   // Per FILE and pinned. FOUR, not three: this pin's first run found `persistCheckoutUrl` in
   // server.ts, which the round-18 audit and the note that corrected it BOTH recorded as a third arm
   // when it is a fourth. It already had the property - it was never counted, which is the difference
@@ -3596,8 +3618,10 @@ test('every tmp-then-rename arm unlinks ITS OWN tmp — at its own site, not by 
     // rename fails. `client.ts: 4` from 0.15.0's review: the upgrade marker is an empty file of mode 600 created `wx` and
     // renamed over the marker's name (never written through it: a link planted there emptied the key file), and the arm
     // unlinks its own temporary file when the rename fails. THREE from 0.16.0's review: the self-join key is published by a
-    // link that never replaces a key, checked above as the link arm, not by a rename.
-    { 'add-client.ts': 1, 'change-feed.ts': 0, 'client.ts': 3, 'erase-form.ts': 0, 'erasure-feed.ts': 0, 'feed-state-file.ts': 1, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'join-settings.ts': 0, 'memory-file.ts': 0, 'plan-file.ts': 1, 'recall-steps.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 0, 'share-states-file.ts': 1, 'signed-text.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 1 },
+    // link that never replaces a key, checked above as the link arm, not by a rename. FOUR again from 0.19.0: a
+    // key from before goes over the one that stands in its usual place, which has another name by then (checked above), by a
+    // rename, so that no moment is without a key; a rename that fails leaves that one, and the arm unlinks its own temporary file.
+    { 'add-client.ts': 1, 'change-feed.ts': 0, 'client.ts': 4, 'erase-form.ts': 0, 'erasure-feed.ts': 0, 'feed-state-file.ts': 1, 'file-lock.ts': 0, 'identity-token.ts': 0, 'index.ts': 0, 'join-settings.ts': 0, 'memory-file.ts': 0, 'plan-file.ts': 1, 'recall-steps.ts': 0, 'record-file.ts': 0, 'render_fence.ts': 0, 'server.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 0, 'share-states-file.ts': 1, 'signed-text.ts': 0, 'start-fetch.ts': 0, 'start-signin.ts': 0, 'start.ts': 0, 'tool-input.ts': 0, 'warm-start.ts': 1 },
     'a tmp-then-rename arm was added, removed, or moved between modules',
   );
   assert.equal(rotations, 1, 'the rotation exemption names exactly one rename');
@@ -4616,7 +4640,8 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
       // `isAbsolute`; the sentence names the variable.
       // EIGHT: that refusal compares the NAME it was given with the literal, to say a key may be among the files an
       // earlier version left under the working directory. A name, never the value.
-      SAIHM_HOME: 8,
+      // TEN (0.19.0): the same test and sentence once more, for a key from before that goes to its usual place.
+      SAIHM_HOME: 10,
       // FOUR: the helper's declaration and its three readers - defaultIdentityPath, identityHomeName and
       // keyShapedHomeRefusal. The first builds the key path; the other two only test whether it is set.
       saihmHomeSetting: 4,
@@ -4718,6 +4743,10 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
     'join-settings.ts': {},
     // {} - the tool argument mapping reads no variable.
     'signed-text.ts': {},
+    'start-fetch.ts': {},
+    'start-signin.ts': {},
+    // ONE (0.19.0): the local whose path goes through `safePathField` one line down.
+    'start.ts': { identityKeyFile: 6, SAIHM_HOME: 1 }, // one is fenced where it is shown; the others ask whether it is a file, the default one or there; the setting is only asked for a value
     'tool-input.ts': {},
     // {} - the warm-start module reads no variable itself; its root comes from the erasure feed's resolver.
     'warm-start.ts': {},
@@ -4771,7 +4800,8 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
       // goes into a file's name there and is rendered nowhere.
       // SEVENTEEN (0.18.0): and what `identity-record --create` says of who can read the key it wrote asks `readBy` with that
       // path, twice: it picks one of two fixed sentences and renders nothing of it.
-      keyPath: 17,
+      // NINETEEN (0.19.0): and `start` hands the path of a key it made to `writeJoinSettings`, after a test for null, as a join does.
+      keyPath: 19,
     },
   };
   // `seedOf` is defined once, at module scope, with the widening and the residual it carries.
@@ -4891,7 +4921,7 @@ test('EVERY occurrence of a caller-chosen value is ENUMERATED - no syntax gate t
   // server.ts: 1 (0.16.0) - `add-client` names the settings it wrote by their NAMES (the keys of the map it built from a
   // closed list of SAIHM_* names), never a value, and those to set by hand (0.18.0). For the others add-client.ts gives the names (0.18.0).
   // THREE (0.18.0): whether a join has set anything yet is asked of the number of names in its answer, which is nowhere rendered.
-  const ANON: Record<string, number> = { 'add-client.ts': 8, 'server.ts': 3, 'change-feed.ts': 1, 'client.ts': 6, 'plan-file.ts': 1, 'record-file.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 4, 'tool-input.ts': 1 };
+  const ANON: Record<string, number> = { 'start.ts': 1, /* 0.19.0: Codex CLI's settings as words of its own command, shown only where each is plain */ 'add-client.ts': 10, /* +2 (0.19.0): Claude Code's entries for one folder, looked through for one that names a key; and its plugins, for SAIHM's own, by name */ 'server.ts': 3, 'change-feed.ts': 1, 'client.ts': 6, 'plan-file.ts': 1, 'record-file.ts': 1, 'session-token-file.ts': 1, 'share-events.ts': 4, 'tool-input.ts': 1 };
   // ...and resolved to the BINDING, not the spelling at the call site. Matching the call site's
   // text closed `const { entries } = Object;` and left `const { entries: pairs } = Object;` open -
   // measured green, which is this round's whole lesson landing on the fix for this round's finding.
@@ -6024,7 +6054,7 @@ test('a fenced value is never rendered INSIDE a delimiter it could close', () =>
   // of its own and with that line at the end of the refusal (+2), and what `export-memories` could not remove (+1). Each path stands
   // after a colon or `as `, and ends its line.
   // +1 (0.18.0): the file beside an export that another run may be writing, or that this account cannot remove; its path ends the line.
-  const EXAMINED_SPANS_PIN = 196; // +2 (0.18.0): `readBy(made.keyPath)`, twice, after the path of a key just made: a fixed sentence;// +2 (0.18.0): the older version that an entry pins, named twice in what add-client says of saving;// +7 (0.18.0): the ids of memories that a search could not open, and beside them of those that came older than this device has seen, each after a colon and seen by both arms, and the older version that an entry pins, named twice; +1 (0.18.0): the third id that the question before an erase names, in quotes; +9 (0.18.0), listed in both trees: the settings file changed by hand, seen by both arms; the setting that names the key in use, the words around it, and the three places that sentence is shown; the agent ID of a key in VS Code's own file, and what kind of thing it has - none inside a delimiter; // +4 (0.18.0), listed in both trees: twelve more - saihm_status's version and the agent ID of another key here, each seen by both arms, the paths of an earlier copy, of VS Code's own file, of a record that is there already and of the file of all memories, two Node error codes, and add-client's fixed words on a key that was there - and eight fewer - its R and M, each seen by both arms, a plan name and a tier no longer repeated, a record's path fenced once more plainly, and an error's code, seen by one arm now - none inside a delimiter;// +7 (0.17.0), listed in both trees: the list of first lines' row, id and number, its row not loaded here, the same two seen by both arms, its share count, its cursor and its joined lines, none inside a delimiter; minus one pointer line, seen by both arms, since three places now share one;// +2 (0.17.0), one new value seen by both arms: saihm_status's longest-memory line, a template in a `+` chain, inside no delimiter;// -1 (0.16.0): the printed codex mcp add command is gone;// +1 (0.16.0): the --create record-write failure's agent ID;// +5 (0.16.0): add-client's Codex CLI file that is there already, its path in a `+` chain, and the command and env line, one template each; its link to nothing, the path in a template; identity-record --create's FILE it could not create, the error code; +1 (0.16.0): identity-record --create's line for a key it could not mark, its path through safePathField; +2 (0.16.0): saihm_status's Enterprise plan period end, a template in a `+` chain; +2 (0.16.0): add-client's file and backup lines, one template each; +2 (0.16.0): a join's plan answer and identity-record --create's key line, one template each; +2 (0.16.0): saihm_status's old-recall-copy line, a template in a `+` chain; +5 (0.15.0): the fenced spans of saihm_status's local plan line and plan note
+  const EXAMINED_SPANS_PIN = 217; // +8 (0.19.0), all in start.ts: where a key from before lies, its usual place, the file that keeps the one it replaces, the place in Downloads and the settings file of Codex CLI; +1 (0.19.0): whether the key is a file, for the word that `start` uses for it: nothing of its path; +1 (0.19.0): where the copy of a settings file as it was lies, in `start`; +3 (0.19.0): the key file of an app and the place of a saved key, in what `start` says of a key from before; and its words for a refusal, where the service's own stand inside the sentence around them; +8 (0.19.0), all in start.ts: the key's path, an app's settings file (twice) and the copy of one, two errors, the service's own word at the end of its line, and the link on a line of its own;// +2 (0.18.0): `readBy(made.keyPath)`, twice, after the path of a key just made: a fixed sentence;// +2 (0.18.0): the older version that an entry pins, named twice in what add-client says of saving;// +7 (0.18.0): the ids of memories that a search could not open, and beside them of those that came older than this device has seen, each after a colon and seen by both arms, and the older version that an entry pins, named twice; +1 (0.18.0): the third id that the question before an erase names, in quotes; +9 (0.18.0), listed in both trees: the settings file changed by hand, seen by both arms; the setting that names the key in use, the words around it, and the three places that sentence is shown; the agent ID of a key in VS Code's own file, and what kind of thing it has - none inside a delimiter; // +4 (0.18.0), listed in both trees: twelve more - saihm_status's version and the agent ID of another key here, each seen by both arms, the paths of an earlier copy, of VS Code's own file, of a record that is there already and of the file of all memories, two Node error codes, and add-client's fixed words on a key that was there - and eight fewer - its R and M, each seen by both arms, a plan name and a tier no longer repeated, a record's path fenced once more plainly, and an error's code, seen by one arm now - none inside a delimiter;// +7 (0.17.0), listed in both trees: the list of first lines' row, id and number, its row not loaded here, the same two seen by both arms, its share count, its cursor and its joined lines, none inside a delimiter; minus one pointer line, seen by both arms, since three places now share one;// +2 (0.17.0), one new value seen by both arms: saihm_status's longest-memory line, a template in a `+` chain, inside no delimiter;// -1 (0.16.0): the printed codex mcp add command is gone;// +1 (0.16.0): the --create record-write failure's agent ID;// +5 (0.16.0): add-client's Codex CLI file that is there already, its path in a `+` chain, and the command and env line, one template each; its link to nothing, the path in a template; identity-record --create's FILE it could not create, the error code; +1 (0.16.0): identity-record --create's line for a key it could not mark, its path through safePathField; +2 (0.16.0): saihm_status's Enterprise plan period end, a template in a `+` chain; +2 (0.16.0): add-client's file and backup lines, one template each; +2 (0.16.0): a join's plan answer and identity-record --create's key line, one template each; +2 (0.16.0): saihm_status's old-recall-copy line, a template in a `+` chain; +5 (0.15.0): the fenced spans of saihm_status's local plan line and plan note
   let examinedSpans = 0;
   // The fence guarantees what a value cannot CONTAIN. It guarantees nothing about what a sentence
   // wraps it in, and those are different questions: `Using your existing memory key (<path>).`

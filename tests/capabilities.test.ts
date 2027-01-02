@@ -18,6 +18,8 @@ const DOC = readFileSync(join(ROOT, 'CAPABILITIES.md'), 'utf8');
 const LEFT_OUT: Readonly<Record<string, string>> = {
   'saihm_status output bfsi': 'an internal score, not for decisions',
   'setting SAIHM_SWEEP_STALE_TEMPS': 'off until its cleanup of leftover temporary files is proven in the field',
+  'setting SUDO_COMMAND': 'left in the environment by sudo; nobody sets it for SAIHM',
+  'setting SUDO_UID': 'left in the environment by sudo; nobody sets it for SAIHM',
   'method planBeforeJoin': "a step of the join's own, before it starts the free activation",
   'method markUpgradePending': "a step of the upgrade command's own, after it prints the link",
 };

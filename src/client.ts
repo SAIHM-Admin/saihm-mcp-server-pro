@@ -158,7 +158,7 @@ import {
   type WarmStartSnapshot,
 } from './warm-start.js';
 import { FileFeedStore, feedStatePath } from './feed-state-file.js';
-import { FileLease, LOCK_STALE_MS, replaceFile, whenLetGo, withFileLock } from './file-lock.js';
+import { FileLease, LOCK_STALE_MS, removeFile, replaceFile, whenLetGo, withFileLock } from './file-lock.js';
 import {
   Load,
   MAX_STEP_IDS,
@@ -922,6 +922,17 @@ export class SaihmEndpointError extends Error {
     this.name = 'SaihmEndpointError';
   }
 }
+
+/**
+ * The endpoint's refusal of an identity with no free memory yet: what a join waiting for approval looks like from a tool.
+ * Also `plan_inactive` (0.15.0 review 2): once a plan lapses on a key with no free plan, the client says every later
+ * refusal of the free plan that way, and a free join started since in this process is then what waits; read as the
+ * join, the memory tools give its link and code and stop signing in, as they do for the refusal's own words.
+ */
+export const refusedForNoEntitlement = (e: unknown): boolean =>
+  e instanceof SaihmEndpointError &&
+  e.status === 401 &&
+  ((e.code === 'verification_failed' && e.message.includes(': no_free_entitlement)')) || e.code === 'plan_inactive');
 
 /**
  * A configuration error whose MESSAGE names a value the caller has to go and act on.
@@ -3549,6 +3560,11 @@ export function displayableKeyPath(v: string): string | null {
   return looksLikeIdentitySecret(v) || pathHoldsIdentitySecret(v) ? null : v;
 }
 
+/** A path under SAIHM_HOME as a reply may show it: withheld, as every key-file setting is, when it has the shape of a key. */
+export function shownPath(p: string, what = 'the key file'): string {
+  return displayableKeyPath(p) ?? `${what} (its path has the shape of a key, so it is not shown)`;
+}
+
 /**
  * Whether {@link ensureSelfJoinIdentityEnv} would CREATE a key if called now. The join gates ask
  * this before calling it, and it reads the same variables in the same order, so the question asked
@@ -3923,6 +3939,80 @@ function publishWithoutReplacing(tmp: string, target: string): boolean {
   } catch (e) {
     if (nodeErrorCode(e) === 'EEXIST') return false;
     throw e;
+  }
+}
+
+/**
+ * Put a copy of the key in `file` in its usual place (0.19.0), for a person who uses one from before: what runs without a setting
+ * then finds it there. A key that stands there is never lost: its file goes on under another name beside it, `kept`.
+ */
+export function putKeyInPlace(file: string): { readonly kept: string | undefined } {
+  const place = defaultIdentityPath();
+  // As for a new key: never under a folder whose path is a secret, nor under one that counts from where this runs.
+  if (pathHoldsIdentitySecret(place)) throw new SaihmConfigError(keyShapedHomeRefusal('join'), 'path');
+  if (relativeDirSetting(['SAIHM_HOME']) !== null) throw new SaihmConfigError(relativeDirRefusal('SAIHM_HOME', 'join again'), 'path');
+  let kept: string | undefined;
+  try {
+    const key = readFileSync(file, 'utf-8').trim();
+    if (!/^(?:[0-9a-f]{2}){32,}$/.test(key)) throw new SaihmConfigError('that file holds no SAIHM key', 'path');
+    mkdirSync(dirname(place), { recursive: true, mode: 0o700 });
+    if (existsSync(place)) {
+      if (readFileSync(place, 'utf-8').trim() === key) return { kept };
+      for (let n = 1; kept === undefined; n++) {
+        const name = `${place}.before${n === 1 ? '' : `-${n}`}`;
+        if (publishWithoutReplacing(place, name)) kept = name;
+      }
+    }
+    const tmp = `${place}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, key, { mode: 0o600, flag: 'wx' });
+    if (kept !== undefined) {
+      try {
+        replaceFile(tmp, place); // the one there has its other name by now, and no moment is without a key
+      } catch (e) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+          /* it stays beside the key, for this user alone */
+        }
+        throw e;
+      }
+    } else {
+      try {
+        if (!publishWithoutReplacing(tmp, place)) throw new SaihmConfigError('another program made a key there just now', 'path');
+      } finally {
+        removeFile(tmp); // where another program holds it, it stays beside the key, for this user alone: the key is in its place
+      }
+    }
+  } catch (e) {
+    throw markPathBearing(e);
+  }
+  return { kept };
+}
+
+/** The folder that browsers save to (0.19.0). On a Linux desktop it goes by its name in the language of the desktop, which says so in a file. */
+export function downloadsFolder(): string {
+  if (process.platform === 'linux') {
+    try {
+      const said = /^\s*XDG_DOWNLOAD_DIR="(\$HOME)?(\/[^"\n]+)"/m.exec(readFileSync(pathJoin(process.env.XDG_CONFIG_HOME || pathJoin(homedir(), '.config'), 'user-dirs.dirs'), 'utf-8'));
+      if (said !== null) return pathJoin(said[1] === undefined ? '/' : homedir(), said[2]!);
+    } catch {
+      // no such file: the folder has its usual name
+    }
+  }
+  return pathJoin(homedir(), 'Downloads');
+}
+
+/**
+ * The key that somebody saved from SAIHM's sign-up page, or brought from another computer (0.19.0): a file of its name and size in
+ * their Downloads folder. It is not read here: macOS shows a window when a program reads there, so the person is asked first.
+ */
+export function downloadedKeyFile(): string | undefined {
+  const file = pathJoin(downloadsFolder(), 'free-identity.key');
+  try {
+    const s = statSync(file);
+    return s.isFile() && s.size >= 64 && s.size <= 1026 ? file : undefined; // the key alone, or with the end of a line; one that somebody made can be longer than ours
+  } catch {
+    return undefined;
   }
 }
 
@@ -7816,6 +7906,33 @@ export class SaihmProClient {
       }
       await sleep(pollMs);
     }
+  }
+
+  /**
+   * The free start with a Google or Microsoft account (0.19.0), which signs in on SAIHM's own page in a browser. `signIn` is given
+   * the site of that page and the number that this key signed, has the person sign in there for that number, and answers the
+   * provider's ID token, or undefined where none came. The service takes a token only with the number it was made for, so the
+   * same signed number goes with it.
+   *
+   * Answers undefined where `signIn` did; else whether the free plan is on this key now, and the service's own word where it is
+   * not: `already_granted`, that account has it on another key; `nonce_stale`, the number ran out while the person signed in.
+   * The token is sent once and kept nowhere.
+   */
+  async claimFreeEntitlement(
+    provider: 'google' | 'microsoft',
+    signIn: (at: { readonly site: string; readonly nonce: string }) => Promise<string | undefined>,
+  ): Promise<{ readonly active: true } | { readonly active: false; readonly why: string } | undefined> {
+    const signed = await this.signedNumber('free-start');
+    const idToken = await signIn({ site: originOf(this.onboardBase), nonce: signed.nonce });
+    if (idToken === undefined) return undefined;
+    const claim = await this.onboardFetch<{ ok?: unknown; status?: unknown; reason?: unknown } | null>(this.onboardBase + '/api/free/claim', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider, idToken, pubkey: toHex(this.identity.mldsaPubKey), ...signed }),
+    });
+    if (claim?.ok === true) return { active: true };
+    const why = claim?.status === 'nonce_stale' ? claim.status : claim?.reason;
+    return { active: false, why: typeof why === 'string' && why !== '' ? why.slice(0, MAX_ERROR_CODE_CHARS) : 'no reason given' };
   }
 
   /** Onboard-path HTTP with the same timeout + body-cap + typed-error discipline as `doCall`. */

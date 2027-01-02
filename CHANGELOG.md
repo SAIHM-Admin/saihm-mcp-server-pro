@@ -2,6 +2,35 @@
 
 All notable changes to `@saihm/mcp-server-pro` are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.19.0] — 2027-01-02
+
+One command now does the whole start: you sign in once, SAIHM goes into your AI apps, and your
+first memory is saved and read back. Everything else works as in 0.18.0. No tool added or removed.
+
+If you have SAIHM already, there is nothing to do: the README's
+[How to update](./README.md#how-to-update) says how new versions arrive.
+
+### Added
+- **The whole start in one command.** `npx -y --engine-strict @saihm/mcp-server-pro@latest start`,
+  in your own terminal, makes your key, signs you in, adds SAIHM to the AI apps it finds on your
+  computer after your yes, and saves a first memory and reads it back. Stopped halfway, it goes on
+  from there when you run it again, with the same key
+  ([more](./REFERENCE.md#the-one-command-start)).
+- **Google and Microsoft in the terminal, too.** `start` opens saihm.net in your browser for the
+  sign-in, and the page hands it back to the command on your computer. Your key stays there.
+  GitHub works as before, from any device.
+- **Your key from before, and a second computer.** `start` asks whether to use a key that an AI app
+  of yours names, or that lies in your Downloads folder, and puts it in its place. So one memory
+  reaches a second computer by one file and one command. No key is ever written over
+  ([more](./REFERENCE.md#the-one-command-start)).
+- **For programs: `claimFreeEntitlement`.** A program that uses this package as a library can start
+  the free memory with a Google or Microsoft account
+  ([all methods](./CAPABILITIES.md#build-with-the-library)).
+
+### Changed
+- **The README begins with `start`.** `free-join`, `add-client` and the start in the browser stay,
+  and do what they did.
+
 ## [0.18.0] — 2026-12-28
 
 Thousands of memories now load on a new device, step by step. One command saves all your
@@ -2745,6 +2774,7 @@ Initial public release.
 - API: `remember`, `recall`, `recallOne`, `forget`, `status`, `share`, `revokeShare`; `bootFromEnv()`; getters `agentIdHash`, `identityRecord`.
 - Endpoint hardening (HTTPS-only; loopback `http` permitted for local dev), signed monotonic anti-replay sequencing with optional mode-600 persistence, and a fully typed `SaihmEndpointError` surface.
 
+[0.19.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.19.0
 [0.18.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.18.0
 [0.17.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.17.0
 [0.16.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.16.0
@@ -2785,4 +2815,4 @@ Initial public release.
 [0.1.5]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.5
 [0.1.3]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.3
 [0.1.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.0
-[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.19.0...HEAD

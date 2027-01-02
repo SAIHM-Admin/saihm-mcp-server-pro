@@ -32,18 +32,20 @@ const OTHER_FILES = new Set([
   'recall.<id>.json', // the copy versions before 0.16.0 wrote: this one only deletes it
   // The settings files of the AI clients add-client writes to.
   '.claude.json', '.config.json', 'claude_desktop_config.json', 'mcp.json', 'config.toml', 'settings.json', 'mcp_config.json', 'mcp-config.json', 'cline_mcp_settings.json',
+  'user-dirs.dirs', // a Linux desktop's own, read for the name of its Downloads folder
+  'installed_plugins.json', // Claude Code's own, read for SAIHM's plugin
 ]);
 
 /** Folder names the source joins into a path. */
 const FOLDERS = new Set([
   '..', '.saihm', 'exports', 'tenants', 'warm-start',
-  '.claude', '.cline', '.codex', '.config', '.copilot', '.cursor', '.gemini', 'AppData', 'Application Support', 'Claude', 'Code', 'Library', 'Roaming', 'User', 'config', 'data', 'settings',
+  '.claude', '.cline', '.codex', '.config', '.copilot', '.cursor', '.gemini', 'antigravity-cli', 'tmp', 'Downloads', 'AppData', 'Application Support', 'Claude', 'Code', 'Library', 'Roaming', 'User', 'config', 'data', 'plugins', 'settings',
 ]);
 
 /** Endings of a file beside another one: there while that one is written or loaded, its earlier lines, or add-client's copy of a settings file. */
 const BESIDE = new Set(['load', 'lock', 'tmp', 'saihm-lock', 'saihm-tmp', '1', 'saihm-backup']);
 
-const FILE_NAME = /^\.?[A-Za-z][\w-]*(?:[.-](?:<[a-z]+>|[\w-]+))*\.(?:bin|env|json|key|lock|ndjson|pending|toml|txt)(?:\.\d)?$/;
+const FILE_NAME = /^\.?[A-Za-z][\w-]*(?:[.-](?:<[a-z]+>|[\w-]+))*\.(?:bin|env|json|key|lock|ndjson|pending|toml|dirs|txt)(?:\.\d)?$/;
 
 const sorted = (names) => [...new Set(names)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 

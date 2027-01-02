@@ -1,6 +1,6 @@
 # SAIHM capabilities
 
-What `@saihm/mcp-server-pro` 0.18.0 offers, by what you want to do, with the exact names. The
+What `@saihm/mcp-server-pro` 0.19.0 offers, by what you want to do, with the exact names. The
 [reference](./REFERENCE.md) has more.
 
 An input or output belongs to the tool above it. SAIHM's files are in `SAIHM_HOME`, `~/.saihm` by
@@ -137,6 +137,7 @@ the terminal it runs in has your AI client's SAIHM settings
 |---|---|---|
 | tool | `saihm_join` | Starts your free memory, with one approval in a browser |
 | input | `newIdentity` | True once you have said that you want a new, empty memory |
+| command | `start` | Sets SAIHM up in one run, at your terminal: you sign in once with Google, Microsoft or GitHub, it adds SAIHM to the AI apps it finds on this computer after your yes, and it saves a first memory and reads it back. A key you have from before is offered first |
 | command | `free-join` | Starts your free memory from a terminal |
 | command | `upgrade` | Prints a checkout link for the key you have: `PRO` or `PRO_FAST`, also to renew a plan that ended. With an agent ID, or its first 16 characters, after the plan, it creates no checkout for another key |
 | command | `join` | Prints a checkout link for the plan your settings name |
@@ -151,7 +152,7 @@ the terminal it runs in has your AI client's SAIHM settings
 | setting | `SAIHM_SESSION_CACHE` | `0` keeps no sign-in between sessions |
 | setting | `SAIHM_OLD_SIGN_IN_ADDRESS` | The one address where SAIHM signs in and erases as versions before 0.18.0 did: a test server, or a company's own gateway |
 | setting | `SAIHM_DISCOVERY_SOURCE` | A word for where you found SAIHM, sent when it signs in |
-| file | `free-identity.key` | Your key. Back it up: it is the only one |
+| file | `free-identity.key` | Your key. Back it up: it is the only one. When `start` puts another of your keys in its place, after your yes, this one is kept beside it, with ".before" at the end of its name |
 | file | `join-settings.json` | What the join that made this key set for every app here that uses it and does not say so itself: `SAIHM_AUTO_SAVE` and `SAIHM_ERASE_CONFIRM`. Yours to edit |
 | file | `identity-<id>-<time>.env` | What `export-identity` writes, in the `exports` folder |
 | file | `plan.<id>.json`, `signin.<id>.json` | The plan SAIHM found, and the sign-in kept for the next session |
@@ -176,6 +177,7 @@ the terminal it runs in has your AI client's SAIHM settings
 | setting | `SAIHM_EPHEMERAL_HOME` | `1` says that the home folder is temporary, or that later jobs can reach it; `0` says that it is kept and yours alone |
 | setting | `CLAUDE_CODE_REMOTE`, `GITHUB_ACTIONS`, `CI`, `JENKINS_URL`, `BUILD_ID`, `TF_BUILD`, `TEAMCITY_VERSION`, `CODEBUILD_BUILD_ARN`, `BUILDER_OUTPUT`, `bamboo_planKey` | Set by the host: they say the same as `SAIHM_EPHEMERAL_HOME=1` (`JENKINS_URL` together with `BUILD_ID`) |
 | setting | `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `COPILOT_HOME`, `CLINE_MCP_SETTINGS_PATH`, `CLINE_DATA_DIR`, `CLINE_DIR`, `XDG_CONFIG_HOME`, `APPDATA` | Where `add-client` finds a client's settings, when they are set |
+| setting | `SSH_CONNECTION`, `SSH_TTY`, `DISPLAY`, `WAYLAND_DISPLAY`, `WSL_DISTRO_NAME`, `SystemRoot`, `PATH`, `npm_execpath` | Set by the system and by npm: by them `start` knows whether this computer has a browser to open for you, where Windows is, whether your terminal knows the command `codex`, and how to get SAIHM ready for the first start of your apps |
 
 ## Keep a program's state
 
@@ -226,6 +228,7 @@ A program beside your agent can keep an encrypted snapshot of its state
 | method | `startShareEvents`, `shareStates`, `stopShareEvents` | Follow shares, as `SAIHM_EVENTS=1` does |
 | method | `warmStartOffer`, `warmStartPut`, `warmStartLatest`, `warmStartList`, `warmStartDelete` | Snapshots held in memory, with no file |
 | method | `acquireFreeEntitlement` | Starts the free memory, and gives your program the link and code to show |
+| method | `claimFreeEntitlement` | Starts the free memory with a Google or Microsoft account that signs in on SAIHM's page, and gives your program the site and the number for that |
 | method | `requestUpgradeUrl`, `requestCheckoutUrl` | The checkout link of `upgrade` or `join` |
 | method | `plan`, `allowance`, `enterprisePlan`, `maxMemoryBytes`, `oldRecallCopy`, `seqStateDegraded`, `seqStatePersisting`, `signsErases` | Values, not calls: what this client itself knows, for the status and for an erase. The last two say whether `seq.<id>.json` is still written, and whether an erase names one version of a memory |
 | method | `governancePropose`, `governanceVote` | Reserved, as the tools are |

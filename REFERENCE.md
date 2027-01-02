@@ -23,6 +23,55 @@ outputs, commands, settings, files, library methods and error codes.
 
 ## Joining in detail
 
+### The one-command start
+
+`npx -y --engine-strict @saihm/mcp-server-pro@latest start` (0.19.0 or later) is for a person at a
+terminal. It takes the same steps as `free-join` and `add-client`, one after the other:
+
+1. **The sign-in.** You choose Google, Microsoft or GitHub. Your key is made first, on this
+   computer: `free-identity.key` in `~/.saihm`, or in your `SAIHM_HOME`. For Google and
+   Microsoft, your browser opens <https://saihm.net/free>, where you sign in. The page hands the
+   sign-in back to the command on the same computer (at `127.0.0.1`, which no other computer
+   reaches), for up to 15 minutes. For GitHub, you approve a code on any device. Your key is no
+   part of any of this, and the sign-in is used once.
+2. **Your AI apps.** It looks for the folders that the apps make for themselves, names the ones
+   it finds, and adds SAIHM to them after your yes, as `add-client` does. An app that has SAIHM
+   already keeps its settings, and its key if it names one itself: an app with another key has a
+   memory of its own. Claude Code that has the SAIHM plugin for all your projects has SAIHM already, and
+   gets no second one. For Codex CLI with a settings file of its own, it shows the one command
+   that adds SAIHM there, or the lines to paste where that command is not known. npm also
+   fetches SAIHM for your apps now, so that their first start doesn't wait for a download. The
+   command waits for that at its end, for a minute and a half at most. This goes on if you leave,
+   and where an earlier try was cut short, it mends that.
+3. **Your first memory.** One line that says when SAIHM was set up, and for which apps. It is
+   saved and read back, and counts toward your allowance like any other.
+
+**A key from before.** If there is no key in that place, or one whose memory is not active yet,
+`start` first asks whether to use one that you have: each key file that one of your AI apps
+names, and `free-identity.key` in your Downloads folder (that one first if you put it there
+last), until one has an active memory. Say yes to the one in Downloads only if it is your own: a
+web page can put a file there, and anyone else who has that key can read what you save. After
+your yes, a copy of it goes to the usual place, so that every app and every command finds it
+there. No key is ever lost: one that stood there is kept beside it, with `.before` at the end of
+its name.
+
+**A second computer.** Run the command there, too. Before the sign-in, it says where to put a
+copy of the key that you have: under the name `free-identity.key`, in your Downloads folder. Run
+the command again, and both computers share one memory. A computer whose SAIHM already has a
+memory of its own goes on with that one.
+
+**Run it again at any time.** Where the memory is active already, there is no sign-in, and a
+first memory is saved only if there is none yet: it offers the AI apps again. So it also adds
+SAIHM to an app that you install later.
+
+**Where there is no browser** for the command to open (over SSH, or on a Linux without a desktop),
+it offers GitHub alone, which works from any device. **Without a terminal** (a script, a pipe, an
+agent's shell) it does nothing and ends with exit code 2: an agent uses `free-join`, or the tool
+`saihm_join`. It ends with 0 when it came to its end, and with 1 when you stopped it, or the
+sign-in or the first memory failed. The last lines say what is done by then.
+
+### Other joins
+
 No GitHub account, or a new one, or one with nothing public on it? Start at
 <https://saihm.net/free> instead. It signs you in with Google or Microsoft, in the
 browser, and then gives you your key and the steps to connect your assistant. Keep the
@@ -464,7 +513,7 @@ changed.
 
 ## Commands you run in a terminal
 
-`add-client`, `export-identity`, `export-memories`, `identity-record`, `join` and `upgrade`
+`add-client`, `export-identity`, `export-memories`, `identity-record`, `join`, `start` and `upgrade`
 act on one key: the one a server started from that terminal would use. That is the key in
 `~/.saihm`, unless `SAIHM_*` settings in the terminal name another. Your AI client may use
 another key: the configuration the [join page](https://saihm.net/join) gives you holds its key. So when
