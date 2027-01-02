@@ -1,6 +1,6 @@
 {
   "name": "@saihm/mcp-server-pro",
-  "version": "0.19.0",
+  "version": "0.19.1",
   "mcpName": "io.github.SAIHM-Admin/saihm-mcp-server-pro",
   "description": "SAIHM is a memory service for AI agents that encrypts each memory on the machine where the agent runs. It starts free: ask your agent to \"Add SAIHM\", or connect it to your company's Enterprise plan.",
   "type": "module",

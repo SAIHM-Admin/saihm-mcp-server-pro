@@ -58,7 +58,8 @@ which can take a minute before anything appears. Then you answer two questions:
 1. **Sign in with Google, Microsoft or GitHub?** You do it once, to confirm that you're a real
    person. Your key is made on your computer and stays there.
 2. **Add SAIHM to your AI apps?** It names the ones it finds: Claude Code, Claude Desktop, Cursor,
-   VS Code with GitHub Copilot, GitHub Copilot CLI, Codex CLI, Gemini CLI, Antigravity CLI and Cline.
+   VS Code with GitHub Copilot, GitHub Copilot CLI, Codex CLI, the ChatGPT desktop app, Gemini CLI,
+   Antigravity CLI and Cline.
 
 It ends by saving a first memory and showing it to you. Restart your AI app and say
 **"Recall my SAIHM memories."** You're running.
@@ -250,7 +251,8 @@ install Node.js first. If the tools don't appear the first time, run
 
 ### Codex CLI (OpenAI)
 
-Add this to `~/.codex/config.toml`, or to a project's `.codex/config.toml`:
+Add this to `~/.codex/config.toml`, which the ChatGPT desktop app reads, too, or to a project's
+`.codex/config.toml`:
 
 ```toml
 [mcp_servers.saihm]
@@ -260,7 +262,8 @@ env = { SAIHM_ENDPOINT_URL = "https://saihm.net/mcp", SAIHM_ERASE_CONFIRM = "1",
 startup_timeout_sec = 60
 ```
 
-Check it with `codex mcp list`, or `/mcp` inside Codex.
+Check it with `codex mcp list`, or type `/mcp` in Codex CLI or the ChatGPT desktop app. In ChatGPT,
+use the desktop app: SAIHM runs on your own computer.
 
 ### OpenAI Agents SDK (Python)
 
@@ -421,7 +424,7 @@ allow SAIHM:
      ```
 
      VS Code's MCP server gallery installs SAIHM pinned to the current version and
-     without `-y`, for example `["npx", "@saihm/mcp-server-pro@0.19.0"]`. Copilot matches
+     without `-y`, for example `["npx", "@saihm/mcp-server-pro@0.19.1"]`. Copilot matches
      the command and each argument exactly, so list each form your users run.
    - In a list without command entries, add `{ "serverName": "saihm" }`, and have your
      users add SAIHM with this README's setup blocks, which give it that name. A copy

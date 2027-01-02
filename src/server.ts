@@ -4929,7 +4929,13 @@ async function runStart(): Promise<void> {
   }
   const [{ start }, { browserHere, fetchForApps, openLink }] = [await import('./start.js'), await import('./start-signin.js')];
   const left = new AbortController();
-  process.once('SIGINT', () => left.abort()); // a second one ends this at once
+  // npx hands the terminal's Ctrl-C on, so one press comes twice: the first ends this with its last words, and only a later press ends it at once.
+  let pressed = 0;
+  process.on('SIGINT', () => {
+    if (pressed > 0 && performance.now() - pressed > 500) process.exit(130);
+    pressed ||= performance.now();
+    left.abort();
+  });
   const code = await start({
     ask: async (question) => {
       process.stdin.ref(); // an answer before this one let go of it

@@ -38,8 +38,8 @@ terminal. It takes the same steps as `free-join` and `add-client`, one after the
    it finds, and adds SAIHM to them after your yes, as `add-client` does. An app that has SAIHM
    already keeps its settings, and its key if it names one itself: an app with another key has a
    memory of its own. Claude Code that has the SAIHM plugin for all your projects has SAIHM already, and
-   gets no second one. For Codex CLI with a settings file of its own, it shows the one command
-   that adds SAIHM there, or the lines to paste where that command is not known. npm also
+   gets no second one. Codex CLI and the ChatGPT desktop app share one settings file, which it
+   never changes once it is there: it shows you one line that adds SAIHM to it, or the lines to paste. npm also
    fetches SAIHM for your apps now, so that their first start doesn't wait for a download. The
    command waits for that at its end, for a minute and a half at most. This goes on if you leave,
    and where an earlier try was cut short, it mends that.
@@ -202,6 +202,9 @@ next one. A project's `.codex/config.toml` is read only once you trust the proje
 to pass another from your shell, such as `HTTPS_PROXY`, name it in
 `env_vars = ["HTTPS_PROXY"]`. Check with `codex mcp list`, or `/mcp` inside Codex.
 
+The ChatGPT desktop app reads `~/.codex/config.toml`, too, so one entry serves both. Restart the app
+after a change, and type `/mcp` in a chat to see its servers.
+
 ### OpenAI Agents SDK (Python)
 
 The SDK waits 5 seconds for each server reply by default, too short for the first `npx`
@@ -289,7 +292,7 @@ nothing. `CLIENT` is one of these, and the entry goes in that client's user sett
 | `claude` | Claude Code | `~/.claude.json`, or `.config.json` in `~/.claude` where an older Claude Code left one (either in `CLAUDE_CONFIG_DIR` when that is set) |
 | `claude-desktop` | Claude Desktop | `claude_desktop_config.json` in `~/Library/Application Support/Claude` (macOS), `%APPDATA%\Claude` (Windows) or `~/.config/Claude` (Linux; `$XDG_CONFIG_HOME/Claude` when that is set) |
 | `cursor` | Cursor | `~/.cursor/mcp.json` |
-| `codex` | Codex CLI | `~/.codex/config.toml` (in `CODEX_HOME` when that is set) |
+| `codex` | Codex CLI, and the ChatGPT desktop app | `~/.codex/config.toml` (in `CODEX_HOME` when that is set) |
 | `gemini` | Gemini CLI | `~/.gemini/settings.json` (`$GEMINI_CLI_HOME/.gemini/settings.json` when that is set) |
 | `antigravity` | Antigravity CLI | `~/.gemini/config/mcp_config.json` |
 | `copilot` | GitHub Copilot, in VS Code and in its CLI | `~/.copilot/mcp-config.json` (in `COPILOT_HOME` when that is set) |

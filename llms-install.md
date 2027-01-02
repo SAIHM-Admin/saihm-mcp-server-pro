@@ -42,8 +42,9 @@ discretion):
   Code starts from.
 - **Claude Desktop:** `claude_desktop_config.json` (Settings > Developer > Edit
   Config), the entry below without `timeout`.
-- **Codex CLI:** `~/.codex/config.toml`, a `[mcp_servers.saihm]` table with
-  `command`, `args`, `env` and `startup_timeout_sec = 60` (the default is 10).
+- **Codex CLI and the ChatGPT desktop app:** `~/.codex/config.toml`, which both read, a
+  `[mcp_servers.saihm]` table with `command`, `args`, `env` and `startup_timeout_sec = 60`
+  (the default is 10).
 - **OpenAI Agents SDK:** `MCPServerStdio(name="saihm", params={"command": "npx",
   "args": ["-y", "@saihm/mcp-server-pro"], "env": {...}},
   client_session_timeout_seconds=60)` (the default is 5).

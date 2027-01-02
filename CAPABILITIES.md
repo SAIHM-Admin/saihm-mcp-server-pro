@@ -1,6 +1,6 @@
 # SAIHM capabilities
 
-What `@saihm/mcp-server-pro` 0.19.0 offers, by what you want to do, with the exact names. The
+What `@saihm/mcp-server-pro` 0.19.1 offers, by what you want to do, with the exact names. The
 [reference](./REFERENCE.md) has more.
 
 An input or output belongs to the tool above it. SAIHM's files are in `SAIHM_HOME`, `~/.saihm` by
@@ -166,7 +166,7 @@ the terminal it runs in has your AI client's SAIHM settings
 | Kind | Name | What it does |
 |---|---|---|
 | command | `add-client` | Adds SAIHM to another AI client on this computer, with the identity you already use, or says what to add. A new entry has SAIHM ask you before it erases a memory, where that client can show a question; one that is there keeps what it has |
-| client | `claude`, `claude-desktop`, `cursor`, `codex`, `gemini`, `antigravity`, `copilot`, `cline`, `vscode` | The clients `add-client` knows. VS Code reads the settings file of the Copilot CLI, so `vscode` and `copilot` write the same one |
+| client | `claude`, `claude-desktop`, `cursor`, `codex`, `gemini`, `antigravity`, `copilot`, `cline`, `vscode` | The clients `add-client` knows. VS Code reads the settings file of the Copilot CLI, so `vscode` and `copilot` write the same one. The ChatGPT desktop app reads Codex CLI's, so `codex` serves both |
 | command | `--version`, `-v` | Prints the version |
 | command | `--help`, `-h`, `help` | Lists the commands |
 | prompt | `saihm_session_bootstrap` | *Load SAIHM memory*: lists your memories at the start of a session, then reads the ones it needs |

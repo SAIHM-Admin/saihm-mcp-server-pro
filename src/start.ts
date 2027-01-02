@@ -11,9 +11,9 @@
  * What it needs of the world is handed in ({@link StartWith}): a test needs no terminal, no browser and no clock. Whatever comes
  * from outside is fenced where it goes into a line here. No key and no token is shown, and the state of a sign-in only in its link.
  */
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join as pathJoin, resolve as pathResolve } from 'node:path';
+import { delimiter, dirname, join as pathJoin, resolve as pathResolve } from 'node:path';
 import {
   ADD_CLIENT_NAMES,
   ADD_CLIENT_TITLES,
@@ -180,7 +180,8 @@ const pathSaid = (path: string, what: string): string => safePathField(shownPath
 /** An app after this run: whether SAIHM is `in` it, will be once its owner has run a line or pasted some, or is `not`; and what is true there then. */
 interface AppNow {
   readonly app: AddClientName;
-  readonly title: string;
+  /** What a person calls it: two names where two apps share its settings. */
+  readonly names: readonly string[];
   readonly is: 'in' | 'run' | 'paste' | 'not';
   readonly line: string;
   /** Undefined where its settings are not looked at: nothing is said of saving there. */
@@ -194,15 +195,54 @@ interface AppNow {
 const onPath = (program: string): boolean =>
   (process.env.PATH ?? '').split(delimiter).some((d) => d !== '' && ['', '.cmd', '.exe'].some((ending) => existsSync(pathJoin(d, program + ending))));
 
+/**
+ * What a person calls `app`. OpenAI's desktop app for ChatGPT reads Codex CLI's settings, and keeps a file of its own beside them from its
+ * first start on: who has it without the CLI knows it by no other name (0.19.1).
+ */
+function namesOf(app: AddClientName): readonly [string, ...string[]] {
+  const title = ADD_CLIENT_TITLES[app];
+  if (app !== 'codex' || !['.codex-global-state.json', '.codex-global-state.sqlite'].some((f) => existsSync(pathJoin(dirname(clientConfigPath(app)), f)))) return [title];
+  return onPath('codex') ? [title, 'ChatGPT'] : ['ChatGPT'];
+}
+
+/**
+ * One line for this person's shell that puts `table` at the end of `file` (0.19.1); undefined where a shell could read something into
+ * either. In single quotes none does, and no value has one (PowerShell takes the curly ones for the same). An empty line goes first: the last one of the file may have no end. Run
+ * twice, it adds once: with that table in it a second time, the app would read nothing of its file.
+ */
+function lineToAdd(file: string, table: string): string | undefined {
+  const lines = ['', ...table.trimEnd().split('\n')];
+  if (safePathField(file, MAX_PATH_FIELD_CHARS) !== file || [file, ...lines].some((l) => /['\u2018-\u201b]/.test(l))) return undefined;
+  const quoted = lines.map((l) => `'${l}'`);
+  return process.platform === 'win32'
+    ? `if (-not (Select-String -Quiet -LiteralPath '${file}' -Pattern saihm)) { Add-Content -LiteralPath '${file}' -Value ${quoted.join(', ')} }`
+    : `grep -qi saihm '${file}' || printf '%s\\n' ${quoted.join(' ')} >> '${file}'`;
+}
+
+/** Whether Codex CLI's settings file has its servers as `mcp_servers = { ... }`, as only a person writes it. */
+function serversInOneLine(): boolean {
+  try {
+    return /^[ \t]*(["']?)mcp_servers\1[ \t]*=/m.test(readFileSync(clientConfigPath('codex'), 'utf8'));
+  } catch {
+    return false; // there is no such file, or what it says was not known before either
+  }
+}
+
 /** What adding SAIHM to `app` came to, as one line; `add-client` says why not, and what to do then. */
 function appNow(app: AddClientName, did: Added): AppNow {
-  const title = ADD_CLIENT_TITLES[app];
-  const at = { app, title, saves: false, asks: false, apart: false } as const;
-  const not: AppNow = { ...at, is: 'not', line: `${title}: not added. To see why, and what to do${same()}: ${addClient(app)}` };
+  const names = namesOf(app);
+  const [[title], all] = [names, names.join(' and ')];
+  const at = { app, names, saves: false, asks: false, apart: false } as const;
+  const not: AppNow = { ...at, is: 'not', line: `${all}: not added. To see why, and what to do${same()}: ${addClient(app)}` };
   /** What is said of an app that keeps the key it names, and whether its memory is another one. */
   const kept = (shares: boolean | undefined): { readonly apart: boolean; readonly said: string[] } => ({
     apart: shares !== true,
-    said: shares === true ? [] : [shares === false ? `${title} keeps its own SAIHM key, so it has a memory of its own` : `${title} keeps the SAIHM key that it names itself`],
+    said:
+      shares === true
+        ? []
+        : names.length > 1
+          ? [shares === false ? `${all} keep their own SAIHM key, so they have a memory of their own` : `${all} keep the SAIHM key that they name themselves`]
+          : [shares === false ? `${title} keeps its own SAIHM key, so it has a memory of its own` : `${title} keeps the SAIHM key that it names itself`],
   });
   if (!('wrote' in did)) return not;
   const { wrote, oldEntry } = did;
@@ -214,28 +254,29 @@ function appNow(app: AddClientName, did: Added): AppNow {
     if (saihm === 'unsure' || (saihm === 'entry' && shares !== true && files.length === 0 && !closed)) return not;
     if (saihm === 'entry') {
       const { apart, said } = kept(shares);
-      return { ...at, saves: undefined, is: 'in', line: [`${title}: there already`, ...said, ...(off ? [`SAIHM is switched off there: write enabled = true in place of enabled = false under [mcp_servers.saihm] in ${pathSaid(clientConfigPath(app), 'its settings file')}`] : [])].join('\n    '), apart };
+      return { ...at, saves: undefined, is: 'in', line: [`${all}: there already`, ...said, ...(off ? [`SAIHM is switched off there: write enabled = true in place of enabled = false under [mcp_servers.saihm] in ${pathSaid(clientConfigPath(app), 'its settings file')}`] : [])].join('\n    '), apart };
     }
     // Shown only where the fence leaves the line with the settings as it is: what is pasted has to be exactly what runs.
     const settings = { ...did.env, ...did.named };
     const envLine = codexByHand(settings)?.envLine;
     if (envLine === undefined || safePathField(envLine, MAX_PATH_FIELD_CHARS) !== envLine) return not;
-    // Codex CLI's own command, where this terminal knows it and no shell reads anything into a value; else the lines for the file.
-    const words = Object.entries(settings).map(([name, value]) => `${name}=${value}`);
-    const plain = onPath('codex') && words.every((w) => /^[\w=:,./@+-]+$/.test(w));
-    const lines = plain
-      ? [`codex mcp add saihm ${words.map((w) => `--env ${w}`).join(' ')} -- npx -y @saihm/mcp-server-pro`]
-      : tomlTable(settings).trimEnd().split('\n');
+    // Codex CLI's own command, where this terminal knows it, else a line that adds to the file; where a shell could read anything into a
+    // value, the lines for the file.
+    const [words, table] = [Object.entries(settings).map(([name, value]) => `${name}=${value}`), tomlTable(settings)];
+    const [cli, plain] = [onPath('codex'), words.every((w) => /^[\w=:,./@+-]+$/.test(w))];
+    // One line that names all servers takes no table beside it: with one, the app would read nothing of its file. Codex CLI's own command knows that form.
+    if (!(cli && plain) && serversInOneLine()) return { ...at, is: 'not', line: `${all}: not added. Its settings file names all MCP servers in one line: add saihm to that line yourself, in ${pathSaid(clientConfigPath(app), 'its settings file')}` };
+    const run = !plain ? undefined : cli ? `codex mcp add saihm ${words.map((w) => `--env ${w}`).join(' ')} -- npx -y @saihm/mcp-server-pro` : lineToAdd(clientConfigPath(app), table);
     return {
       ...at,
-      is: plain ? 'run' : 'paste',
+      is: run === undefined ? 'paste' : 'run',
       line: [
-        plain
-          ? `${title}: run this line in this window when this is done. It adds SAIHM:`
-          : `${title}: paste these lines at the end of ${pathSaid(clientConfigPath(app), 'its settings file')}`,
-        ...lines.map((l) => `    ${l}`),
-        // There, npm gives a program a script for PowerShell, too, which PowerShell may refuse to run.
-        ...(plain && process.platform === 'win32' ? ['    If PowerShell shows an error about codex.ps1, write codex.cmd in place of codex.'] : []),
+        run === undefined
+          ? `${all}: paste these lines at the end of ${pathSaid(clientConfigPath(app), 'its settings file')}`
+          : `${all}: run this line in this window when this is done. It adds SAIHM:`,
+        ...(run === undefined ? table.trimEnd().split('\n') : [run]).map((l) => `    ${l}`),
+        // There, npm gives a program a script for PowerShell, too, which PowerShell may refuse to run; and the other line is none for cmd.exe.
+        ...(run !== undefined && process.platform === 'win32' ? [cli ? '    If PowerShell shows an error about codex.ps1, write codex.cmd in place of codex.' : '    It is a line for PowerShell.'] : []),
       ].join('\n'),
       saves: autoSave(settings.SAIHM_AUTO_SAVE) === '1',
       asks: settings.SAIHM_ERASE_CONFIRM !== '0',
@@ -248,7 +289,7 @@ function appNow(app: AddClientName, did: Added): AppNow {
     ...at,
     is: 'in',
     line: [
-      `${title}: ${{ new: 'added', replaced: 'added', changed: 'updated', same: 'there already' }[wrote.was]}, in ${pathSaid(wrote.file, 'its settings file')}`,
+      `${all}: ${{ new: 'added', replaced: 'added', changed: 'updated', same: 'there already' }[wrote.was]}, in ${pathSaid(wrote.file, 'its settings file')}`,
       ...(app === 'vscode' ? ['GitHub Copilot CLI uses that file, too'] : []),
       ...said,
       ...(wrote.switchedOff ? [`SAIHM is switched off there: switch it on in ${title}`] : []),
@@ -270,7 +311,7 @@ function byPlugin(): AppNow {
   const title = ADD_CLIENT_TITLES.claude;
   const shares = sharesKeyHere('claude') === true;
   const line = `${title}: there already, by the SAIHM plugin${shares ? '' : '\n    The plugin starts with the key in its usual place, not with the one that this terminal names'}`;
-  return { app: 'claude', title, is: 'in', line, saves: undefined, asks: false, apart: !shares };
+  return { app: 'claude', names: [title], is: 'in', line, saves: undefined, asks: false, apart: !shares };
 }
 
 /** What the apps do with SAIHM, once for all that have it: each sentence only of those that it is true of. */
@@ -279,18 +320,19 @@ function habitsSaid(apps: readonly AppNow[]): string[] {
   const saving = known.filter((a) => a.saves === true && !PASSES_NO_INSTRUCTIONS.includes(a.app));
   const others = known.filter((a) => !saving.includes(a));
   const [asking, blind] = [false, true].map((no) => known.filter((a) => a.asks && SHOWS_NO_QUESTION.includes(a.app) === no)) as [AppNow[], AppNow[]];
-  const who = (some: readonly AppNow[], one: string, many: string): string => `${listed(some.map((a) => a.title))} ${some.length === 1 ? one : many}`;
+  const named = (some: readonly AppNow[]): string[] => some.flatMap((a) => a.names);
+  const who = (some: readonly AppNow[], one: string, many: string): string => `${listed(named(some))} ${named(some).length === 1 ? one : many}`;
   const off = (how: string, names: string): string => `To ${how}, set ${names} to 0 in that app's settings file.`;
   return [
     ...(saving.length > 0 ? [`${who(saving, 'saves as you go, and says so each time', 'save as you go, and say so each time')}.`] : []),
     ...(others.length > 0 ? [`${who(others, 'saves', 'save')} when you say so.`] : []),
     ...(apps.length > 0 ? ["Each save counts toward your plan's allowance."] : []),
     // Of all of them only where all have that question: an entry that start did not look into may have it switched off.
-    ...(asking.length > 0 ? [`${asking.length === apps.length ? '' : `In ${listed(asking.map((a) => a.title))}: `}SAIHM asks you before it erases a memory, where the app can show a question.`] : []),
+    ...(asking.length > 0 ? [`${asking.length === apps.length ? '' : `In ${listed(named(asking))}: `}SAIHM asks you before it erases a memory, where the app can show a question.`] : []),
     ...(saving.length > 0 && asking.length > 0 ? [off('change either', 'SAIHM_AUTO_SAVE or SAIHM_ERASE_CONFIRM')] : []),
     ...(saving.length > 0 && asking.length === 0 ? [off('save only when you say so', 'SAIHM_AUTO_SAVE')] : []),
     ...(saving.length === 0 && asking.length > 0 ? [off('change that', 'SAIHM_ERASE_CONFIRM')] : []),
-    ...(blind.length > 0 ? [`${listed(blind.map((a) => a.title))} can't ask you before SAIHM erases a memory yet.`] : []),
+    ...(blind.length > 0 ? [`${listed(named(blind))} can't ask you before SAIHM erases a memory yet.`] : []),
   ];
 }
 
@@ -435,7 +477,7 @@ export async function start(w: StartWith): Promise<number> {
     const saved = downloadedKeyFile();
     // By the resolved path: on Windows a settings file may have it with / and not with \\.
     const offers = clientsHere()
-      .flatMap((app) => keysOfApp(app).files.map((named) => ({ file: pathResolve(named), question: `${ADD_CLIENT_TITLES[app]} has SAIHM already, with the key in ${pathSaid(named, 'its key file')}. Use the same memory?` })))
+      .flatMap((app) => keysOfApp(app).files.map((named) => ({ file: pathResolve(named), question: `${namesOf(app)[0]} has SAIHM already, with the key in ${pathSaid(named, 'its key file')}. Use the same memory?` })))
       .filter((o) => !asked.has(o.file));
     // The one in Downloads goes first where it came last: somebody has just put it there. An old one comes after those that apps use.
     if (saved !== undefined && !offers.some((o) => o.file === saved))
@@ -463,7 +505,7 @@ export async function start(w: StartWith): Promise<number> {
     if (failed && !(await sure(one ? 'Go on with the key on this computer instead?' : 'Make a new key instead, with an empty memory of its own?'))) throw new Stopped();
     for (const app of clientsHere()) {
       if (!keysOfApp(app).closed) continue;
-      const title = ADD_CLIENT_TITLES[app];
+      const [title] = namesOf(app);
       say(`${title} has SAIHM already, with a key of its own that start does not take over. Going on ${one ? 'uses the key on this computer' : 'makes another key'}, with an empty memory of its own.`);
       say(`To use the memory of ${title} in your other apps, give this terminal the same SAIHM settings first: ${SETTINGS_SAID}`);
       if (!(await sure('Go on?'))) throw new Stopped();
@@ -515,7 +557,7 @@ export async function start(w: StartWith): Promise<number> {
     else {
       say('With SAIHM, your AI apps can save memories and recall them later, also without being asked.');
       say('Each memory is encrypted on this computer, with your key, so SAIHM cannot read it.');
-      if (await yes(`Add SAIHM to ${listed(here.map((a) => ADD_CLIENT_TITLES[a]))}?`)) {
+      if (await yes(`Add SAIHM to ${listed(here.flatMap(namesOf))}?`)) {
         fetched = w.fetchForApps?.();
         for (const app of here) {
           // The question before an erase is switched off by add-client alone, which asks for that.
@@ -526,12 +568,12 @@ export async function start(w: StartWith): Promise<number> {
         for (const line of habitsSaid(apps.filter((a) => a.is !== 'not'))) say(line);
       } else {
         const without = here.filter((a) => a !== 'claude' || !pluginInClaude(facts.env));
-        say(`Nothing was added.${without.length === 0 ? '' : ` ${later(without)}`}`);
+        say(`Nothing was added.${without.length === 0 ? '' : ` ${later(without.map((a) => (namesOf(a).includes('ChatGPT') ? `${a} (for ${namesOf(a).join(' and ')})` : a)))}`}`);
       }
     }
-    if (apps.some((a) => a.is === 'in')) done.push(`SAIHM is in ${listed(apps.filter((a) => a.is === 'in').map((a) => a.title))}`);
+    if (apps.some((a) => a.is === 'in')) done.push(`SAIHM is in ${listed(apps.filter((a) => a.is === 'in').flatMap((a) => a.names))}`);
     /** The apps that share the memory of this run, by what is to be done yet. */
-    const titles = (is: readonly AppNow['is'][]): string[] => apps.filter((a) => is.includes(a.is) && !a.apart).map((a) => a.title);
+    const titles = (is: readonly AppNow['is'][]): string[] => apps.filter((a) => is.includes(a.is) && !a.apart).flatMap((a) => a.names);
     const added = titles(['in']);
 
     let code = 0;

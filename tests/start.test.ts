@@ -11,7 +11,7 @@
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -967,13 +967,61 @@ test('Codex CLI with a settings file gets the lines to paste, exactly those of a
   writeFileSync(file, '[mcp_servers.saihm]\ncommand = "npx"\nargs = ["-y", "@saihm/mcp-server-pro"]\n');
   assert.ok((await withCodex(h, () => run(['y']))).out.includes('  Codex CLI: not added. To see why'), 'it would start with the key in the usual place');
   delete process.env.SAIHM_MASTER_SECRET_FILE;
-  // No such program in this terminal, as with Codex in an editor: the lines for the file, which both read.
+  // No such program in this terminal, as with Codex in an editor or the ChatGPT desktop app: one line that adds the same table to the file, which all of them read.
+  const without = async (): Promise<Awaited<ReturnType<typeof run>>> => {
+    const path = process.env.PATH;
+    process.env.PATH = join(h, 'nothing-here');
+    try {
+      return await run(['y']);
+    } finally {
+      process.env.PATH = path;
+    }
+  };
+  const adds = (r: { readonly out: string }, who: string): string => new RegExp(`\n {2}${who}: run this line in this window when this is done\\. It adds SAIHM:\n {4}(.+)\n`).exec(r.out)?.[1] ?? assert.fail(r.out);
+  writeFileSync(file, 'model = "x"'); // a last line without an end, as an editor may leave it
+  const editor = await without();
+  assert.ok(editor.out.endsWith('\nRun the line for Codex CLI, then restart Codex CLI. Then say: "Recall my SAIHM memories."\n') && readFileSync(file, 'utf8') === 'model = "x"', editor.out);
+  if (process.platform !== 'win32') {
+    // Run twice, as by a second paste, it adds once: a table that is there twice would close the whole file to the app.
+    for (const _ of [1, 2]) {
+      const shell = spawnSync('sh', ['-c', adds(editor, 'Codex CLI')], { encoding: 'utf8' });
+      assert.deepEqual([shell.status, shell.stdout, shell.stderr, readFileSync(file, 'utf8')], [0, '', '', `model = "x"\n${table}`]);
+    }
+    assert.ok((await without()).out.includes('\n  Codex CLI: there already\n'));
+  }
+  // OpenAI's app for ChatGPT leaves a file of its own in that folder: who has it reads its name, with that of the CLI where that is here, too.
   writeFileSync(file, 'model = "x"\n');
-  const path = process.env.PATH;
-  process.env.PATH = dirname(process.execPath) === join(h, 'bin') ? '' : join(h, 'nothing-here');
-  const without = await run(['y']);
-  process.env.PATH = path;
-  assert.ok(without.out.includes(`  Codex CLI: paste these lines at the end of ${file}\n    [mcp_servers.saihm]\n`), without.out);
+  writeFileSync(join(h, '.codex', '.codex-global-state.json'), '{}');
+  const chat = await without();
+  assert.ok(chat.asked.at(-1) === 'Add SAIHM to Claude Code and ChatGPT? [Y/n] ' && !chat.out.includes('Codex') && chat.out.includes(`\n${habits('Claude Code', 'ChatGPT')}\n`) && chat.out.endsWith('\nRun the line for ChatGPT, then restart ChatGPT. Then say: "Recall my SAIHM memories."\n'), chat.out);
+  assert.equal(adds(chat, 'ChatGPT'), adds(editor, 'Codex CLI'));
+  const two = await withCodex(h, () => run(['y']));
+  assert.ok(two.asked.at(-1) === 'Add SAIHM to Claude Code, Codex CLI and ChatGPT? [Y/n] ' && adds(two, 'Codex CLI and ChatGPT').startsWith('codex mcp add saihm ') && two.out.endsWith('\nRun the line for Codex CLI and ChatGPT, then restart Codex CLI and ChatGPT. Then say: "Recall my SAIHM memories."\n'), two.out);
+  const no = await withCodex(h, () => run(['n']));
+  assert.ok(no.out.includes('and in place of NAME one of these: claude, codex (for Codex CLI and ChatGPT)\n'), no.out);
+  renameSync(join(h, '.codex', '.codex-global-state.json'), join(h, '.codex', '.codex-global-state.sqlite')); // the app's next form of it
+  writeFileSync(file, `[mcp_servers.saihm]\ncommand = "npx"\nargs = ["-y", "@saihm/mcp-server-pro"]\nenv = { SAIHM_MASTER_SECRET_FILE = ${JSON.stringify(own)} }\n`);
+  assert.ok((await withCodex(h, () => run(['y']))).out.includes('  Codex CLI and ChatGPT: there already\n    Codex CLI and ChatGPT keep their own SAIHM key, so they have a memory of their own\n'));
+  // All servers in one line, as a person may write them: a table beside it would close the whole file to the app.
+  writeFileSync(file, 'mcp_servers = { other = { command = "x" } }\n');
+  const oneLine = await without();
+  assert.ok(oneLine.out.includes(`  ChatGPT: not added. Its settings file names all MCP servers in one line: add saihm to that line yourself, in ${file}\n`) && !oneLine.out.includes('printf'), oneLine.out);
+  assert.ok((await withCodex(h, () => run(['y']))).out.includes('    codex mcp add saihm '));
+  rmSync(join(h, '.codex', '.codex-global-state.sqlite'));
+  writeFileSync(file, 'model = "x"\n');
+  // Windows has a line of its own, for PowerShell. No shell gets a path with a quote in it.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  const windows = await without().finally(() => Object.defineProperty(process, 'platform', platform));
+  assert.ok(windows.out.includes(`    if (-not (Select-String -Quiet -LiteralPath '${file}' -Pattern saihm)) { Add-Content -LiteralPath '${file}' -Value '', '[mcp_servers.saihm]', 'command = "npx"', 'args = ["-y", "@saihm/mcp-server-pro"]', 'env = { SAIHM_ENDPOINT_URL = `) && windows.out.includes("', 'startup_timeout_sec = 60' }\n    It is a line for PowerShell.\n"), windows.out);
+  for (const name of ["it's here", 'O\u2019Brien']) {
+    process.env.CODEX_HOME = join(h, name);
+    mkdirSync(process.env.CODEX_HOME);
+    writeFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'model = "x"\n');
+    const quote = await without();
+    assert.ok(quote.out.includes(`  Codex CLI: paste these lines at the end of ${join(h, name, 'config.toml')}\n    [mcp_servers.saihm]\n`) && !quote.out.includes('printf'), quote.out);
+  }
+  delete process.env.CODEX_HOME;
   // A value that a shell would read something into goes into the lines for the file, never into a command.
   process.env.SAIHM_MASTER_SECRET_FILE = join(h, 'a b', 'k.key');
   service.active.add(saved(process.env.SAIHM_MASTER_SECRET_FILE));
@@ -1153,10 +1201,10 @@ test('without a terminal nothing is done: one line says who start is for, and wh
   }
   assert.deepEqual([readdirSync(h), readdirSync(join(h, '.cursor')), service.log], [['.cursor'], [], []]);
 });
-/** `start` at a pseudo-terminal: `then` is called with what is new in its output, and types. */
-async function atTerminal(env: NodeJS.ProcessEnv, then: (out: string, type: (text: string) => void) => void): Promise<{ code: number; out: string }> {
+/** `start` at a pseudo-terminal: `then` is called with what is new in its output, and types. `between`: the words of a program that starts it there. */
+async function atTerminal(env: NodeJS.ProcessEnv, then: (out: string, type: (text: string) => void) => void, between: readonly string[] = []): Promise<{ code: number; out: string }> {
   // One process at the terminal, as a person's: a Ctrl-C reaches every one there, and a shell or tsx's own would answer it with its exit code.
-  const p = spawn('script', ['-qec', `exec ${[process.execPath, '--import', 'tsx', SERVER, 'start'].map((w) => `'${w}'`).join(' ')}`, '/dev/null'], { cwd: ROOT, env });
+  const p = spawn('script', ['-qec', `exec ${[...between, process.execPath, '--import', 'tsx', SERVER, 'start'].map((w) => `'${w}'`).join(' ')}`, '/dev/null'], { cwd: ROOT, env });
   const limit = setTimeout(() => p.kill('SIGKILL'), 90_000);
   let out = '';
   p.stdout.on('data', (d) => {
@@ -1246,6 +1294,33 @@ test('at a terminal: a Ctrl-C while it waits, or at a question, ends it with wha
     go(out.includes('  2. enter  '));
   });
   assert.ok(device.code === 1 && since > 0 && Date.now() - since < 10_000 && device.out.includes('\nStopped. Done so far: your key is made.'), `${Date.now() - since} ms ${JSON.stringify(device)}`);
+  // npx, which most people start it by, is at the terminal, too, and hands each Ctrl-C on: one press comes twice, here before the first has done its work.
+  const npx = join(h, 'npx.mjs');
+  writeFileSync(
+    npx,
+    `import { spawn } from 'node:child_process';
+const p = spawn(process.argv[2], process.argv.slice(3), { stdio: 'inherit' });
+process.on('SIGINT', () => { for (let ms = 0; ms < 40; ms += 2) setTimeout(() => p.kill('SIGINT'), ms); });
+p.once('exit', (code, signal) => process.exit(signal === null ? code : 99));`,
+  );
+  const pressed = (presses: readonly number[], first: string, between: readonly string[] = []): ReturnType<typeof atTerminal> => {
+    const [pick, press] = [once(() => type('2\n')), once(() => presses.forEach((ms) => void setTimeout(() => type('\u0003'), ms)))];
+    return atTerminal(
+      { ...terminal(h), NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(first)}` },
+      (out, t) => {
+        type = t;
+        pick(out.includes('Your choice, 1 to 3: '));
+        press(out.includes('Waiting for your sign-in.'));
+      },
+      between,
+    );
+  };
+  const slow = 'const a = AbortController.prototype, now = a.abort; a.abort = function () { setTimeout(() => now.call(this), 150); };';
+  const handed = await pressed([300], slow, [process.execPath, npx]);
+  assert.ok(handed.code === 1 && handed.out.endsWith('\nStopped. Done so far: your key is made. Run the same command again, and it goes on from there.\n'), JSON.stringify(handed));
+  // Where the first press does not end it, a later one does, at once.
+  const stuck = await pressed([300, 1_500], 'AbortController.prototype.abort = () => undefined;');
+  assert.ok(stuck.code === 130 && stuck.out.includes('Waiting for your sign-in.') && !stuck.out.includes('Stopped.'), JSON.stringify(stuck));
   // Without a home folder every path would count from the folder that it runs in.
   const nowhere = await atTerminal({ ...terminal(h), HOME: '' }, () => undefined);
   assert.deepEqual([nowhere.code, nowhere.out], [1, 'saihm: nothing done - this terminal names no home folder: its HOME is empty. Set it, then run the same command again.\n']);

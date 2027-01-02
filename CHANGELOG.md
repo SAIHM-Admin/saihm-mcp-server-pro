@@ -2,6 +2,19 @@
 
 All notable changes to `@saihm/mcp-server-pro` are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.19.1] — 2027-01-02
+
+`start` knows the ChatGPT desktop app. Everything else is as in 0.19.0.
+
+### Added
+- **The ChatGPT desktop app.** It shares its settings with Codex CLI, so SAIHM works there, too.
+  `start` now calls it by its name, and gives you one line that adds SAIHM to it, where there were
+  lines to paste into its settings file.
+
+### Fixed
+- **A Ctrl-C in `start`, run by `npx`.** One press arrived twice, and the second could end the
+  command before it said what is done and that the same command goes on from there.
+
 ## [0.19.0] — 2027-01-02
 
 One command now does the whole start: you sign in once, SAIHM goes into your AI apps, and your
@@ -2774,6 +2787,7 @@ Initial public release.
 - API: `remember`, `recall`, `recallOne`, `forget`, `status`, `share`, `revokeShare`; `bootFromEnv()`; getters `agentIdHash`, `identityRecord`.
 - Endpoint hardening (HTTPS-only; loopback `http` permitted for local dev), signed monotonic anti-replay sequencing with optional mode-600 persistence, and a fully typed `SaihmEndpointError` surface.
 
+[0.19.1]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.19.1
 [0.19.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.19.0
 [0.18.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.18.0
 [0.17.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.17.0
@@ -2815,4 +2829,4 @@ Initial public release.
 [0.1.5]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.5
 [0.1.3]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.3
 [0.1.0]: https://www.npmjs.com/package/@saihm/mcp-server-pro/v/0.1.0
-[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/SAIHM-Admin/saihm-mcp-server-pro/compare/v0.19.1...HEAD

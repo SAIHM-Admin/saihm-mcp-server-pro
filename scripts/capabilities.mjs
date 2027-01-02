@@ -34,6 +34,7 @@ const OTHER_FILES = new Set([
   '.claude.json', '.config.json', 'claude_desktop_config.json', 'mcp.json', 'config.toml', 'settings.json', 'mcp_config.json', 'mcp-config.json', 'cline_mcp_settings.json',
   'user-dirs.dirs', // a Linux desktop's own, read for the name of its Downloads folder
   'installed_plugins.json', // Claude Code's own, read for SAIHM's plugin
+  '.codex-global-state.json', '.codex-global-state.sqlite', // the ChatGPT desktop app's own, looked for to know that the app is here
 ]);
 
 /** Folder names the source joins into a path. */
